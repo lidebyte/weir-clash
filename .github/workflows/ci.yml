@@ -71,6 +71,8 @@ jobs:
         run: node --test .github/scripts/issue-gatekeeper.test.js
       - name: Source hygiene gate
         run: python .github/scripts/verify-hygiene.py source
+      - name: Winget manifest generator tests
+        run: python scripts/test_generate_winget_manifests.py
       - name: Build English TUN service
         run: ./scripts/build_release.ps1 -Task tun-service
       - name: Build English release binaries

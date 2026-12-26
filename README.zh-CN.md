@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/weir9943/weir-clash/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/weir9943/weir-clash/actions/workflows/ci.yml)
 
-[官网](https://weir9943.github.io/weir-clash/) | [下载](#下载) | [功能特性](#功能特性) | [校验](#校验) | [从源码构建](#从源码构建) | [适用范围与安全](#适用范围安全与署名)
+[官网](https://weir9943.github.io/weir-clash/) | [下载](#下载) | [功能特性](#功能特性) | [校验](#校验) | [从源码构建](#从源码构建) | [适用范围与安全](#适用范围安全与署名) | [代码签名](./CODE_SIGNING.md)
 
 </div>
 
@@ -53,10 +53,10 @@
 
 ### 透明交付与安全边界
 
-- **公开可复现构建**：发布二进制由 GitHub Actions 公开构建，记录在 `SHA256SUMS.txt` 中，并使用下方及官网公布的长效 Minisign Ed25519 密钥签名。
+- **公开可复现构建**：发布二进制由 GitHub Actions 公开构建，记录在 `SHA256SUMS.txt` 中，并使用下方及官网公布的长效 Minisign Ed25519 密钥签名。代码签名策略、签名角色与隐私承诺见 [CODE_SIGNING.md](./CODE_SIGNING.md)。
 - **强化 TUN 权限边界**：日常使用以当前用户权限运行，不触发 UAC。提权安装 TUN 服务时，要求相关二进制与固定版本的 `mihomo` 核心匹配编译期 SHA-256 锚点，由服务端强制执行 YAML 策略校验，并校验命名管道调用方的 SID 归属。
 - **统一更新回滚保护**：应用内更新与 NSIS 覆盖安装共用同一套 15 秒启动健康门禁。启动失败时会恢复经校验的 `.prev` 备份、拉黑问题版本并清理失效 ETag 状态、清除更新残留，同时明确提示回滚失败。
-- **如实披露签名状态**：官方构建未使用商业 Windows EV 证书签名，因此新版本首次发布时 Microsoft Defender SmartScreen 可能给出警告。运行前请先按下方步骤核验文件。
+- **如实披露签名状态**：官方构建未使用商业 Windows EV 证书签名，因此新版本首次发布时 Microsoft Defender SmartScreen 可能给出警告。SignPath Foundation 签名策略与接入状态见 [CODE_SIGNING.md](./CODE_SIGNING.md)。运行前请先按下方步骤核验文件。
 
 ## 下载
 
@@ -73,7 +73,7 @@
 > Weir 仅通过单一签名 Dev 滚动轨道分发。所有版本（包括当前标记为 `Latest` 的构建）均为 Dev 开发版；滚动 `dev` feed 始终指向最新签名 Dev 版本。应用内更新与回退均通过该 feed（`schema=2` / `min_contract=2`）完成。
 
 > [!NOTE]
-> 官方构建未使用商业 Windows EV 证书签名，因此 Microsoft Defender SmartScreen 可能对新发布的版本给出警告。运行前请先按下方步骤核验文件。
+> 官方构建未使用商业 Windows EV 证书签名，因此 Microsoft Defender SmartScreen 可能对新发布的版本给出警告。SignPath Foundation 签名策略与接入状态见 [CODE_SIGNING.md](./CODE_SIGNING.md)，运行前请先按下方步骤核验文件。
 
 ## 校验与从源码构建
 
@@ -120,5 +120,6 @@ cargo build --release --workspace --no-default-features --features lang-en
 
 - **Issue 范围**：仅接受通过 Issue 模板提交且可复现的客户端缺陷；自动化门禁会校验必填字段。不提供订阅提供商、机场或代理节点配置支持。
 - **安全**：请按照 [SECURITY.md](./SECURITY.md) 的说明，通过 GitHub Private Vulnerability Reporting 私下报告漏洞。不要在公开 Issue 中披露尚未修复的漏洞。
+- **代码签名**：官方发布产物遵循 [CODE_SIGNING.md](./CODE_SIGNING.md) 中的代码签名策略、角色分离流程与隐私承诺。
 - **署名**：打包发布物包含 [`THIRD-PARTY-NOTICES.html`](https://github.com/weir9943/weir-clash/releases/latest/download/THIRD-PARTY-NOTICES.html)，并捆绑上游 [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) 核心（版本固定于 [`release-pins.json`](./release-pins.json)，当前为 `v1.19.35`），采用 GPL-3.0 许可。
 - **许可**：Weir 本身采用 GPL-3.0-only 许可，详见 [LICENSE](./LICENSE)。

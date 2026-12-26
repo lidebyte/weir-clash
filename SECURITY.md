@@ -70,3 +70,6 @@ asset contracts are pinned in [release-pins.json](./release-pins.json).
 If verification fails, do not run the artifact. Report the discrepancy through GitHub
 Private Vulnerability Reporting and retain the downloaded files and checksum output for
 investigation.
+
+Code signing policy, signing roles, and privacy commitments are documented in
+[CODE_SIGNING.md](./CODE_SIGNING.md).

@@ -9,7 +9,7 @@ No Electron. No WebView. Free and open source, with zero telemetry.
 
 [![CI](https://github.com/weir9943/weir-clash/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/weir9943/weir-clash/actions/workflows/ci.yml)
 
-[Website](https://weir9943.github.io/weir-clash/) | [Download](#download) | [Features](#features) | [Verification](#verification) | [Build](#build-from-source) | [Security](#scope-security-and-attribution)
+[Website](https://weir9943.github.io/weir-clash/) | [Download](#download) | [Features](#features) | [Verification](#verification) | [Build](#build-from-source) | [Security](#scope-security-and-attribution) | [Code Signing](./CODE_SIGNING.md)
 
 </div>
 
@@ -53,10 +53,10 @@ Images show the native shell with mock data only; no real subscriptions or node 
 
 ### Transparent Delivery and Security
 
-- **Public reproducible builds**: release binaries are built in GitHub Actions, listed in `SHA256SUMS.txt`, and signed with the long-lived Minisign Ed25519 key published below and on the website.
+- **Public reproducible builds**: release binaries are built in GitHub Actions, listed in `SHA256SUMS.txt`, and signed with the long-lived Minisign Ed25519 key published below and on the website. See [CODE_SIGNING.md](./CODE_SIGNING.md) for the code signing policy, signing roles, and privacy commitments.
 - **Hardened TUN boundary**: daily use runs per-user without UAC. Elevated TUN service installation requires binaries and the pinned `mihomo` core to match compile-time SHA-256 anchors, validates the YAML policy in the service, and checks named-pipe caller SID ownership.
 - **Unified update rollback guard**: in-app updates and NSIS overwrite installations arm the same 15-second startup health window. A failed startup restores the verified `.prev` binary, blacklists the bad version and stale ETag state, cleans update remnants, and reports rollback failure explicitly.
-- **Honest signing disclosure**: official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may warn on a newly published version. Verify the files below before running them.
+- **Honest signing disclosure**: official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may warn on a newly published version. See [CODE_SIGNING.md](./CODE_SIGNING.md) for the SignPath Foundation policy and enrollment status. Verify the files below before running them.
 
 ## Download
 
@@ -73,7 +73,7 @@ Portable archives are intended for inspection or side-by-side use; installers ar
 > Weir follows a single signed Dev rolling track. Every release, including the current `Latest` build, is a Dev build; the rolling `dev` feed manifest always points to the newest signed Dev release. In-app updates and rollback use that feed (`schema=2` / `min_contract=2`).
 
 > [!NOTE]
-> Official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may show a warning for a newly published version. Verify the files below before running them.
+> Official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may show a warning for a newly published version. See [CODE_SIGNING.md](./CODE_SIGNING.md) for the SignPath Foundation policy and enrollment status, and verify the files below before running them.
 
 ## Verification and Build from Source
 
@@ -120,5 +120,6 @@ Swap `-Lang zh` for `-Lang en` for the English package. Core versions, runner im
 
 - **Issue scope**: only reproducible client defects submitted through the issue templates are accepted; an automated gatekeeper validates required fields. Subscription provider, airport, and proxy node configuration support is not provided.
 - **Security**: report vulnerabilities privately through GitHub Private Vulnerability Reporting as described in [SECURITY.md](./SECURITY.md). Do not disclose unpatched vulnerabilities in public issues.
+- **Code signing**: official release artifacts follow the policy, role separation, and privacy commitments in [CODE_SIGNING.md](./CODE_SIGNING.md).
 - **Attribution**: packaged releases include [`THIRD-PARTY-NOTICES.html`](https://github.com/weir9943/weir-clash/releases/latest/download/THIRD-PARTY-NOTICES.html) and bundle the upstream [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) core (version pinned in [`release-pins.json`](./release-pins.json), currently `v1.19.35`), licensed under GPL-3.0.
 - **License**: Weir itself is licensed under GPL-3.0-only; see [LICENSE](./LICENSE).
