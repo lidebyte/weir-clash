@@ -582,6 +582,25 @@ def version_base(value):
     return re.split(r"[-+]", trimmed, maxsplit=1)[0]
 
 
+def toml_section(text: str, name: str) -> str:
+    match = re.search(
+        rf"(?ms)^\[{re.escape(name)}\][ \t]*(?:#[^\n]*)?\r?\n(.*?)(?=\r?\n\[|\Z)",
+        text,
+    )
+    return match.group(1) if match else ""
+
+
+def toml_string(section: str, key: str) -> str:
+    match = re.search(rf'(?m)^\s*{re.escape(key)}\s*=\s*"([^"]+)"', section)
+    return match.group(1) if match else ""
+
+
+def toml_uses_workspace_version(section: str) -> bool:
+    return bool(
+        re.search(r"(?m)^\s*version\.workspace\s*=\s*true\s*(?:#.*)?$", section)
+    )
+
+
 def parse_release_version(value):
     """Return a comparable key for the Dev display form X.Y.Z-dev-N."""
     if not isinstance(value, str):
@@ -682,16 +701,87 @@ def check_release_pins(root: Path):
 
     cargo_toml = root / "Cargo.toml"
     cargo_version = ""
+    cargo_version_field = "[package].version"
+    root_inherits_workspace_version = False
     if cargo_toml.is_file():
         cargo_text = cargo_toml.read_text(encoding="utf-8", errors="replace")
-        pkg_match = re.search(r"(?ms)^\[package\]\s*\n(.*?)(?=\n\[|\Z)", cargo_text)
-        if pkg_match:
-            ver_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pkg_match.group(1))
-            if ver_match:
-                cargo_version = ver_match.group(1)
+        workspace_package = toml_section(cargo_text, "workspace.package")
+        package_section = toml_section(cargo_text, "package")
+        workspace_version = toml_string(workspace_package, "version")
+        package_version = toml_string(package_section, "version")
+        if workspace_version:
+            cargo_version = workspace_version
+            cargo_version_field = "[workspace.package].version"
+            root_inherits_workspace_version = toml_uses_workspace_version(package_section)
+        elif package_version:
+            cargo_version = package_version
     pin_version = pins.get("version")
     if not isinstance(pin_version, str) or pin_version != cargo_version:
-        failures.append("release-pins.json version does not match Cargo.toml [package].version")
+        failures.append(
+            f"release-pins.json version {pin_version!r} does not match Cargo.toml "
+            f"{cargo_version_field} {cargo_version!r}"
+        )
+    if cargo_version_field == "[workspace.package].version" and not root_inherits_workspace_version:
+        failures.append(
+            "Cargo.toml [package] must use version.workspace = true when "
+            "[workspace.package].version is set"
+        )
+    member_manifests = (
+        "crates/weir-contract/Cargo.toml",
+        "crates/weir-core/Cargo.toml",
+        "crates/updater/Cargo.toml",
+        "crates/diagnostics/Cargo.toml",
+    )
+    members_inherit_workspace_version = True
+    for member_rel in member_manifests:
+        member_path = root / member_rel
+        if not member_path.is_file():
+            failures.append(f"{member_rel} is missing")
+            members_inherit_workspace_version = False
+            continue
+        member_package = toml_section(
+            member_path.read_text(encoding="utf-8", errors="replace"),
+            "package",
+        )
+        has_literal_version = bool(re.search(r'(?m)^\s*version\s*=\s*"', member_package))
+        if not toml_uses_workspace_version(member_package) or has_literal_version:
+            failures.append(
+                f"{member_rel} must use version.workspace = true to inherit the workspace version"
+            )
+            members_inherit_workspace_version = False
+    nsi_rel = "scripts/installer/weir-installer.nsi"
+    nsi_path = root / nsi_rel
+    installer_fallbacks_aligned = True
+    if not nsi_path.is_file():
+        failures.append(f"{nsi_rel} is missing")
+        installer_fallbacks_aligned = False
+    else:
+        nsi_text = nsi_path.read_text(encoding="utf-8", errors="replace")
+        fallback_expected = (
+            ("WEIR_VERSION", pin_version if isinstance(pin_version, str) else ""),
+            (
+                "WEIR_VERSION_QUAD",
+                f"{pin_version}.0" if isinstance(pin_version, str) and pin_version else "",
+            ),
+        )
+        for macro, expected_value in fallback_expected:
+            fallback = re.search(
+                rf'!ifndef\s+{macro}\s*\r?\n\s*!define\s+{macro}\s+"([^"]*)"',
+                nsi_text,
+            )
+            if not fallback:
+                failures.append(
+                    f"{nsi_rel} must define a current {macro} fallback (expected {expected_value})"
+                )
+                installer_fallbacks_aligned = False
+            elif expected_value and fallback.group(1) != expected_value:
+                failures.append(
+                    f"{nsi_rel} {macro} fallback {fallback.group(1)!r} is stale; "
+                    f"expected {expected_value!r}"
+                )
+                installer_fallbacks_aligned = False
+    metrics["workspace_members_inherit_version"] = members_inherit_workspace_version
+    metrics["installer_fallbacks_aligned"] = installer_fallbacks_aligned
     version_kind = ""
     if isinstance(pin_version, str) and VERSION_BASE_RE.match(pin_version):
         version_kind = "dev"

@@ -145,6 +145,38 @@ fn metric_block(
         )
 }
 
+// Both the mock feed and the bridge emit one traffic sample every 200 ms.
+const SAMPLE_INTERVAL_MS: u64 = 200;
+
+fn tooltip_series_labels() -> (&'static str, &'static str) {
+    (weir_text!("下载", "Down"), weir_text!("上传", "Up"))
+}
+
+fn parse_sample_tick(label: &str) -> Option<u64> {
+    label.strip_prefix('t')?.parse().ok()
+}
+
+fn sample_time_label(label: &str, latest_tick: Option<u64>) -> String {
+    let Some(tick) = parse_sample_tick(label) else {
+        return weir_text!("暂无采样", "No samples yet").to_string();
+    };
+    let Some(latest) = latest_tick else {
+        return weir_text!("暂无采样", "No samples yet").to_string();
+    };
+    let elapsed_ms = latest
+        .saturating_sub(tick)
+        .saturating_mul(SAMPLE_INTERVAL_MS);
+    if elapsed_ms == 0 {
+        return weir_text!("现在", "Now").to_string();
+    }
+    let seconds = if elapsed_ms % 1000 == 0 {
+        format!("{}", elapsed_ms / 1000)
+    } else {
+        format!("{:.1}", elapsed_ms as f64 / 1000.0)
+    };
+    format!(weir_text!("{} 秒前", "{}s ago"), seconds)
+}
+
 /// Isolated traffic chart + live rate metric card. The traffic page shell and
 /// virtualized connection table stay untouched while samples stream at 5 Hz.
 pub(crate) struct TrafficChart {
@@ -222,6 +254,10 @@ impl Render for TrafficChart {
         let p = palette(cx.theme().is_dark());
         let compact = self.compact;
         let history = self.history.clone();
+        let latest_tick = history
+            .last()
+            .and_then(|point| parse_sample_tick(&point.label));
+        let (down_name, up_name) = tooltip_series_labels();
         let chart = AreaChart::new(history)
             .id("traffic-rate-chart")
             .x(|d| d.label.clone())
@@ -229,7 +265,7 @@ impl Render for TrafficChart {
             .stroke(p.fg)
             .fill(p.fg.opacity(if cx.theme().is_dark() { 0.18 } else { 0.11 }))
             .linear()
-            .name("Down")
+            .name(down_name)
             .y(|d| d.up.max(0.0))
             .stroke(p.muted)
             .fill(
@@ -237,7 +273,9 @@ impl Render for TrafficChart {
                     .opacity(if cx.theme().is_dark() { 0.10 } else { 0.07 }),
             )
             .linear()
-            .name("Up")
+            .name(up_name)
+            .tooltip_title(move |d| SharedString::from(sample_time_label(&d.label, latest_tick)))
+            .tooltip_value(|_d, _series, value| SharedString::from(format_rate(value.max(0.0))))
             .x_axis(false)
             .grid(false)
             .y_axis(false)
@@ -293,5 +331,72 @@ impl Render for TrafficChart {
                     ),
             )
             .child(div().flex_1().min_h_0().w_full().child(chart))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_rate, sample_time_label, tooltip_series_labels};
+
+    #[test]
+    fn tooltip_rate_formatting_covers_boundaries_without_raw_floats() {
+        assert_eq!(format_rate(-10.0), "0 B/s");
+        assert_eq!(format_rate(0.0), "0 B/s");
+        assert_eq!(format_rate(1023.0), "1023 B/s");
+        assert_eq!(format_rate(1024.0), "1 KB/s");
+        assert_eq!(format_rate(2_048.0), "2 KB/s");
+        assert_eq!(format_rate(1_048_576.0), "1.00 MB/s");
+        assert_eq!(format_rate(2_097_152.0), "2.00 MB/s");
+        assert_eq!(format_rate(3_097_795.301_705_024), "2.95 MB/s");
+        assert_eq!(format_rate(599_139.228_117_931), "585 KB/s");
+
+        let down = format_rate(3_097_795.301_705_024);
+        assert!(!down.contains("3097795.301705024"));
+        assert!(!down.contains("3097795"));
+        assert!(!down.contains("301705"));
+        let up = format_rate(599_139.228_117_931);
+        assert!(!up.contains("599139.228117931"));
+        assert!(!up.contains("599139"));
+        assert!(!up.contains("228117931"));
+    }
+
+    #[test]
+    fn tooltip_series_labels_are_localized() {
+        let (down, up) = tooltip_series_labels();
+        #[cfg(feature = "lang-zh")]
+        {
+            assert_eq!(down, "下载");
+            assert_eq!(up, "上传");
+        }
+        #[cfg(feature = "lang-en")]
+        {
+            assert_eq!(down, "Down");
+            assert_eq!(up, "Up");
+        }
+    }
+
+    #[test]
+    fn sample_time_label_replaces_internal_tick_with_relative_time() {
+        let label = sample_time_label("t109", Some(120));
+        assert!(!label.contains("t109"));
+        assert!(!label.contains("109"));
+        #[cfg(feature = "lang-zh")]
+        {
+            assert_eq!(label, "2.2 秒前");
+            assert_eq!(sample_time_label("t120", Some(120)), "现在");
+            assert_eq!(sample_time_label("t60", Some(120)), "12 秒前");
+            assert_eq!(sample_time_label("t0", Some(120)), "24 秒前");
+            assert_eq!(sample_time_label("", None), "暂无采样");
+            assert_eq!(sample_time_label("", Some(120)), "暂无采样");
+        }
+        #[cfg(feature = "lang-en")]
+        {
+            assert_eq!(label, "2.2s ago");
+            assert_eq!(sample_time_label("t120", Some(120)), "Now");
+            assert_eq!(sample_time_label("t60", Some(120)), "12s ago");
+            assert_eq!(sample_time_label("t0", Some(120)), "24s ago");
+            assert_eq!(sample_time_label("", None), "No samples yet");
+            assert_eq!(sample_time_label("", Some(120)), "No samples yet");
+        }
     }
 }

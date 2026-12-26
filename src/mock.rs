@@ -407,10 +407,13 @@ pub fn format_bytes(bytes: u64) -> String {
 pub fn format_rate(bytes_per_sec: f64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
+    let bytes_per_sec = bytes_per_sec.max(0.0);
     if bytes_per_sec >= MB {
         format!("{:.2} MB/s", bytes_per_sec / MB)
-    } else {
+    } else if bytes_per_sec >= KB {
         format!("{:.0} KB/s", bytes_per_sec / KB)
+    } else {
+        format!("{:.0} B/s", bytes_per_sec)
     }
 }
 

@@ -22,10 +22,19 @@ if (-not (Test-Path -LiteralPath $pinsPath -PathType Leaf)) {
     throw "release-pins.json is required for release builds"
 }
 $pins = Get-Content -LiteralPath $pinsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+function Get-TomlSectionVersion([string]$Text, [string]$Section) {
+    $pattern = '(?ms)^\[' + [regex]::Escape($Section) + '\][ \t]*\r?\n(.*?)(?=\r?\n\[|\z)'
+    $sectionMatch = [regex]::Match($Text, $pattern)
+    if (-not $sectionMatch.Success) { return "" }
+    $versionMatch = [regex]::Match($sectionMatch.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+    if ($versionMatch.Success) { return $versionMatch.Groups[1].Value }
+    return ""
+}
 $cargoToml = Get-Content -LiteralPath (Join-Path $root "Cargo.toml") -Raw -Encoding UTF8
-$versionMatch = [regex]::Match($cargoToml, '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"')
-if (-not $versionMatch.Success -or [string]$pins.version -ne $versionMatch.Groups[1].Value) {
-    throw "release-pins.json version must match Cargo.toml [package].version"
+$cargoVersion = Get-TomlSectionVersion $cargoToml "workspace.package"
+if (-not $cargoVersion) { $cargoVersion = Get-TomlSectionVersion $cargoToml "package" }
+if (-not $cargoVersion -or [string]$pins.version -ne $cargoVersion) {
+    throw "release-pins.json version must match Cargo.toml [workspace.package].version (or [package].version)"
 }
 $pinnedMihomoSha256 = ([string]$pins.mihomo.exe_sha256).ToLowerInvariant()
 if ($pinnedMihomoSha256 -notmatch '^[0-9a-f]{64}$') {

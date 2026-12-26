@@ -41,8 +41,13 @@ fn main() {
 
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
     let (root_package, base_version) = package_meta(&root_manifest);
-    let base_version = base_version.unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap());
-    let base_version = base_version.trim().trim_start_matches('v').to_string();
+    let base_version = base_version
+        .unwrap_or_else(|| {
+            panic!("root Cargo.toml must declare [workspace.package].version or [package].version")
+        })
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
 
     let channel = match env::var("WEIR_BUILD_CHANNEL")
         .unwrap_or_else(|_| "dev".to_string())
@@ -261,25 +266,33 @@ fn utc_date_from_unix(secs: u64) -> String {
 }
 
 fn package_meta(manifest: &str) -> (Option<String>, Option<String>) {
-    let mut in_package = false;
+    let mut section = "";
     let mut name = None;
-    let mut version = None;
+    let mut package_version = None;
+    let mut workspace_version = None;
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
+            section = trimmed;
             continue;
         }
-        if !in_package {
-            continue;
-        }
-        if let Some(value) = quoted_field(trimmed, "name") {
-            name = Some(value);
-        } else if let Some(value) = quoted_field(trimmed, "version") {
-            version = Some(value);
+        match section {
+            "[package]" => {
+                if let Some(value) = quoted_field(trimmed, "name") {
+                    name = Some(value);
+                } else if let Some(value) = quoted_field(trimmed, "version") {
+                    package_version = Some(value);
+                }
+            }
+            "[workspace.package]" => {
+                if let Some(value) = quoted_field(trimmed, "version") {
+                    workspace_version = Some(value);
+                }
+            }
+            _ => {}
         }
     }
-    (name, version)
+    (name, workspace_version.or(package_version))
 }
 
 fn quoted_field(line: &str, key: &str) -> Option<String> {
