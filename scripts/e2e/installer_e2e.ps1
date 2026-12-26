@@ -91,9 +91,14 @@ function Get-TreeSnapshot {
 
 function Set-ReadOnlyAcl {
     param([string]$Path, [string]$Sid)
-    & icacls.exe $Path /deny ("*" + $Sid + ":(OI)(CI)(W,D,DC,WD,AD)") /T /C /Q | Out-Null
+    # Specific write/delete bits keep READ_CONTROL and SYNCHRONIZE for CreateProcess.
+    & icacls.exe $Path /deny ("*" + $Sid + ":(OI)(CI)(WD,AD,WEA,WA,DC,DE)") /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "icacls deny failed with exit code $LASTEXITCODE"
+    }
+    & icacls.exe $Path /grant ("*" + $Sid + ":(OI)(CI)(RX)") /T /C /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls read-execute grant failed with exit code $LASTEXITCODE"
     }
 }
 

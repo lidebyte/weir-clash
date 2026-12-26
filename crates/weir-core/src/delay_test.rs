@@ -498,11 +498,33 @@ mod tests {
         let old_gen = runner.submit(old_names, slow);
         wait_counter(&started, DELAY_TEST_CONCURRENCY, Duration::from_secs(3));
 
-        let fast: DelayProbe = Arc::new(|_| Some(15));
+        let fast_started = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let fast_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let fast: DelayProbe = {
+            let fast_started = fast_started.clone();
+            let fast_release = fast_release.clone();
+            Arc::new(move |_| {
+                signal_counter(&fast_started);
+                let (lock, ready) = &*fast_release;
+                let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+                while !*open {
+                    open = ready.wait(open).unwrap_or_else(|error| error.into_inner());
+                }
+                Some(15)
+            })
+        };
         let new_names = vec!["fresh-a".to_string(), "fresh-b".to_string()];
         let new_gen = runner.submit(new_names, fast);
         assert!(new_gen > old_gen);
+        // Hold both new probes in their gate until the running state is observed.
+        wait_counter(&fast_started, 2, Duration::from_secs(3));
         assert!(runner.status().running);
+        {
+            let (lock, ready) = &*fast_release;
+            let mut open = lock.lock().unwrap_or_else(|error| error.into_inner());
+            *open = true;
+            ready.notify_all();
+        }
 
         let status = wait_done(&runner, Duration::from_secs(3));
         assert_eq!(status.generation, new_gen);
