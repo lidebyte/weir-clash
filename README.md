@@ -62,12 +62,12 @@ Images show the native shell with mock data only; no real subscriptions or node 
 
 | Package | Chinese build | English build |
 | --- | --- | --- |
-| Installer (Recommended) | [`Weir-zh-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-Setup.exe) | [`Weir-en-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-Setup.exe) |
-| Portable | [`Weir-zh-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-portable.zip) | [`Weir-en-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-portable.zip) |
+| Portable (Recommended) | [`Weir-zh-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-portable.zip) | [`Weir-en-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-portable.zip) |
+| Installer | [`Weir-zh-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-Setup.exe) | [`Weir-en-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-Setup.exe) |
 
-Installers run per user without UAC, install to `%LocalAppData%\Programs\Weir`, and preserve the existing `runtime/` folder on upgrade. Portable archives contain the root `Weir.exe`, `bin/`, and the `.portable` marker. Browse every asset on the [Releases page](https://github.com/weir9943/weir-clash/releases/latest).
+Portable archives contain the root `Weir.exe`, `bin/`, and the `.portable` marker. Installers run per user without UAC, install to `%LocalAppData%\Programs\Weir`, and preserve the existing `runtime/` folder on upgrade. Browse every asset on the [Releases page](https://github.com/weir9943/weir-clash/releases/latest).
 
-Portable archives are intended for inspection or side-by-side use; installers are the recommended upgrade path for existing users.
+Portable archives are the primary download for new installations; installers remain available for per-user deployment and upgrading existing installations.
 
 > [!NOTE]
 > Weir follows a single signed Dev rolling track. Every release, including the current `Latest` build, is a Dev build; the rolling `dev` feed manifest always points to the newest signed Dev release. In-app updates and rollback use that feed (`schema=2` / `min_contract=2`).

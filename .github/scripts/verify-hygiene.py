@@ -966,6 +966,19 @@ def check_release_pins(root: Path):
         failures.append("release_manifest.py does not read mihomo version from release-pins.json")
     if 'hashlib.sha256(package_data).hexdigest()' not in manifest_text:
         failures.append("release_manifest.py package digest must be computed from the portable zip")
+    if (
+        'zh_portable = "\\u4e2d\\u6587\\u4fbf\\u643a\\u7248 Weir-zh-portable.zip"' not in release_text
+        or 'en_portable = "English Portable Weir-en-portable.zip"' not in release_text
+        or 'zh_install = "\\u5b89\\u88c5\\u7248 Weir-zh-Setup.exe"' not in release_text
+        or 'en_install = "Installer Weir-en-Setup.exe"' not in release_text
+    ):
+        failures.append("release.yml download table labels must promote portable builds")
+    portable_row = 'f"| [**{zh_portable}**]({base}/Weir-zh-portable.zip) | [**{en_portable}**]({base}/Weir-en-portable.zip) |\\n"'
+    installer_row = 'f"| [{zh_install}]({base}/Weir-zh-Setup.exe) | [{en_install}]({base}/Weir-en-Setup.exe) |"'
+    if portable_row not in release_text or installer_row not in release_text:
+        failures.append("release.yml download table must promote portable builds in the primary row")
+    elif release_text.find(portable_row) > release_text.find(installer_row):
+        failures.append("release.yml download table must list the portable row before installers")
     if "-Task manifest" not in release_text or "-SignKey" not in release_text:
         failures.append("release.yml must build and Minisign-sign Dev manifests through build_release.ps1")
     if 'export WEIR_FEED_TAG="${WEIR_PIN_TAG:' not in release_text:

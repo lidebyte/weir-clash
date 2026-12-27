@@ -12,6 +12,7 @@ use gpui_kit::component::{
     dialog::DialogEntrance,
     h_flex,
     input::Input,
+    scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -52,6 +53,26 @@ static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub(crate) fn rules() -> &'static IssueRules {
     &RULES
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FeedbackDialogLayout {
+    pub width: f32,
+    pub max_height: f32,
+    pub scrollable: bool,
+    pub footer_fixed: bool,
+}
+
+pub(crate) fn feedback_dialog_layout(
+    viewport_width: f32,
+    viewport_height: f32,
+) -> FeedbackDialogLayout {
+    FeedbackDialogLayout {
+        width: 532.0_f32.min((viewport_width - 48.0).max(320.0)).max(320.0),
+        max_height: (viewport_height - 96.0).clamp(280.0, 640.0),
+        scrollable: true,
+        footer_fixed: true,
+    }
 }
 
 /// Rule 1 + Rule 2 from the product spec: stable builds never render the `!`
@@ -477,7 +498,11 @@ impl WeirApp {
         steps.update(cx, |state, cx| state.set_value("", window, cx));
         let weak = cx.weak_entity();
         window.open_dialog(cx, move |dialog, window, _| {
-            let dialog_w = 532.0_f32.min(window.viewport_size().width.as_f32() - 48.0).max(320.0);
+            let dialog_w = feedback_dialog_layout(
+                window.viewport_size().width.as_f32(),
+                window.viewport_size().height.as_f32(),
+            )
+            .width;
             let weak_dialog = weak.clone();
             dialog
                 .close_button(true)
@@ -491,6 +516,10 @@ impl WeirApp {
                     };
                     let app = entity.read(cx);
                     let p = palette(app.dark);
+                    let layout = feedback_dialog_layout(
+                        window.viewport_size().width.as_f32(),
+                        window.viewport_size().height.as_f32(),
+                    );
                     let dpi = current_dpi(window);
                     let draft = current_draft(app, cx, dpi);
                     let category_check = check_category(app.feedback_category.as_deref());
@@ -680,13 +709,14 @@ impl WeirApp {
                                             let checked = app.feedback_include_diag;
                                             h_flex()
                                                 .id("feedback-include-diag")
+                                                .w_full()
                                                 .role(Role::Button)
                                                 .aria_label(weir_text!(
                                                     "同时生成脱敏诊断文件并打开目录",
                                                     "Also export a redacted diagnostics file and open its folder"
                                                 ))
                                                 .cursor_pointer()
-                                                .items_center()
+                                                .items_start()
                                                 .gap(px(8.))
                                                 .pt(px(2.))
                                                 .on_click(move |_, _window, cx| {
@@ -699,6 +729,7 @@ impl WeirApp {
                                                 .child(
                                                     div()
                                                         .flex_shrink_0()
+                                                        .mt(px(1.))
                                                         .size(px(15.))
                                                         .rounded(px(4.))
                                                         .border_1()
@@ -718,6 +749,9 @@ impl WeirApp {
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .line_height(px(16.))
                                                         .text_size(px(11.5))
                                                         .text_color(p.fg)
                                                         .child(weir_text!(
@@ -760,6 +794,13 @@ impl WeirApp {
                     let weak_submit = weak_dialog.clone();
                     let weak_copy = weak_dialog.clone();
                     let weak_hide = weak_dialog.clone();
+                    let cancel_button = Button::new("feedback-cancel")
+                        .ghost()
+                        .h(px(36.))
+                        .px(px(14.))
+                        .rounded(px(999.))
+                        .label(weir_text!("取消", "Cancel"))
+                        .on_click(|_, window, cx| window.close_dialog(cx));
                     let submit_button = Button::new("feedback-submit-github")
                         .primary()
                         .h(px(36.))
@@ -793,6 +834,7 @@ impl WeirApp {
 
                     let mut footer = v_flex()
                         .w_full()
+                        .flex_shrink_0()
                         .gap(px(8.))
                         .pt(px(12.))
                         .child(
@@ -801,7 +843,8 @@ impl WeirApp {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(submit_button)
-                                .child(copy_button),
+                                .child(copy_button)
+                                .child(cancel_button),
                         );
                     if build_info::FEEDBACK_ENABLED {
                         footer = footer.child(
@@ -837,8 +880,21 @@ impl WeirApp {
                                 ),
                         );
                     }
-                    body = body.child(footer);
-                    content.child(body)
+                    let scroll_body = div()
+                        .id("feedback-scroll")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(body);
+                    content.child(
+                        v_flex()
+                            .w_full()
+                            .max_h(px(layout.max_height))
+                            .gap(px(8.))
+                            .child(scroll_body)
+                            .child(footer),
+                    )
                 })
         });
         cx.notify();
@@ -1028,6 +1084,43 @@ mod tests {
         assert!(url.contains("summary="));
         assert!(url.contains("steps="));
         assert!(url.contains("environment="));
+    }
+
+    #[test]
+    fn feedback_diag_checkbox_label_wraps_without_truncation() {
+        let source = include_str!("feedback.rs");
+        let row_start = source
+            .find("feedback-include-diag")
+            .expect("feedback diagnostics checkbox row");
+        let row_end = source[row_start..]
+            .find("feedback-scroll")
+            .map(|offset| row_start + offset)
+            .expect("feedback scroll container after checkbox row");
+        let row_source = &source[row_start..row_end];
+        assert!(
+            row_source.contains(".w_full()"),
+            "checkbox row must span the available dialog width"
+        );
+        assert!(
+            row_source.contains(".items_start()"),
+            "checkbox must align with the first wrapped label line"
+        );
+        assert!(
+            row_source.contains(".flex_1()"),
+            "label must take the remaining row width"
+        );
+        assert!(
+            row_source.contains(".min_w_0()"),
+            "label must shrink below its intrinsic single-line width"
+        );
+        assert!(
+            !row_source.contains(".truncate()"),
+            "diagnostics label must wrap instead of clipping the English suffix"
+        );
+        assert!(
+            row_source.contains("issue when submitting)"),
+            "English diagnostics label must keep the complete suffix"
+        );
     }
 
     #[test]

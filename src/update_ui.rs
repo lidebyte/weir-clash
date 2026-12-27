@@ -17,7 +17,7 @@ use weir_updater::{
 
 use crate::app::WeirApp;
 use crate::dot_matrix_loader::DotMatrixEntity;
-use crate::theme::{MONO_FAMILY, Palette, palette};
+use crate::theme::{MONO_FAMILY, Palette, TITLEBAR_H, palette};
 
 const CARD_WIDTH: f32 = 388.;
 const CARD_WIDTH_COMPACT: f32 = 344.;
@@ -25,15 +25,92 @@ const CARD_BOTTOM: f32 = 78.;
 const CARD_BOTTOM_COMPACT: f32 = 68.;
 const CARD_RIGHT: f32 = 20.;
 const CARD_RIGHT_COMPACT: f32 = 16.;
+const OVERVIEW_CARD_TOP_OFFSET: f32 = 6.;
+const OVERVIEW_CARD_RING_GAP: f32 = 8.;
+const OVERVIEW_CARD_MIN_WIDTH: f32 = 320.;
 const UPDATE_CARD_RESERVE: f32 = 112.;
 const UPDATE_CARD_RESERVE_DOWNLOADING: f32 = 126.;
 const UPDATE_CARD_OVERVIEW_MIN_HEIGHT: f32 = 740.;
-pub(crate) const BOTTOM_CAPSULE_HEIGHT: f32 = 36.;
+pub(crate) const BOTTOM_CAPSULE_MIN_HEIGHT: f32 = 36.;
+pub(crate) const BOTTOM_CAPSULE_HEIGHT: f32 = 46.;
+pub(crate) const BOTTOM_CAPSULE_TEXT_MAX_LINES: usize = 2;
+pub(crate) const BOTTOM_CAPSULE_TEXT_LINE_HEIGHT: f32 = 15.;
+pub(crate) const BOTTOM_CAPSULE_TEXT_MAX_HEIGHT: f32 = 30.;
 pub(crate) const BOTTOM_CAPSULE_CARD_GAP: f32 = 8.;
 pub(crate) const UPDATE_CARD_CAPSULE_CLEARANCE: f32 =
     BOTTOM_CAPSULE_HEIGHT + BOTTOM_CAPSULE_CARD_GAP;
 const UPDATE_CARD_FLOW_HEIGHT: f32 = 0.;
 const BOTTOM_CAPSULE_FLOW_HEIGHT: f32 = 0.;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OverlayRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+#[cfg(test)]
+impl OverlayRect {
+    pub(crate) fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+#[cfg(test)]
+const UPDATE_CARD_GEOMETRY_HEIGHT_BOUND: f32 = 160.;
+
+#[cfg(test)]
+fn overview_details_button_rect(
+    compact: bool,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> OverlayRect {
+    use crate::page_layout::{page_content_left, page_content_width, page_pad_x};
+
+    let inner_right = page_content_left(viewport_width) + page_content_width(viewport_width)
+        - page_pad_x(compact);
+    let card_px = if compact { 13. } else { 16. };
+    let node_height = if compact { 62. } else { 74. };
+    let content_padding_bottom = if compact { 8. } else { 12. };
+    let node_bottom = viewport_height - bottom_nav_height(compact) - content_padding_bottom;
+    let node_top = node_bottom - node_height;
+    let button_right = inner_right - card_px;
+    let button_left = button_right - 96.;
+    let button_top = node_top + (node_height - 30.) * 0.5;
+    OverlayRect {
+        left: button_left,
+        top: button_top,
+        right: button_right,
+        bottom: button_top + 30.,
+    }
+}
+
+#[cfg(test)]
+fn overview_update_card_rect(
+    card: &UpdateCardState,
+    compact: bool,
+    viewport_width: f32,
+    viewport_height: f32,
+    capsule_present: bool,
+) -> Option<OverlayRect> {
+    if !update_card_should_float(card, false, capsule_present, true, compact, viewport_height) {
+        return None;
+    }
+    let placement = overview_update_card_placement(viewport_width);
+    let right = viewport_width - placement.right;
+    let top = placement.top;
+    Some(OverlayRect {
+        left: right - placement.width,
+        top,
+        right,
+        bottom: top + UPDATE_CARD_GEOMETRY_HEIGHT_BOUND,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BottomOverlayMetrics {
@@ -88,6 +165,31 @@ pub(crate) fn bottom_capsule_overlay_placement(compact: bool) -> BottomCapsuleOv
     }
 }
 
+pub(crate) fn bottom_capsule_safe_padding(capsule_visible: bool) -> f32 {
+    if capsule_visible {
+        BOTTOM_CAPSULE_HEIGHT + 12.
+    } else {
+        0.
+    }
+}
+
+pub(crate) fn capsule_tooltip_text(raw: &str) -> String {
+    weir_diagnostics::redact_text(raw).trim().to_string()
+}
+
+pub(crate) fn compact_update_entry_should_show(
+    card: &UpdateCardState,
+    hidden: bool,
+    overview_page: bool,
+    compact: bool,
+    viewport_height: f32,
+) -> bool {
+    !hidden
+        && !matches!(card, UpdateCardState::Hidden)
+        && overview_page
+        && !update_card_should_float(card, false, false, true, compact, viewport_height)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct UpdateCardOverlayPlacement {
     pub absolute: bool,
@@ -117,6 +219,28 @@ pub(crate) fn update_card_overlay_placement(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OverviewUpdateCardPlacement {
+    pub top: f32,
+    pub right: f32,
+    pub width: f32,
+}
+
+pub(crate) fn overview_update_card_placement(viewport_width: f32) -> OverviewUpdateCardPlacement {
+    let viewport_width = if viewport_width.is_finite() && viewport_width > 0. {
+        viewport_width
+    } else {
+        crate::page_layout::PAGE_MAX_WIDTH
+    };
+    let ring_right = viewport_width * 0.5 + crate::overview::OVERVIEW_RING_MAX_DIAMETER * 0.5;
+    let available_width = viewport_width - CARD_RIGHT - (ring_right + OVERVIEW_CARD_RING_GAP);
+    OverviewUpdateCardPlacement {
+        top: TITLEBAR_H + OVERVIEW_CARD_TOP_OFFSET,
+        right: CARD_RIGHT,
+        width: available_width.clamp(OVERVIEW_CARD_MIN_WIDTH, CARD_WIDTH),
+    }
+}
+
 pub(crate) fn update_card_reserve_height(card: &UpdateCardState) -> f32 {
     match card {
         UpdateCardState::Hidden => 0.,
@@ -134,12 +258,16 @@ pub(crate) fn update_card_should_float(
     hidden: bool,
     _capsule_present: bool,
     overview_page: bool,
+    compact: bool,
     viewport_height: f32,
 ) -> bool {
     if hidden || matches!(card, UpdateCardState::Hidden) {
         return false;
     }
     if overview_page {
+        if compact {
+            return false;
+        }
         let extra = update_card_reserve_height(card) - UPDATE_CARD_RESERVE;
         if viewport_height < UPDATE_CARD_OVERVIEW_MIN_HEIGHT + extra {
             return false;
@@ -185,6 +313,13 @@ pub(crate) enum UpdateCardState {
         version: String,
         reason: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactUpdateAction {
+    WhatsNew,
+    Notes,
+    Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1547,6 +1682,7 @@ impl WeirApp {
 
     pub(crate) fn floating_update_card_allowed(
         &self,
+        compact: bool,
         capsule_present: bool,
         overview_page: bool,
         viewport_height: f32,
@@ -1556,7 +1692,150 @@ impl WeirApp {
             self.update_ui.hidden,
             capsule_present,
             overview_page,
+            compact,
             viewport_height,
+        )
+    }
+
+    pub(crate) fn render_compact_update_entry(
+        &self,
+        compact: bool,
+        overview_page: bool,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !compact_update_entry_should_show(
+            &self.update_ui.card,
+            self.update_ui.hidden,
+            overview_page,
+            compact,
+            viewport_height,
+        ) {
+            return None;
+        }
+        let p = palette(self.dark);
+        let weak = cx.weak_entity();
+        let (icon, text, action) = match &self.update_ui.card {
+            UpdateCardState::Hidden => return None,
+            UpdateCardState::WhatsNew { version, .. } => (
+                IconName::Star,
+                format!(
+                    weir_text!("新功能 · 已更新到 {}", "What's new · running {}"),
+                    version
+                ),
+                Some((
+                    "compact-update-whats-new",
+                    weir_text!("查看更新", "View update"),
+                    CompactUpdateAction::WhatsNew,
+                )),
+            ),
+            UpdateCardState::Available { version, .. } => (
+                IconName::Bell,
+                format!(
+                    weir_text!("发现开发版 v{}", "Dev build v{} available"),
+                    version
+                ),
+                Some((
+                    "compact-update-available",
+                    weir_text!("查看更新", "View update"),
+                    CompactUpdateAction::Notes,
+                )),
+            ),
+            UpdateCardState::Downloading {
+                version,
+                downloaded,
+                total,
+                verifying,
+            } => (
+                IconName::Loader,
+                download_status_line(version, *downloaded, *total, *verifying),
+                None,
+            ),
+            UpdateCardState::Failed { version, .. } => (
+                IconName::TriangleAlert,
+                format!(
+                    weir_text!("下载失败 · v{}", "Download failed · v{}"),
+                    version
+                ),
+                Some((
+                    "compact-update-retry",
+                    weir_text!("重试下载", "Retry download"),
+                    CompactUpdateAction::Retry,
+                )),
+            ),
+            UpdateCardState::Ready { version, .. } => (
+                IconName::Check,
+                format!(
+                    weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
+                    version
+                ),
+                Some((
+                    "compact-update-ready",
+                    weir_text!("查看更新", "View update"),
+                    CompactUpdateAction::Notes,
+                )),
+            ),
+        };
+        let action_button = action.map(|(id, label, kind)| {
+            let weak_button = weak.clone();
+            update_card_button(id, label.to_string(), p)
+                .outline()
+                .on_click(move |_, window, cx| {
+                    let weak_button = weak_button.clone();
+                    match kind {
+                        CompactUpdateAction::Retry => {
+                            let _ = weak_button.update(cx, |app, cx| {
+                                app.start_update_download(cx);
+                            });
+                        }
+                        CompactUpdateAction::Notes | CompactUpdateAction::WhatsNew => {
+                            let opened = weak_button.update(cx, |app, cx| {
+                                let home = crate::config::runtime_home();
+                                let opened = if kind == CompactUpdateAction::WhatsNew {
+                                    app.update_ui.open_whats_new_modal(&home)
+                                } else {
+                                    app.update_ui.open_notes_modal(&home)
+                                };
+                                if opened {
+                                    cx.notify();
+                                }
+                                opened
+                            });
+                            if opened.unwrap_or(false) {
+                                let _ = weak_button.update(cx, |app, cx| {
+                                    app.open_update_notes_dialog(window, cx);
+                                });
+                            }
+                        }
+                    }
+                })
+                .into_any_element()
+        });
+        Some(
+            h_flex()
+                .id("compact-update-entry")
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .px(px(if compact { 16. } else { 24. }))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(p.border)
+                .bg(p.surface)
+                .child(icon_block(icon, p, 26., 8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.fg)
+                        .child(text),
+                )
+                .when_some(action_button, |this, button| this.child(button))
+                .into_any_element(),
         )
     }
 
@@ -1564,6 +1843,8 @@ impl WeirApp {
         &self,
         compact: bool,
         capsule_present: bool,
+        overview_page: bool,
+        viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.update_ui.card_is_visible() {
@@ -1571,12 +1852,22 @@ impl WeirApp {
         }
         let p = palette(self.dark);
         let weak = cx.weak_entity();
-        let width = if compact {
-            CARD_WIDTH_COMPACT
+        let (width, right, top, bottom) = if overview_page {
+            let placement = overview_update_card_placement(viewport_width);
+            (placement.width, placement.right, Some(placement.top), None)
         } else {
-            CARD_WIDTH
+            let placement = update_card_overlay_placement(compact, capsule_present);
+            (
+                if compact {
+                    CARD_WIDTH_COMPACT
+                } else {
+                    CARD_WIDTH
+                },
+                placement.right,
+                None,
+                Some(placement.bottom),
+            )
         };
-        let placement = update_card_overlay_placement(compact, capsule_present);
         let card = match &self.update_ui.card {
             UpdateCardState::Hidden => return None,
             UpdateCardState::WhatsNew { version, .. } => {
@@ -1968,7 +2259,7 @@ impl WeirApp {
         let animation_key = update_card_animation_key(&self.update_ui.card);
         let motion_ms = crate::motion_polish::effective_motion_ms(
             crate::motion_polish::OVERLAY_MS,
-            self.settings.reduce_motion,
+            self.reduce_motion_enabled(),
         );
         let shadow = BoxShadow::new(
             px(0.),
@@ -1980,8 +2271,9 @@ impl WeirApp {
             div()
                 .id("update-floating-card")
                 .absolute()
-                .right(px(placement.right))
-                .bottom(px(placement.bottom))
+                .right(px(right))
+                .when_some(top, |this, top| this.top(px(top)))
+                .when_some(bottom, |this, bottom| this.bottom(px(bottom)))
                 .w(px(width))
                 .rounded(px(12.))
                 .border_1()
@@ -1996,8 +2288,14 @@ impl WeirApp {
                     Animation::new(Duration::from_millis(motion_ms))
                         .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
                     move |this, delta| {
-                        this.opacity(0.55 + 0.45 * delta)
-                            .bottom(px(placement.bottom - 6. * (1. - delta)))
+                        let this = this.opacity(0.55 + 0.45 * delta);
+                        if let Some(top) = top {
+                            this.top(px(top - 6. * (1. - delta)))
+                        } else if let Some(bottom) = bottom {
+                            this.bottom(px(bottom - 6. * (1. - delta)))
+                        } else {
+                            this
+                        }
                     },
                 )
                 .into_any_element(),
@@ -2117,7 +2415,8 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        UpdateCardState, UpdateModalKind, UpdateUiState, download_status_line,
+        UpdateCardState, UpdateModalKind, UpdateUiState, compact_update_entry_should_show,
+        download_status_line, overview_details_button_rect, overview_update_card_rect,
         update_card_reserve_height, update_card_should_float,
     };
     use std::fs;
@@ -2260,6 +2559,76 @@ mod tests {
     }
 
     #[test]
+    fn overview_update_card_never_intersects_node_details_button_in_standard_and_maximized() {
+        let cards = [
+            UpdateCardState::Available {
+                version: "0.3.5-dev.1".into(),
+                notes: notes(),
+            },
+            UpdateCardState::Downloading {
+                version: "0.3.5-dev.1".into(),
+                downloaded: 42,
+                total: 100,
+                verifying: false,
+            },
+            UpdateCardState::Failed {
+                version: "0.3.5-dev.1".into(),
+                reason: "network timeout while downloading the full package".into(),
+            },
+        ];
+        let viewports = [
+            ("standard", 1120.0_f32, 740.0_f32),
+            ("maximized", 1706.67, 1018.67),
+        ];
+        for (name, width, height) in viewports {
+            let details = overview_details_button_rect(false, width, height);
+            let ring_right = width * 0.5 + crate::overview::OVERVIEW_RING_MAX_DIAMETER * 0.5;
+            let mut floating_count = 0;
+            for card in &cards {
+                if let Some(card_rect) =
+                    overview_update_card_rect(card, false, width, height, false)
+                {
+                    floating_count += 1;
+                    assert!(
+                        !card_rect.intersects(details),
+                        "{name} update card {card_rect:?} overlaps details button {details:?}"
+                    );
+                    assert!(
+                        card_rect.left >= ring_right + 8.0,
+                        "{name} update card {card_rect:?} must stay clear of the overview ring"
+                    );
+                } else {
+                    assert!(
+                        compact_update_entry_should_show(card, false, true, false, height),
+                        "{name} non-floating card must stay reachable through the compact entry"
+                    );
+                }
+            }
+            assert!(
+                floating_count > 0,
+                "{name} must render a floating overview card for the covered states"
+            );
+            if name == "maximized" {
+                assert_eq!(floating_count, cards.len());
+            }
+        }
+        assert!(
+            overview_update_card_rect(
+                &UpdateCardState::Available {
+                    version: "0.3.5-dev.1".into(),
+                    notes: notes(),
+                },
+                false,
+                1120.0,
+                740.0,
+                false,
+            )
+            .is_some(),
+            "standard overview keeps the floating update card clear of the details row"
+        );
+    }
+
+    #[test]
     fn update_card_yields_to_bottom_capsule_and_keeps_overview_clear() {
         let passive = UpdateCardState::WhatsNew {
             version: "0.3.2-dev-35".into(),
@@ -2280,15 +2649,27 @@ mod tests {
             verifying: false,
         };
         for card in [&passive, &available, &ready] {
-            assert!(update_card_should_float(card, false, false, true, 740.));
+            assert!(update_card_should_float(
+                card, false, false, true, false, 740.
+            ));
             assert!(
-                update_card_should_float(card, false, true, true, 740.),
+                update_card_should_float(card, false, true, true, false, 740.),
                 "capsule avoidance raises the floating card instead of hiding it"
             );
-            assert!(!update_card_should_float(card, false, false, true, 739.));
-            assert!(!update_card_should_float(card, true, false, true, 740.));
+            assert!(!update_card_should_float(
+                card, false, false, true, false, 739.
+            ));
+            assert!(!update_card_should_float(
+                card, true, false, true, false, 740.
+            ));
+            assert!(
+                !update_card_should_float(card, false, false, true, true, 740.),
+                "compact overview falls back to the compact update entry"
+            );
             assert_eq!(update_card_reserve_height(card), 112.);
-            assert!(update_card_should_float(card, false, false, true, 999.));
+            assert!(update_card_should_float(
+                card, false, false, true, false, 999.
+            ));
         }
         assert_eq!(update_card_reserve_height(&downloading), 126.);
         assert!(!update_card_should_float(
@@ -2296,6 +2677,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             740.
         ));
         assert!(update_card_should_float(
@@ -2303,6 +2685,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             760.
         ));
         assert!(update_card_should_float(
@@ -2310,12 +2693,14 @@ mod tests {
             false,
             false,
             false,
+            true,
             640.
         ));
         assert!(update_card_should_float(
             &downloading,
             false,
             true,
+            false,
             false,
             760.
         ));
@@ -2326,6 +2711,7 @@ mod tests {
         );
         assert!(!update_card_should_float(
             &UpdateCardState::Hidden,
+            false,
             false,
             false,
             false,

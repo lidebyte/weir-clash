@@ -349,7 +349,10 @@ impl WeirApp {
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
+                            .id("import-confirm-summary")
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.fg)
@@ -384,12 +387,14 @@ impl WeirApp {
 
         if let Some(notice) = &self.import_notice {
             let weak_close = cx.weak_entity();
+            let tooltip = crate::update_ui::capsule_tooltip_text(notice);
             return Some(
                 h_flex()
                     .id("import-notice-capsule")
                     .max_w(max_w)
                     .w_full()
-                    .h(px(36.))
+                    .min_h(px(crate::update_ui::BOTTOM_CAPSULE_MIN_HEIGHT))
+                    .py(px(7.))
                     .px(px(14.))
                     .gap(px(9.))
                     .items_center()
@@ -405,12 +410,17 @@ impl WeirApp {
                     )
                     .child(
                         div()
+                            .id("import-notice-message")
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
+                            .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                            .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.fg)
+                            .aria_label(tooltip.clone())
+                            .tooltip(crate::widgets::tip(tooltip))
                             .child(notice.clone()),
                     )
                     .child(close_button("import-notice-close", weak_close))

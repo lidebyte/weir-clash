@@ -1089,6 +1089,8 @@ impl WeirApp {
         let table_for_scroll = self.traffic_table.clone();
         let weak_hover = cx.weak_entity();
         let weak_rows = cx.weak_entity();
+        let capsule_safe =
+            crate::update_ui::bottom_capsule_safe_padding(self.bottom_capsule_visible());
         let table_body = if rows.is_empty() {
             render_traffic_empty(p, filtered)
         } else {
@@ -1102,7 +1104,12 @@ impl WeirApp {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scrollbar()
-                .child(v_flex().w_full().children(row_elements))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .pb(px(capsule_safe))
+                        .children(row_elements),
+                )
                 .into_any_element()
         };
         let table_card = v_flex()

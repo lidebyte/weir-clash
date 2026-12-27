@@ -897,7 +897,10 @@ impl WeirApp {
                         List::new(&self.proxies_list)
                             .scrollbar_visible(true)
                             .pt(px(5.))
-                            .pb(px(10.)),
+                            .pb(px(10.
+                                + crate::update_ui::bottom_capsule_safe_padding(
+                                    self.bottom_capsule_visible(),
+                                ))),
                     )
                     .child(
                         div()

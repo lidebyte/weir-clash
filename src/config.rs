@@ -174,7 +174,7 @@ impl WeirApp {
     pub(crate) fn open_config_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         let motion_seq = self.next_drawer_motion_seq();
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
         window.open_sheet_at(Placement::Right, cx, move |sheet, _window, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;
@@ -640,11 +640,15 @@ impl WeirApp {
         let weak_fix = cx.weak_entity();
         let weak_close = cx.weak_entity();
         let summary = format!("{} · {}", issue.location(), issue.summary);
+        let tooltip =
+            crate::update_ui::capsule_tooltip_text(&format!("{summary}\n{}", issue.detail));
         Some(
             h_flex()
+                .id("config-capsule")
                 .max_w(px(if compact { 700. } else { 860. }))
                 .w_full()
-                .h(px(36.))
+                .min_h(px(crate::update_ui::BOTTOM_CAPSULE_MIN_HEIGHT))
+                .py(px(7.))
                 .px(px(14.))
                 .gap(px(10.))
                 .items_center()
@@ -661,12 +665,17 @@ impl WeirApp {
                 )
                 .child(
                     div()
-                        .flex_shrink_1()
+                        .id("config-capsule-message")
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
+                        .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                        .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.fg)
+                        .aria_label(tooltip.clone())
+                        .tooltip(crate::widgets::tip(tooltip))
                         .child(summary),
                 )
                 .child(
@@ -684,7 +693,6 @@ impl WeirApp {
                             ))
                         }),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
                         .id("config-capsule-fix")

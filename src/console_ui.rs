@@ -498,7 +498,7 @@ impl WeirApp {
             module_bar,
             ("weir-console-modules", module_key),
             crate::motion_polish::SEGMENT_MS,
-            self.settings.reduce_motion,
+            self.reduce_motion_enabled(),
         );
 
         let body: AnyElement = match module {

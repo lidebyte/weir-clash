@@ -15,6 +15,8 @@ use crate::widgets::{
     caps_label, flat_card, latency_text, region_badge, sans_title, status_dot, tip,
 };
 
+pub(crate) const OVERVIEW_RING_MAX_DIAMETER: f32 = 244.;
+
 impl WeirApp {
     fn overview_header(&self, p: Palette, compact: bool) -> impl IntoElement {
         h_flex()
@@ -51,7 +53,7 @@ impl WeirApp {
         let ring_size = match (compact, capsule_reserve) {
             (true, false) => 196.,
             (true, true) => 180.,
-            (false, false) => 244.,
+            (false, false) => OVERVIEW_RING_MAX_DIAMETER,
             (false, true) => 216.,
         };
         let tun_enabled = self.tun_enabled();
@@ -247,7 +249,7 @@ impl WeirApp {
                             ProxyMode::Global => 1,
                             ProxyMode::Direct => 2,
                         },
-                        self.settings.reduce_motion,
+                        self.reduce_motion_enabled(),
                         p,
                         move |mode, _window, cx| {
                             let _ = weak_mode.update(cx, |app, cx| app.set_mode(mode, cx));

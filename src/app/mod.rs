@@ -35,8 +35,8 @@ use crate::update::{UpdaterEvent, spawn_update_loop};
 use crate::update_ui::{UpdateCardState, UpdateUiState, update_card_should_float};
 use crate::widgets::{RadialPulseKind, radial_base_state, tip};
 use weir_contract::{
-    AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SupervisorSnapshot, infer_region,
-    is_informational_node, normalize_region, weir_text,
+    AppWhitelistSnapshot, DataPlaneSnapshot, ProxyNodeSnapshot, SubscriptionSnapshot,
+    SupervisorSnapshot, infer_region, is_informational_node, normalize_region, weir_text,
 };
 
 gpui_kit::actions!(
@@ -402,6 +402,9 @@ pub struct WeirApp {
     pub(crate) proxy_region: Option<&'static str>,
     pub(crate) proxy_sort: NodeSort,
     pub(crate) settings: SettingsState,
+    system_reduce_motion: bool,
+    pub(crate) qa_mock_subscription: Option<SubscriptionSnapshot>,
+    pub(crate) qa_mock_subscription_error: Option<String>,
     pub(crate) proxies_list: Entity<ListState<ProxiesDelegate>>,
     pub(crate) proxies_search: Entity<InputState>,
     pub(crate) traffic_table: Entity<TableState<ConnectionsDelegate>>,
@@ -516,6 +519,14 @@ pub(crate) fn mixed_port_placeholder() -> &'static str {
 /// Builds a gentle, read-only coexistence reminder for external proxies or
 /// third-party TUN adapters. The fingerprint prevents dismissed notices from
 /// reappearing until the external state actually changes.
+pub(crate) fn reset_capsule_fingerprints(
+    external_notice_fp: &mut Option<String>,
+    port_conflict_notice_fp: &mut Option<u16>,
+) {
+    *external_notice_fp = None;
+    *port_conflict_notice_fp = None;
+}
+
 fn external_conflict_notice(
     snapshot: &weir_contract::SupervisorSnapshot,
 ) -> Option<(String, String)> {
@@ -626,6 +637,7 @@ fn overlay_delay_results(
 
 impl WeirApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>, launch: LaunchOptions) -> Self {
+        let system_reduce_motion = cx.reduce_motion();
         let focus_handle = cx.focus_handle();
         let prefs = StoredPrefs::load();
         let settings = SettingsState {
@@ -636,14 +648,40 @@ impl WeirApp {
             agent_control: prefs.agent_control,
             show_dev_bug_button: prefs.show_dev_bug_button,
         };
+        let qa_subscription_mode = if launch.mock {
+            std::env::var("WEIR_QA_SUBSCRIPTION_MODE").ok()
+        } else {
+            None
+        };
+        let qa_mock_subscription = qa_subscription_mode
+            .as_deref()
+            .and_then(crate::mock::qa_mock_subscription);
+        let qa_mock_subscription_error = qa_subscription_mode
+            .as_deref()
+            .and_then(crate::mock::qa_mock_subscription_error);
+        let qa_mock_long_error = if launch.mock
+            && std::env::var("WEIR_QA_NOTICE").ok().as_deref() == Some("long_error")
+        {
+            Some(crate::mock::qa_long_error_message())
+        } else {
+            None
+        };
         let (initial, mock_rx, nodes, active_node_id, initial_proxy_on) = if launch.mock {
-            let (initial, rx) = spawn_mock(MockState::new());
             let nodes = build_nodes();
             let active = launch
                 .node_id
                 .unwrap_or(0)
                 .min(nodes.len().saturating_sub(1));
-            (initial, Some(rx), nodes, active, true)
+            let qa_traffic = std::env::var("WEIR_QA_TRAFFIC_MODE").ok();
+            if let Some(snapshot) = qa_traffic
+                .as_deref()
+                .and_then(crate::mock::qa_traffic_snapshot)
+            {
+                (snapshot, None, nodes, active, true)
+            } else {
+                let (initial, rx) = spawn_mock(MockState::new());
+                (initial, Some(rx), nodes, active, true)
+            }
         } else {
             (Snapshot::empty(), None, Vec::new(), 0, false)
         };
@@ -860,7 +898,10 @@ impl WeirApp {
         let radial = cx.new(|_| RadialEntity::new());
         let dot_matrix_update = cx.new(|_| DotMatrixEntity::new(18.));
         let dot_matrix_console = cx.new(|_| DotMatrixEntity::new(12.));
-        cx.set_reduce_motion(settings.reduce_motion);
+        cx.set_reduce_motion(crate::motion_polish::effective_reduce_motion(
+            settings.reduce_motion,
+            system_reduce_motion,
+        ));
         let stats_enabled = std::env::var("WEIR_UI_STATS")
             .map(|value| value.trim() == "1")
             .unwrap_or(false);
@@ -872,13 +913,43 @@ impl WeirApp {
             && weir_contract::build_info::IS_DEV_BUILD
             && !launch.mock;
         let update_home = crate::config::runtime_home();
-        let update_ui = UpdateUiState::load(
+        let mut update_ui = UpdateUiState::load(
             &update_home,
             weir_contract::build_info::DISPLAY_VERSION,
             launch.mock,
             simulate_update_available,
             prefs.update_mode != "off" || simulate_update_available,
         );
+        if launch.mock {
+            match std::env::var("WEIR_QA_UPDATE_STATE").ok().as_deref() {
+                Some("downloading") => {
+                    update_ui.card = UpdateCardState::Downloading {
+                        version: "0.3.5-dev.1".into(),
+                        downloaded: 42_000_000,
+                        total: 100_000_000,
+                        verifying: false,
+                    };
+                    update_ui.hidden = false;
+                }
+                Some("verifying") => {
+                    update_ui.card = UpdateCardState::Downloading {
+                        version: "0.3.5-dev.1".into(),
+                        downloaded: 100_000_000,
+                        total: 100_000_000,
+                        verifying: true,
+                    };
+                    update_ui.hidden = false;
+                }
+                Some("available") => {
+                    update_ui.card = UpdateCardState::Available {
+                        version: "0.3.5-dev.1".into(),
+                        notes: Vec::new(),
+                    };
+                    update_ui.hidden = false;
+                }
+                _ => {}
+            }
+        }
         let (updater_rx, updater_tx) = if simulate_update_available {
             let (tx, rx) = std::sync::mpsc::channel();
             (rx, tx)
@@ -954,6 +1025,9 @@ impl WeirApp {
             proxy_region: None,
             proxy_sort: NodeSort::Default,
             settings,
+            system_reduce_motion,
+            qa_mock_subscription,
+            qa_mock_subscription_error,
             proxies_list,
             proxies_search,
             traffic_table,
@@ -980,7 +1054,7 @@ impl WeirApp {
             core_pending: false,
             tun_notice: None,
             takeover_notice: None,
-            tun_error: None,
+            tun_error: qa_mock_long_error,
             external_notice: None,
             external_notice_fp: None,
             version_notice: None,
@@ -1216,6 +1290,13 @@ impl WeirApp {
             .unwrap_or(false)
     }
 
+    pub(crate) fn reduce_motion_enabled(&self) -> bool {
+        crate::motion_polish::effective_reduce_motion(
+            self.settings.reduce_motion,
+            self.system_reduce_motion,
+        )
+    }
+
     pub(crate) fn takeover_memory(&self) -> Option<TakeoverMemory> {
         TakeoverMemory::from_snapshot(
             self.supervisor
@@ -1226,7 +1307,7 @@ impl WeirApp {
 
     /// Forwards a transient pulse to the radial child entity only.
     pub(crate) fn trigger_radial_pulse(&mut self, kind: RadialPulseKind, cx: &mut Context<Self>) {
-        if self.settings.reduce_motion || self.window_paused || self.page != Page::Overview {
+        if self.reduce_motion_enabled() || self.window_paused || self.page != Page::Overview {
             return;
         }
         self.radial
@@ -1240,7 +1321,7 @@ impl WeirApp {
             self.config.issue.is_some(),
         );
         let testing_progress = self.testing_progress();
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
         let paused = self.window_paused;
         let active = self.page == Page::Overview && self.console.is_none();
         self.radial.update(cx, |radial, cx| {
@@ -1254,7 +1335,8 @@ impl WeirApp {
     }
 
     pub(crate) fn sync_dot_matrix_loaders(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
+        let compact = is_compact(window);
         let viewport_height = window.viewport_size().height.as_f32();
         let card_mode = match &self.update_ui.card {
             UpdateCardState::Downloading { verifying, .. } => Some(if *verifying {
@@ -1271,6 +1353,7 @@ impl WeirApp {
                 self.update_ui.hidden,
                 false,
                 self.page == Page::Overview,
+                compact,
                 viewport_height,
             );
         self.dot_matrix_update.update(cx, |loader, cx| {
@@ -1484,6 +1567,10 @@ impl WeirApp {
         self.takeover_notice = None;
         self.external_notice = None;
         self.version_notice = None;
+        reset_capsule_fingerprints(
+            &mut self.external_notice_fp,
+            &mut self.port_conflict_notice_fp,
+        );
         cx.notify();
     }
 
@@ -3094,6 +3181,12 @@ impl WeirApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !crate::command::command_palette_open_allowed(
+            self.console.is_some(),
+            window.has_active_dialog(cx),
+        ) {
+            return;
+        }
         self.open_command_palette(window, cx);
     }
 

@@ -538,7 +538,10 @@ impl WeirApp {
         match key {
             "reduce_motion" => {
                 self.settings.reduce_motion = value;
-                cx.set_reduce_motion(value);
+                cx.set_reduce_motion(crate::motion_polish::effective_reduce_motion(
+                    value,
+                    self.system_reduce_motion,
+                ));
                 self.sync_radial(cx);
             }
             "start_minimized" => self.settings.start_minimized = value,

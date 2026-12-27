@@ -21,6 +21,10 @@ pub(crate) fn effective_motion_ms(base_ms: u64, reduce_motion: bool) -> u64 {
     if reduce_motion { 0 } else { base_ms }
 }
 
+pub(crate) fn effective_reduce_motion(preference: bool, system: bool) -> bool {
+    preference || system
+}
+
 pub(crate) fn fade_progress(delta: f32, reduce_motion: bool) -> f32 {
     if reduce_motion {
         1.0

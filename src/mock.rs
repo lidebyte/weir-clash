@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
 use std::time::Duration;
 
-use weir_contract::weir_text;
+use weir_contract::{SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage, weir_text};
 
 pub const PUSH_INTERVAL: Duration = Duration::from_millis(200);
 pub const HISTORY_POINTS: usize = 120;
@@ -232,6 +232,133 @@ impl MockState {
             connections: self.connections.iter().map(|c| c.row.clone()).collect(),
         }
     }
+}
+
+pub(crate) fn qa_mock_subscription(mode: &str) -> Option<SubscriptionSnapshot> {
+    if mode == "empty" {
+        return Some(SubscriptionSnapshot::default());
+    }
+    if !matches!(mode, "multi" | "busy" | "error") {
+        return None;
+    }
+    let entries = vec![
+        SubscriptionEntry {
+            id: "sub-primary".into(),
+            name: weir_text!("主力订阅 · 香港/日本", "Primary subscription · HK/JP").into(),
+            remark: weir_text!("主力线路", "Primary").into(),
+            host: "primary.example.test".into(),
+            active: true,
+            auto_update: true,
+            auto_interval_hours: 24,
+            updated_at: "2026-12-27 09:30".into(),
+            last_error: String::new(),
+            skipped_nodes: 2,
+            total_nodes: 128,
+            usage: SubscriptionUsage {
+                upload: 1_200_000_000,
+                download: 11_200_000_000,
+                total: 100_000_000_000,
+                expire: 1_800_000_000,
+            },
+            has_saved: true,
+        },
+        SubscriptionEntry {
+            id: "sub-backup".into(),
+            name: "Backup Node List".into(),
+            remark: weir_text!("备用节点", "Backup").into(),
+            host: "backup.subscription.example.test".into(),
+            active: false,
+            auto_update: true,
+            auto_interval_hours: 12,
+            updated_at: "2026-12-27 08:15".into(),
+            last_error: String::new(),
+            skipped_nodes: 0,
+            total_nodes: 64,
+            usage: SubscriptionUsage::default(),
+            has_saved: true,
+        },
+        SubscriptionEntry {
+            id: "sub-local".into(),
+            name: "local-demo.yaml".into(),
+            remark: String::new(),
+            host: String::new(),
+            active: false,
+            auto_update: false,
+            auto_interval_hours: 0,
+            updated_at: "2026-12-26 21:40".into(),
+            last_error: String::new(),
+            skipped_nodes: 0,
+            total_nodes: 12,
+            usage: SubscriptionUsage::default(),
+            has_saved: true,
+        },
+    ];
+    Some(SubscriptionSnapshot {
+        entries,
+        active_id: "sub-primary".into(),
+        has_profile: true,
+        busy: mode == "busy",
+        busy_action: if mode == "busy" {
+            "refresh".into()
+        } else {
+            String::new()
+        },
+        last_notice: String::new(),
+        last_notice_error: false,
+        notice_seq: 0,
+    })
+}
+
+pub(crate) fn qa_mock_subscription_error(mode: &str) -> Option<String> {
+    (mode == "error").then(|| {
+        weir_text!(
+            "订阅刷新失败：远程服务器返回 HTTP 503，已保留上一份可用配置；请稍后重试或检查订阅链接。",
+            "Subscription refresh failed: the remote server returned HTTP 503; the last working profile is kept. Retry later or check the subscription URL."
+        )
+        .to_string()
+    })
+}
+
+pub(crate) fn qa_traffic_snapshot(mode: &str) -> Option<Snapshot> {
+    match mode {
+        "zero" => {
+            let history = (0..HISTORY_POINTS)
+                .map(|t| TrafficPoint {
+                    label: format!("t{t}"),
+                    down: 0.0,
+                    up: 0.0,
+                })
+                .collect();
+            Some(Snapshot {
+                tick: HISTORY_POINTS as u64 - 1,
+                ring_phase: 0,
+                jitter: 0,
+                traffic_down: 0.0,
+                traffic_up: 0.0,
+                history,
+                connections: Vec::new(),
+            })
+        }
+        "peak" => {
+            let mut snapshot = MockState::new().snapshot();
+            for point in &mut snapshot.history {
+                point.down *= 8.0;
+                point.up *= 8.0;
+            }
+            snapshot.traffic_down *= 8.0;
+            snapshot.traffic_up *= 8.0;
+            Some(snapshot)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn qa_long_error_message() -> String {
+    weir_text!(
+        "无法应用虚拟网卡配置：本地控制接口 127.0.0.1:17890 连接超时，已保留上一份可用配置；请确认 Weir TUN Service 正在运行并检查端口占用后重试，或打开高级与维护查看诊断信息。",
+        "Could not apply the virtual adapter profile: timed out connecting to 127.0.0.1:17890; the last working profile is still active. Verify Weir TUN Service and check for a port conflict before retrying."
+    )
+    .to_string()
 }
 
 pub fn spawn_mock(mut state: MockState) -> (Snapshot, Receiver<Snapshot>) {

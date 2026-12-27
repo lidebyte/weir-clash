@@ -1134,20 +1134,20 @@ mod tests {
             "showing or hiding the card must never reserve main-content flow height"
         );
         assert!(update_card_should_float(
-            &available, false, false, true, 740.0
+            &available, false, false, true, false, 740.0
         ));
         assert!(
-            update_card_should_float(&available, false, true, true, 740.0),
+            update_card_should_float(&available, false, true, true, false, 740.0),
             "capsule avoidance raises the floating card instead of hiding it or squeezing flow"
         );
         assert!(!update_card_should_float(
-            &hidden, false, false, true, 740.0
+            &hidden, false, false, true, false, 740.0
         ));
         assert!(!update_card_should_float(
-            &available, true, false, true, 740.0
+            &available, true, false, true, false, 740.0
         ));
         assert!(!update_card_should_float(
-            &available, false, true, true, 739.0
+            &available, false, true, true, false, 739.0
         ));
     }
 
@@ -1697,5 +1697,179 @@ mod tests {
         assert!(!maximized.compact);
         let wide = crate::parse_args_from(args(&["--wide"]), false);
         assert!(wide.maximized);
+    }
+
+    #[test]
+    fn smoke_29_capsule_two_line_layout_safe_padding_and_redacted_tooltip() {
+        use crate::update_ui::{
+            BOTTOM_CAPSULE_HEIGHT, BOTTOM_CAPSULE_TEXT_MAX_HEIGHT, BOTTOM_CAPSULE_TEXT_MAX_LINES,
+            bottom_capsule_safe_padding, capsule_tooltip_text,
+        };
+
+        assert_eq!(BOTTOM_CAPSULE_TEXT_MAX_LINES, 2);
+        assert_eq!(BOTTOM_CAPSULE_TEXT_MAX_HEIGHT, 30.0);
+        assert_eq!(bottom_capsule_safe_padding(false), 0.0);
+        assert_eq!(
+            bottom_capsule_safe_padding(true),
+            BOTTOM_CAPSULE_HEIGHT + 12.0
+        );
+        assert_eq!(
+            capsule_tooltip_text("  full notice detail  "),
+            "full notice detail"
+        );
+
+        let view = include_str!("app/view.rs");
+        let config = include_str!("config.rs");
+        let local = include_str!("local_import.rs");
+        let update = include_str!("update.rs");
+        for source in [view, config, local, update] {
+            assert!(source.contains("BOTTOM_CAPSULE_TEXT_MAX_LINES"));
+            assert!(source.contains("BOTTOM_CAPSULE_TEXT_MAX_HEIGHT"));
+            assert!(source.contains(".tooltip("));
+        }
+        assert!(view.contains(".max_h(px(placement.height))"));
+        assert!(local.contains("import-confirm-summary"));
+        let summary_start = local
+            .find("import-confirm-summary")
+            .expect("import summary element");
+        let summary_source = &local[summary_start..(summary_start + 240).min(local.len())];
+        assert!(summary_source.contains(".flex_shrink_1()"));
+        assert!(summary_source.contains(".min_w_0()"));
+        assert!(summary_source.contains(".truncate()"));
+        for source in [
+            include_str!("settings.rs"),
+            include_str!("traffic.rs"),
+            include_str!("proxies.rs"),
+        ] {
+            assert!(source.contains("bottom_capsule_safe_padding"));
+        }
+    }
+
+    #[test]
+    fn smoke_30_low_height_update_entry_keeps_notifications_reachable() {
+        use crate::update_ui::{UpdateCardState, compact_update_entry_should_show};
+
+        let available = UpdateCardState::Available {
+            version: "0.3.5-dev.1".into(),
+            notes: Vec::new(),
+        };
+        let downloading = UpdateCardState::Downloading {
+            version: "0.3.5-dev.1".into(),
+            downloaded: 42,
+            total: 100,
+            verifying: false,
+        };
+        assert!(compact_update_entry_should_show(
+            &available, false, true, false, 739.0
+        ));
+        assert!(!compact_update_entry_should_show(
+            &available, false, true, false, 740.0
+        ));
+        assert!(compact_update_entry_should_show(
+            &downloading,
+            false,
+            true,
+            false,
+            753.0
+        ));
+        assert!(!compact_update_entry_should_show(
+            &downloading,
+            false,
+            true,
+            false,
+            754.0
+        ));
+        assert!(compact_update_entry_should_show(
+            &available, false, true, true, 740.0
+        ));
+        assert!(compact_update_entry_should_show(
+            &downloading,
+            false,
+            true,
+            true,
+            740.0
+        ));
+        assert!(!compact_update_entry_should_show(
+            &available, true, true, false, 640.0
+        ));
+        assert!(!compact_update_entry_should_show(
+            &available, false, false, false, 640.0
+        ));
+        assert!(include_str!("app/view.rs").contains("render_compact_update_entry"));
+        assert!(include_str!("update_ui.rs").contains("compact-update-entry"));
+    }
+
+    #[test]
+    fn smoke_31_feedback_dialog_scroll_and_fixed_footer_compact() {
+        use crate::feedback::feedback_dialog_layout;
+
+        let layout = feedback_dialog_layout(800.0, 640.0);
+        assert!((320.0..=532.0).contains(&layout.width));
+        assert!(layout.max_height <= 640.0 - 80.0);
+        assert!(layout.max_height >= 280.0);
+        assert!(layout.scrollable);
+        assert!(layout.footer_fixed);
+
+        let source = include_str!("feedback.rs");
+        assert!(source.contains("feedback-scroll"));
+        assert!(source.contains("feedback-cancel"));
+        assert!(source.contains(".overflow_y_scrollbar()"));
+        assert!(source.contains(".flex_shrink_0()"));
+    }
+
+    #[test]
+    fn smoke_32_reduce_motion_union_and_console_ctrl_k_guard() {
+        use crate::command::command_palette_open_allowed;
+        use crate::motion_polish::effective_reduce_motion;
+
+        assert!(!effective_reduce_motion(false, false));
+        assert!(effective_reduce_motion(false, true));
+        assert!(effective_reduce_motion(true, false));
+        assert!(effective_reduce_motion(true, true));
+
+        assert!(command_palette_open_allowed(false, false));
+        assert!(!command_palette_open_allowed(true, false));
+        assert!(!command_palette_open_allowed(false, true));
+        assert!(!command_palette_open_allowed(true, true));
+
+        let app = include_str!("app/mod.rs");
+        assert!(app.contains("system_reduce_motion"));
+        assert!(app.contains("effective_reduce_motion("));
+        assert!(include_str!("command.rs").contains("command_palette_open_allowed"));
+        assert!(include_str!("local_import.rs").contains("if self.console.is_some()"));
+    }
+
+    #[test]
+    fn smoke_33_subscription_busy_banner_and_schedule_controls_guard() {
+        use crate::sub_ui::{SubscriptionFeedbackKind, subscription_sheet_feedback};
+
+        let busy =
+            subscription_sheet_feedback(None, Some("saved"), true).expect("busy feedback banner");
+        assert_eq!(busy.kind, SubscriptionFeedbackKind::Busy);
+        assert!(!busy.message.is_empty());
+
+        let error = subscription_sheet_feedback(Some("invalid"), Some("saved"), true)
+            .expect("error feedback");
+        assert_eq!(error.kind, SubscriptionFeedbackKind::Error);
+
+        let success =
+            subscription_sheet_feedback(None, Some("saved"), false).expect("success feedback");
+        assert_eq!(success.kind, SubscriptionFeedbackKind::Success);
+
+        let source = include_str!("sub_ui.rs");
+        assert!(source.contains("IconName::Loader"));
+        assert!(source.contains(".when(!busy, |this| this.cursor_pointer()"));
+    }
+
+    #[test]
+    fn smoke_34_capsule_dismiss_clears_conflict_fingerprints() {
+        use crate::app::reset_capsule_fingerprints;
+
+        let mut external = Some("proxy:127.0.0.1:7890".to_string());
+        let mut port = Some(17890u16);
+        reset_capsule_fingerprints(&mut external, &mut port);
+        assert!(external.is_none());
+        assert!(port.is_none());
+        assert!(include_str!("app/mod.rs").contains("reset_capsule_fingerprints"));
     }
 }

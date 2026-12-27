@@ -236,7 +236,7 @@ impl WeirApp {
         cx.notify();
 
         let motion_seq = self.next_drawer_motion_seq();
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
         window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;

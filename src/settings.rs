@@ -299,7 +299,7 @@ impl WeirApp {
                 ],
                 self.dark,
                 usize::from(self.dark),
-                self.settings.reduce_motion,
+                self.reduce_motion_enabled(),
                 p,
                 move |dark, window, cx| {
                     let _ = weak.update(cx, |app, cx| app.set_dark(dark, window, cx));
@@ -337,7 +337,7 @@ impl WeirApp {
                     AutostartMode::User => 1,
                     AutostartMode::Elevated => 2,
                 },
-                self.settings.reduce_motion,
+                self.reduce_motion_enabled(),
                 p,
                 move |mode, window, cx| {
                     let _ = weak.update(cx, |app, cx| app.set_autostart_mode(mode, window, cx));
@@ -393,7 +393,7 @@ impl WeirApp {
                     "auto" => 2,
                     _ => 1,
                 },
-                self.settings.reduce_motion,
+                self.reduce_motion_enabled(),
                 p,
                 move |mode, _window, cx| {
                     let _ = weak.update(cx, |app, cx| app.set_update_mode(mode, cx));
@@ -778,6 +778,8 @@ impl WeirApp {
         let daily = self.render_settings_daily_card(p, compact, cx);
         let connection = self.render_settings_connection_card(p, compact, cx);
         let footer = self.render_settings_footer(p, cx);
+        let capsule_safe =
+            crate::update_ui::bottom_capsule_safe_padding(self.bottom_capsule_visible());
         div()
             .id("settings-scroll")
             .size_full()
@@ -791,7 +793,7 @@ impl WeirApp {
                         .flex_shrink_0()
                         .px(px(pad_x))
                         .pt(px(if compact { 10. } else { 12. }))
-                        .pb(px(16.))
+                        .pb(px(16. + capsule_safe))
                         .gap(px(8.))
                         .child(sans_title(
                             weir_text!("设置", "Settings"),
@@ -1223,7 +1225,7 @@ fn advanced_agent_row(app: &WeirApp, p: Palette, weak_agent: WeakEntity<WeirApp>
                 AgentControl::ReadOnly => 1,
                 AgentControl::Full => 2,
             },
-            app.settings.reduce_motion,
+            app.reduce_motion_enabled(),
             p,
             move |control, _window, cx| {
                 let _ = weak_agent.update(cx, |app, cx| app.set_agent_control(control, cx));
@@ -1333,7 +1335,7 @@ fn advanced_motion_row(app: &WeirApp, p: Palette, weak: WeakEntity<WeirApp>) -> 
         p,
         switch_control(
             "advanced-reduce-motion",
-            app.settings.reduce_motion,
+            app.reduce_motion_enabled(),
             "reduce_motion",
             weak,
         ),
@@ -1466,7 +1468,7 @@ impl WeirApp {
         self.ensure_autostart_probe(cx);
         let weak = cx.weak_entity();
         let motion_seq = self.next_drawer_motion_seq();
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
         window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;

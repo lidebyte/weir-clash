@@ -21,6 +21,10 @@ pub(crate) fn command_list_max_height(viewport_height: f32) -> f32 {
     (viewport_height - 220.0).clamp(180.0, 560.0)
 }
 
+pub(crate) fn command_palette_open_allowed(console_open: bool, has_active_dialog: bool) -> bool {
+    !console_open && !has_active_dialog
+}
+
 pub(crate) fn command_nodes_caption(node_count: usize, group_count: Option<usize>) -> String {
     match group_count {
         Some(groups) => format!(
@@ -416,7 +420,7 @@ impl WeirApp {
     }
 
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+        if !command_palette_open_allowed(self.console.is_some(), window.has_active_dialog(cx)) {
             return;
         }
         let sections = Rc::new(self.command_snapshot());

@@ -32,27 +32,45 @@ pub(crate) enum LocalYamlReadError {
     InvalidUtf8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubscriptionFeedbackKind {
+    Busy,
+    Success,
+    Error,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubscriptionSheetFeedback {
-    pub is_error: bool,
+    pub kind: SubscriptionFeedbackKind,
     pub message: String,
 }
 
 pub(crate) fn subscription_sheet_feedback(
     error: Option<&str>,
     notice: Option<&str>,
+    busy: bool,
 ) -> Option<SubscriptionSheetFeedback> {
     if let Some(message) = error.map(str::trim).filter(|message| !message.is_empty()) {
         return Some(SubscriptionSheetFeedback {
-            is_error: true,
+            kind: SubscriptionFeedbackKind::Error,
             message: message.to_string(),
+        });
+    }
+    if busy {
+        return Some(SubscriptionSheetFeedback {
+            kind: SubscriptionFeedbackKind::Busy,
+            message: weir_text!(
+                "正在处理订阅请求，请稍候…",
+                "Working on the subscription request, please wait…"
+            )
+            .to_string(),
         });
     }
     notice
         .map(str::trim)
         .filter(|message| !message.is_empty())
         .map(|message| SubscriptionSheetFeedback {
-            is_error: false,
+            kind: SubscriptionFeedbackKind::Success,
             message: message.to_string(),
         })
 }
@@ -181,6 +199,9 @@ pub(crate) fn usage_summary(usage: &SubscriptionUsage) -> Option<String> {
 
 impl WeirApp {
     pub(crate) fn subscription_snapshot(&self) -> SubscriptionSnapshot {
+        if let Some(snapshot) = self.qa_mock_subscription.as_ref() {
+            return snapshot.clone();
+        }
         self.supervisor
             .as_ref()
             .map(|snapshot| snapshot.subscriptions.clone())
@@ -342,6 +363,10 @@ impl WeirApp {
         hours: u16,
         cx: &mut Context<Self>,
     ) {
+        if self.subscription_snapshot().busy {
+            cx.notify();
+            return;
+        }
         self.tun_error = None;
         self.tun_notice =
             Some(weir_text!("正在更新订阅计划…", "Updating subscription schedule…").to_string());
@@ -594,7 +619,7 @@ impl WeirApp {
         self.tun_notice = None;
         let weak = cx.weak_entity();
         let motion_seq = self.next_drawer_motion_seq();
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
         window.open_sheet_at(Placement::Right, cx, move |sheet, _window, cx| {
             let Some(entity) = weak.upgrade() else {
                 return sheet;
@@ -603,13 +628,17 @@ impl WeirApp {
             let p = palette(app.dark);
             let subs = app.subscription_snapshot();
             let input = app.subscription_url_input.clone();
-            let feedback = subscription_sheet_feedback(app.tun_error.as_deref(), app.tun_notice.as_deref())
+            let busy = subs.busy;
+            let feedback_error = app
+                .qa_mock_subscription_error
+                .as_deref()
+                .or(app.tun_error.as_deref());
+            let feedback = subscription_sheet_feedback(feedback_error, app.tun_notice.as_deref(), busy)
                 .map(|feedback| subscription_feedback_banner(feedback, p));
             let weak_add = weak.clone();
             let weak_pick = weak.clone();
             let weak_close = weak.clone();
             let input_for_click = input.clone();
-            let busy = subs.busy;
             let edit_id = app.subscription_edit_id.clone();
             let remark_input = app.subscription_edit_remark_input.clone();
             let url_input = app.subscription_edit_url_input.clone();
@@ -770,7 +799,11 @@ impl WeirApp {
 }
 
 fn subscription_feedback_banner(feedback: SubscriptionSheetFeedback, p: Palette) -> AnyElement {
-    let accent = if feedback.is_error { p.red } else { p.green };
+    let (accent, icon) = match feedback.kind {
+        SubscriptionFeedbackKind::Error => (p.red, IconName::TriangleAlert),
+        SubscriptionFeedbackKind::Busy => (p.amber, IconName::Loader),
+        SubscriptionFeedbackKind::Success => (p.green, IconName::Check),
+    };
     h_flex()
         .id("sub-sheet-feedback")
         .w_full()
@@ -788,11 +821,7 @@ fn subscription_feedback_banner(feedback: SubscriptionSheetFeedback, p: Palette)
                 .pt(px(1.))
                 .text_size(px(14.))
                 .text_color(accent)
-                .child(Icon::new(if feedback.is_error {
-                    IconName::TriangleAlert
-                } else {
-                    IconName::Check
-                })),
+                .child(Icon::new(icon)),
         )
         .child(
             div()
@@ -1101,8 +1130,8 @@ fn subscription_entry_card(
         ];
         for (hours, label) in options {
             let selected = schedule == hours;
-            let weak_schedule = weak.clone();
-            let id_schedule = entry.id.clone();
+            let weak_schedule_click = weak.clone();
+            let id_schedule_click = entry.id.clone();
             schedule_row = schedule_row.child(
                 div()
                     .id(SharedString::from(format!(
@@ -1111,7 +1140,6 @@ fn subscription_entry_card(
                     )))
                     .role(Role::Button)
                     .aria_label(label)
-                    .cursor_pointer()
                     .h(px(24.))
                     .px(px(7.))
                     .flex()
@@ -1124,15 +1152,21 @@ fn subscription_entry_card(
                         FontWeight::NORMAL
                     })
                     .when(selected, |this| this.bg(p.selected).text_color(p.fg))
-                    .when(!selected, |this| {
-                        this.text_color(p.muted)
-                            .hover(move |style| style.bg(p.hover).text_color(p.fg))
+                    .when(!selected, |this| this.text_color(p.muted))
+                    .when(!busy, |this| this.cursor_pointer())
+                    .when(busy, |this| this.opacity(0.45).cursor_not_allowed())
+                    .when(!busy && !selected, |this| {
+                        this.hover(move |style| style.bg(p.hover).text_color(p.fg))
                     })
-                    .on_click(move |_, _window, cx| {
-                        let id = id_schedule.clone();
-                        let _ = weak_schedule.update(cx, |app, cx| {
-                            app.set_subscription_schedule(id, hours, cx);
-                        });
+                    .when(!busy, |this| {
+                        let weak_schedule = weak_schedule_click;
+                        let id_schedule = id_schedule_click;
+                        this.on_click(move |_, _window, cx| {
+                            let id = id_schedule.clone();
+                            let _ = weak_schedule.update(cx, |app, cx| {
+                                app.set_subscription_schedule(id, hours, cx);
+                            });
+                        })
                     })
                     .child(label),
             );
@@ -1157,9 +1191,9 @@ fn subscription_entry_card(
 #[cfg(test)]
 mod tests {
     use super::{
-        LOCAL_YAML_MAX_BYTES, LocalFileImport, LocalYamlReadError, read_local_yaml_file,
-        route_local_file_import, subscription_onboarding_needed, subscription_schedule_hours,
-        subscription_sheet_feedback,
+        LOCAL_YAML_MAX_BYTES, LocalFileImport, LocalYamlReadError, SubscriptionFeedbackKind,
+        read_local_yaml_file, route_local_file_import, subscription_onboarding_needed,
+        subscription_schedule_hours, subscription_sheet_feedback,
     };
     use weir_contract::{SubscriptionEntry, weir_text};
 
@@ -1178,18 +1212,25 @@ mod tests {
 
     #[test]
     fn subscription_sheet_inline_feedback_prefers_errors_and_ignores_blank() {
-        assert_eq!(subscription_sheet_feedback(None, None), None);
-        assert_eq!(subscription_sheet_feedback(Some("  "), Some("\t")), None);
+        assert_eq!(subscription_sheet_feedback(None, None, false), None);
+        assert_eq!(
+            subscription_sheet_feedback(Some("  "), Some("\t"), false),
+            None
+        );
         let error = subscription_sheet_feedback(
             Some("invalid profile input"),
             Some("importing local profile"),
+            false,
         )
         .expect("error feedback");
-        assert!(error.is_error);
+        assert_eq!(error.kind, SubscriptionFeedbackKind::Error);
         assert!(error.message.starts_with("invalid profile"));
-        let notice = subscription_sheet_feedback(None, Some("local profile imported"))
+        let busy = subscription_sheet_feedback(None, Some("local profile imported"), true)
+            .expect("busy feedback");
+        assert_eq!(busy.kind, SubscriptionFeedbackKind::Busy);
+        let notice = subscription_sheet_feedback(None, Some("local profile imported"), false)
             .expect("notice feedback");
-        assert!(!notice.is_error);
+        assert_eq!(notice.kind, SubscriptionFeedbackKind::Success);
         assert_eq!(notice.message, "local profile imported");
     }
 

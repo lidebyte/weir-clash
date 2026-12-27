@@ -216,12 +216,14 @@ impl WeirApp {
         let p = palette(self.dark);
         if self.runtime_read_only {
             let text = crate::config::runtime_read_only_message();
+            let tooltip = crate::update_ui::capsule_tooltip_text(text);
             return Some(
                 h_flex()
                     .id("runtime-readonly-capsule")
                     .max_w(px(if compact { 700. } else { 860. }))
                     .w_full()
-                    .h(px(36.))
+                    .min_h(px(crate::update_ui::BOTTOM_CAPSULE_MIN_HEIGHT))
+                    .py(px(7.))
                     .px(px(14.))
                     .gap(px(10.))
                     .items_center()
@@ -238,12 +240,17 @@ impl WeirApp {
                     )
                     .child(
                         div()
-                            .flex_shrink_1()
+                            .id("runtime-readonly-message")
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
+                            .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                            .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.fg)
+                            .aria_label(tooltip.clone())
+                            .tooltip(crate::widgets::tip(tooltip))
                             .child(text),
                     )
                     .into_any_element(),
@@ -262,12 +269,15 @@ impl WeirApp {
                 .or_else(|| self.external_notice.clone())?;
             (notice, false)
         };
+        let tooltip = crate::update_ui::capsule_tooltip_text(&text);
         let weak_close = cx.weak_entity();
         Some(
             h_flex()
+                .id("tun-capsule")
                 .max_w(px(if compact { 700. } else { 860. }))
                 .w_full()
-                .h(px(36.))
+                .min_h(px(crate::update_ui::BOTTOM_CAPSULE_MIN_HEIGHT))
+                .py(px(7.))
                 .px(px(14.))
                 .gap(px(10.))
                 .items_center()
@@ -291,15 +301,19 @@ impl WeirApp {
                 })
                 .child(
                     div()
-                        .flex_shrink_1()
+                        .id("tun-capsule-message")
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
+                        .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                        .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.fg)
+                        .aria_label(tooltip.clone())
+                        .tooltip(crate::widgets::tip(tooltip))
                         .child(text),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
                         .id("tun-capsule-close")
@@ -354,12 +368,22 @@ impl Render for WeirApp {
         }
         self.capsule_last_visible = capsule_present;
         let capsule_sequence = self.capsule_motion_seq;
-        let reduce_motion = self.settings.reduce_motion;
+        let reduce_motion = self.reduce_motion_enabled();
+        let viewport = window.viewport_size();
+        let viewport_width = viewport.width.as_f32();
+        let viewport_height = viewport.height.as_f32();
+        let overview_page = self.page == Page::Overview;
         let float_update_card = self.floating_update_card_allowed(
+            compact,
             capsule_present,
-            self.page == Page::Overview,
-            window.viewport_size().height.as_f32(),
+            overview_page,
+            viewport_height,
         );
+        let compact_update_entry = if float_update_card {
+            None
+        } else {
+            self.render_compact_update_entry(compact, overview_page, viewport_height, cx)
+        };
         let content = match self.page {
             Page::Overview => self.render_overview(window, cx),
             Page::Proxies => self.render_proxies(window, cx),
@@ -381,7 +405,7 @@ impl Render for WeirApp {
             content
         };
         let update_card = if float_update_card {
-            self.render_update_card(compact, capsule_present, cx)
+            self.render_update_card(compact, capsule_present, overview_page, viewport_width, cx)
         } else {
             None
         };
@@ -405,6 +429,7 @@ impl Render for WeirApp {
             .on_action(cx.listener(Self::on_go_traffic))
             .on_action(cx.listener(Self::on_go_settings))
             .child(self.render_titlebar(cx))
+            .when_some(compact_update_entry, |this, entry| this.child(entry))
             .child(content_region)
             .child(self.render_nav(compact, cx))
             .when_some(capsule, move |this, capsule| {
@@ -417,7 +442,7 @@ impl Render for WeirApp {
                     .left_0()
                     .right_0()
                     .bottom(px(placement.bottom))
-                    .h(px(placement.height))
+                    .max_h(px(placement.height))
                     .w_full()
                     .justify_center()
                     .px(px(if compact { 16. } else { 32. }))

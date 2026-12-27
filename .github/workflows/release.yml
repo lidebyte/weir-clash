@@ -466,15 +466,15 @@ jobs:
           server = server.rstrip("/")
           base = f"{server}/{repo}/releases/download/{tag}"
           mihomo_version = os.environ["MIHOMO_VERSION"]
-          zh_install = "\u4e2d\u6587\u5b89\u88c5\u7248 Weir-zh-Setup.exe"
-          en_install = "English Installer Weir-en-Setup.exe"
-          zh_portable = "\u4fbf\u643a\u7248 Weir-zh-portable.zip"
-          en_portable = "Portable Weir-en-portable.zip"
+          zh_install = "\u5b89\u88c5\u7248 Weir-zh-Setup.exe"
+          en_install = "Installer Weir-en-Setup.exe"
+          zh_portable = "\u4e2d\u6587\u4fbf\u643a\u7248 Weir-zh-portable.zip"
+          en_portable = "English Portable Weir-en-portable.zip"
           details_label = "\u6821\u9a8c\u4e0e\u8bf4\u660e / Verification & notes"
           table = (
-              f"| [**{zh_install}**]({base}/Weir-zh-Setup.exe) | [**{en_install}**]({base}/Weir-en-Setup.exe) |\n"
+              f"| [**{zh_portable}**]({base}/Weir-zh-portable.zip) | [**{en_portable}**]({base}/Weir-en-portable.zip) |\n"
               f"| --- | --- |\n"
-              f"| [{zh_portable}]({base}/Weir-zh-portable.zip) | [{en_portable}]({base}/Weir-en-portable.zip) |"
+              f"| [{zh_install}]({base}/Weir-zh-Setup.exe) | [{en_install}]({base}/Weir-en-Setup.exe) |"
           )
           details = f"""<details>
           <summary>{details_label}</summary>

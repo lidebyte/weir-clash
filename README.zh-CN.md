@@ -62,12 +62,12 @@
 
 | 安装包 | 中文构建 | 英文构建 |
 | --- | --- | --- |
-| 安装程序（推荐） | [`Weir-zh-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-Setup.exe) | [`Weir-en-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-Setup.exe) |
-| 便携包 | [`Weir-zh-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-portable.zip) | [`Weir-en-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-portable.zip) |
+| 便携包（推荐） | [`Weir-zh-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-portable.zip) | [`Weir-en-portable.zip`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-portable.zip) |
+| 安装程序 | [`Weir-zh-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-zh-Setup.exe) | [`Weir-en-Setup.exe`](https://github.com/weir9943/weir-clash/releases/latest/download/Weir-en-Setup.exe) |
 
-安装程序按当前用户安装，无需 UAC，默认安装到 `%LocalAppData%\Programs\Weir`，升级时保留既有的 `runtime/` 目录。便携包包含根目录 `Weir.exe`、`bin/` 与 `.portable` 标记。全部发布资产可在 [Releases 页面](https://github.com/weir9943/weir-clash/releases/latest) 查看。
+便携包包含根目录 `Weir.exe`、`bin/` 与 `.portable` 标记。安装程序按当前用户安装，无需 UAC，默认安装到 `%LocalAppData%\Programs\Weir`，升级时保留既有的 `runtime/` 目录。全部发布资产可在 [Releases 页面](https://github.com/weir9943/weir-clash/releases/latest) 查看。
 
-便携包适合检查或并行试用；对于已有用户，推荐通过安装程序完成升级。
+便携包是新安装的主推下载；安装程序仍可用于当前用户级部署与既有安装的升级。
 
 > [!NOTE]
 > Weir 仅通过单一签名 Dev 滚动轨道分发。所有版本（包括当前标记为 `Latest` 的构建）均为 Dev 开发版；滚动 `dev` feed 始终指向最新签名 Dev 版本。应用内更新与回退均通过该 feed（`schema=2` / `min_contract=2`）完成。
