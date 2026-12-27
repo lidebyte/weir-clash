@@ -591,11 +591,9 @@ impl SubscriptionManager {
         }
         let profile = self.paths.profile_yaml.clone();
         if profile.exists() {
-            let last_good_sub = self.paths.run.join("last-good-subscription.yaml");
-            let _ = fs::copy(&profile, &last_good_sub);
-            let _ = crate::tun::protect_private_file(&last_good_sub);
             let _ = fs::remove_file(&profile);
         }
+        let _ = fs::remove_file(self.paths.run.join("last-good-subscription.yaml"));
         let json_profile = self.paths.profile_json.clone();
         if json_profile.exists() {
             let _ = fs::remove_file(&json_profile);
@@ -2956,6 +2954,42 @@ rules:
             !err.contains("fakeip-direct.example.test"),
             "direct fetch guidance must omit the probe hostname"
         );
+    }
+
+    #[test]
+    fn deleting_the_last_active_subscription_discards_last_good_backup() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-delete-last-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let raw = "proxies:\n  - { name: only, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = manager.prepare_local("only", raw).unwrap();
+        manager.commit_local("only", raw, &cleaned).unwrap();
+        let id = manager.active_id().to_string();
+        fs::write(&paths.profile_yaml, &cleaned.yaml).unwrap();
+        let last_good = paths.run.join("last-good-subscription.yaml");
+        fs::write(&last_good, b"stale-last-good").unwrap();
+
+        let outcome = manager.delete(&id).unwrap();
+
+        assert_eq!(outcome.as_deref(), Some(""));
+        assert!(!paths.profile_yaml.exists());
+        assert!(
+            !last_good.exists(),
+            "the last-good backup must be removed with the last active subscription"
+        );
+        assert!(!paths.profile_json.exists());
+        let snapshot = manager.snapshot();
+        assert!(snapshot.entries.is_empty());
+        assert!(!snapshot.has_profile);
+        let restarted = SubscriptionManager::new(&paths);
+        assert!(restarted.snapshot().entries.is_empty());
+        assert!(!restarted.snapshot().has_profile);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

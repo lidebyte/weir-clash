@@ -88,6 +88,25 @@ pub(super) fn plan_stage(
     remote: &[RemoteProvider],
 ) -> StagePlan {
     let mut plan = StagePlan::default();
+    let mut rejected_seeds = BTreeSet::new();
+
+    for provider in remote {
+        let known_url = previous.remote_providers.get(&provider.destination);
+        let url_changed = known_url.is_some_and(|old| old != &provider.url);
+        let seed_supplied = sources
+            .iter()
+            .any(|source| source.asset.destination == provider.destination);
+        let legacy_seed = previous.assets.contains_key(&provider.destination);
+        // Missing provenance without any seed or recorded legacy cache is treated
+        // like a changed URL and cannot reuse an untrusted runtime file.
+        if url_changed || (known_url.is_none() && !seed_supplied && !legacy_seed) {
+            plan.required_deletes.push(provider.destination.clone());
+            rejected_seeds.insert(provider.destination.clone());
+        }
+        plan.manifest
+            .remote_providers
+            .insert(provider.destination.clone(), provider.url.clone());
+    }
 
     for source in sources {
         let identity = SourceIdentity {
@@ -96,6 +115,11 @@ pub(super) fn plan_stage(
             mtime_ns: source.mtime_ns,
         };
         let destination = source.asset.destination.clone();
+        // A seed is only trusted once its provider URL was already proven;
+        // a changed URL discards both the old cache and the stale seed.
+        if rejected_seeds.contains(&destination) {
+            continue;
+        }
         let recorded = previous.assets.get(&destination);
         // A client syncing a core update back stamps its file like the runtime copy; rewriting
         // the same bytes would fail on a database the running core holds mapped.
@@ -118,16 +142,6 @@ pub(super) fn plan_stage(
         plan.manifest.assets.insert(destination, identity);
     }
 
-    for provider in remote {
-        // Missing provenance is treated like a changed URL and cannot reuse the cache.
-        if previous.remote_providers.get(&provider.destination) != Some(&provider.url) {
-            plan.required_deletes.push(provider.destination.clone());
-        }
-        plan.manifest
-            .remote_providers
-            .insert(provider.destination.clone(), provider.url.clone());
-    }
-
     for recorded in previous
         .assets
         .keys()
@@ -146,19 +160,15 @@ pub(super) fn plan_stage(
     plan
 }
 
-/// Validates provider destinations and rejects conflicting URLs or asset ownership.
+/// Validates provider destinations and rejects conflicting URLs.
+/// A copied seed asset may share a destination with its provider URL provenance.
 pub(super) fn declared_remote_providers(
     declared: &[RemoteProvider],
-    asset_destinations: &BTreeSet<String>,
+    _asset_destinations: &BTreeSet<String>,
 ) -> Result<Vec<RemoteProvider>, ServiceError> {
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     for provider in declared {
         let destination = destination_key(&validate_destination(&provider.destination)?)?;
-        if asset_destinations.contains(&destination) {
-            return Err(invalid_asset(format!(
-                "runtime destination {destination:?} is declared both as a copied asset and as a remote provider"
-            )));
-        }
         match seen.entry(destination) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(provider.url.clone());
@@ -695,15 +705,103 @@ mod tests {
     }
 
     #[test]
-    fn a_destination_claimed_by_both_an_asset_and_a_provider_is_refused() {
-        // Conflicting declarations make file ownership ambiguous.
+    fn a_destination_claimed_by_both_an_asset_and_a_provider_keeps_url_provenance() {
         let declared = [remote("providers/p.yaml", "https://one.example/p.yaml")];
         let assets = BTreeSet::from(["providers/p.yaml".to_owned()]);
 
-        let error = declared_remote_providers(&declared, &assets)
-            .expect_err("one destination cannot be both copied and downloaded");
+        let resolved = declared_remote_providers(&declared, &assets)
+            .expect("a provider may carry both a seeded asset and its source URL");
 
-        assert!(error.message.contains("copied asset"), "{}", error.message);
+        assert_eq!(resolved, declared);
+    }
+
+    #[test]
+    fn a_seeded_provider_cache_with_the_same_url_is_copied_without_deletion() {
+        let previous = manifest(&[], &[("rules/ipcidr.yaml", "https://one.example/ip.yaml")]);
+        let source = asset_source("/app/ip.yaml", "rules/ipcidr.yaml", 64, 42);
+
+        let plan = plan_stage(
+            &previous,
+            &[source],
+            &[remote("rules/ipcidr.yaml", "https://one.example/ip.yaml")],
+        );
+
+        assert!(
+            plan.required_deletes.is_empty(),
+            "an unchanged provider URL must keep its cache"
+        );
+        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(plan.copies[0].destination, "rules/ipcidr.yaml");
+        assert!(
+            plan.manifest
+                .remote_providers
+                .contains_key("rules/ipcidr.yaml")
+        );
+    }
+
+    #[test]
+    fn a_seeded_provider_cache_is_accepted_before_url_provenance_exists() {
+        let previous = manifest(
+            &[("rules/ipcidr.yaml", identity("/app/legacy-ip.yaml", 64, 42))],
+            &[],
+        );
+        let source = asset_source("/app/new-ip.yaml", "rules/ipcidr.yaml", 64, 99);
+        let provider = remote("rules/ipcidr.yaml", "https://one.example/ip.yaml");
+
+        let plan = plan_stage(
+            &previous,
+            std::slice::from_ref(&source),
+            std::slice::from_ref(&provider),
+        );
+        assert!(plan.required_deletes.is_empty());
+        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(
+            plan.manifest
+                .remote_providers
+                .get("rules/ipcidr.yaml")
+                .map(String::as_str),
+            Some("https://one.example/ip.yaml")
+        );
+
+        let fresh = plan_stage(
+            &RuntimeManifest::default(),
+            std::slice::from_ref(&source),
+            std::slice::from_ref(&provider),
+        );
+        assert!(fresh.required_deletes.is_empty());
+        assert_eq!(fresh.copies.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_provider_url_discards_the_cache_and_ignores_the_seed() {
+        let previous = manifest(
+            &[("rules/ipcidr.yaml", identity("/app/old-ip.yaml", 64, 42))],
+            &[("rules/ipcidr.yaml", "https://one.example/old.yaml")],
+        );
+        let source = asset_source("/app/new-ip.yaml", "rules/ipcidr.yaml", 64, 99);
+
+        let plan = plan_stage(
+            &previous,
+            &[source],
+            &[remote("rules/ipcidr.yaml", "https://one.example/new.yaml")],
+        );
+
+        assert_eq!(plan.required_deletes, ["rules/ipcidr.yaml"]);
+        assert!(
+            plan.copies.is_empty(),
+            "a seed for a changed provider URL must not overwrite the cache"
+        );
+        assert!(
+            !plan.manifest.assets.contains_key("rules/ipcidr.yaml"),
+            "an ignored seed must not stay recorded as a copied asset"
+        );
+        assert_eq!(
+            plan.manifest
+                .remote_providers
+                .get("rules/ipcidr.yaml")
+                .map(String::as_str),
+            Some("https://one.example/new.yaml")
+        );
     }
 
     #[test]

@@ -66,6 +66,7 @@ const GEODATA_FILES: &[&str] = &[
     "GeoIP.dat",
     "Country.mmdb",
     "geoip.metadb",
+    "ASN.mmdb",
     "GeoLite2-ASN.mmdb",
 ];
 /// Default geodata decoder: standard keeps the datasets resident for lower
@@ -1467,9 +1468,9 @@ pub(crate) fn compose_config(
     strip_dns_listen(&mut composed);
     let override_root = override_doc::effective_override_root(doc);
     // Whitelist policy owns routing only while explicitly enabled with at
-    // least one application; otherwise existing profile/override rules remain
-    // byte-for-byte untouched.
-    let _ = app_whitelist::apply_to_composed(&mut composed, whitelist);
+    // least one application in TUN rule mode; otherwise existing
+    // profile/override rules remain byte-for-byte untouched.
+    let _ = app_whitelist::apply_to_composed(&mut composed, whitelist, cfg.tun_enabled, &cfg.mode);
     apply_geodata_defaults(&mut composed, &override_root, profile_root);
     apply_tun_linkage(&mut composed, &override_root, profile_root, cfg.tun_enabled);
     // Metadata rows from an airport never become the default selector target.
@@ -2234,6 +2235,34 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn preflight_asn_mmdb_is_shared_with_runtime_dir_and_legacy_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-geodata-asn-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        fs::create_dir_all(&paths.preflight_data).unwrap();
+        fs::create_dir_all(&paths.run).unwrap();
+        fs::write(paths.preflight_data.join("ASN.mmdb"), b"asn-bytes").unwrap();
+        fs::write(
+            paths.preflight_data.join("GeoLite2-ASN.mmdb"),
+            b"legacy-asn",
+        )
+        .unwrap();
+        share_preflight_geodata(&paths);
+        assert_eq!(fs::read(paths.run.join("ASN.mmdb")).unwrap(), b"asn-bytes");
+        assert_eq!(
+            fs::read(paths.run.join("GeoLite2-ASN.mmdb")).unwrap(),
+            b"legacy-asn"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn unique_test_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "weir-config-pipeline-{tag}-{}-{}",
@@ -2644,6 +2673,82 @@ mod tests {
         assert_eq!(composed["tun"]["enable"], true);
         assert_eq!(composed["tun"]["device"], "Weir");
         assert_eq!(composed["tun"]["stack"], "gvisor");
+    }
+
+    #[test]
+    fn compose_gates_whitelist_policy_to_tun_rule_mode_without_touching_source_rules() {
+        let profile = json!({
+            "proxies": [{"name": "n1", "type": "ss", "server": "a.test", "port": 443, "cipher": "aes-128-gcm", "password": "p"}],
+            "proxy-groups": [{"name": "PROXY", "type": "select", "proxies": ["n1"]}],
+            "rules": [
+                "GEOIP,CN,DIRECT",
+                "DOMAIN-SUFFIX,example.test,DIRECT",
+                "MATCH,PROXY"
+            ],
+            "find-process-mode": "off"
+        });
+        let override_doc = parse_doc(json!({
+            "schema_version": 1,
+            "rules": {
+                "prepend": ["DOMAIN,override-first.test,DIRECT"],
+                "append": ["IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"]
+            }
+        }));
+        let base_rules = json!([
+            "DOMAIN,override-first.test,DIRECT",
+            "GEOIP,CN,DIRECT",
+            "DOMAIN-SUFFIX,example.test,DIRECT",
+            "MATCH,PROXY",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+        ]);
+        let base_rules_bytes = serde_json::to_string(&base_rules).unwrap();
+        let enabled_whitelist = app_whitelist::AppWhitelistConfig {
+            enabled: true,
+            target_group: "PROXY".into(),
+            apps: vec![weir_contract::AppWhitelistEntry {
+                value: "chrome.exe".into(),
+                kind: "name".into(),
+            }],
+        };
+        let disabled_whitelist = app_whitelist::AppWhitelistConfig::default();
+        let profile_map = profile.as_object().expect("profile object");
+
+        for tun_enabled in [false, true] {
+            for whitelist_enabled in [false, true] {
+                for mode in ["rule", "global", "direct"] {
+                    let mut cfg = test_cfg();
+                    cfg.tun_enabled = tun_enabled;
+                    cfg.mode = mode.to_string();
+                    let whitelist = if whitelist_enabled {
+                        &enabled_whitelist
+                    } else {
+                        &disabled_whitelist
+                    };
+                    let composed =
+                        compose_config(Some(profile_map), &override_doc, whitelist, &cfg)
+                            .expect("composed config");
+                    let injected = tun_enabled && whitelist_enabled && mode == "rule";
+                    if injected {
+                        assert_eq!(
+                            composed["rules"],
+                            json!(["PROCESS-NAME,chrome.exe,PROXY", "MATCH,DIRECT"]),
+                            "tun={tun_enabled} whitelist={whitelist_enabled} mode={mode}"
+                        );
+                        assert_eq!(composed["find-process-mode"], "strict");
+                    } else {
+                        assert_eq!(
+                            serde_json::to_string(&composed["rules"]).unwrap(),
+                            base_rules_bytes,
+                            "rules must stay byte-identical: tun={tun_enabled} whitelist={whitelist_enabled} mode={mode}"
+                        );
+                        assert_eq!(
+                            composed["find-process-mode"], "off",
+                            "existing process mode must be preserved: tun={tun_enabled} whitelist={whitelist_enabled} mode={mode}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1232,6 +1232,59 @@ mod tests {
     }
 
     #[test]
+    fn smoke_19b_small_logical_work_areas_complete_presentation_loop() {
+        use crate::app::{PresentationWindowAction, presentation_window_action};
+        use crate::fit_initial_window_to_work_area;
+        use gpui_kit::{bounds, point, px, size};
+        use weir_contract::instance::{
+            effective_main_window_min_size, main_window_size_valid_for_work_area,
+        };
+
+        let desired = size(px(1120.), px(740.));
+        let minimum = size(px(800.), px(640.));
+        for (native_width, native_height, scale) in
+            [(1366.0_f32, 768.0_f32, 1.25_f32), (1920.0, 1080.0, 1.75)]
+        {
+            let logical = (native_width / scale, native_height / scale);
+            let work_area = bounds(point(px(0.), px(0.)), size(px(logical.0), px(logical.1)));
+            let (fitted, fitted_min) =
+                fit_initial_window_to_work_area(desired, minimum, Some(work_area));
+            let fitted_width = fitted.width.as_f32();
+            let fitted_height = fitted.height.as_f32();
+            let expected_min = effective_main_window_min_size(Some(logical));
+            assert!((fitted_min.width.as_f32() - expected_min.0).abs() < 0.01);
+            assert!((fitted_min.height.as_f32() - expected_min.1).abs() < 0.01);
+            assert!(fitted_height <= logical.1 + 0.01);
+            assert!(main_window_size_valid_for_work_area(
+                fitted_width,
+                fitted_height,
+                Some(logical)
+            ));
+            assert_eq!(
+                presentation_window_action(fitted_width, fitted_height, None, Some(logical)),
+                PresentationWindowAction::Present,
+                "the fitted start window must present without resizing"
+            );
+
+            let action =
+                presentation_window_action(320.0, 240.0, Some((1120.0, 740.0)), Some(logical));
+            let PresentationWindowAction::Resize(width, height) = action else {
+                panic!("a collapsed window must be resized before presentation");
+            };
+            assert!(width <= logical.0 + 0.01 && height <= logical.1 + 0.01);
+            assert!(main_window_size_valid_for_work_area(
+                width,
+                height,
+                Some(logical)
+            ));
+            assert_eq!(
+                presentation_window_action(width, height, Some((width, height)), Some(logical)),
+                PresentationWindowAction::Present
+            );
+        }
+    }
+
+    #[test]
     fn smoke_21_bottom_capsule_floats_absolute_with_shared_card_avoidance() {
         use crate::update_ui::{
             bottom_capsule_overlay_placement, bottom_overlay_metrics, update_card_overlay_placement,

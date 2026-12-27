@@ -3385,6 +3385,17 @@ impl Supervisor {
         }
     }
 
+    fn warn_on_empty_rule_providers(&self, yaml: &str) {
+        let Ok(providers) =
+            mihomo_api::get_rule_providers(self.runtime.api_port, &self.runtime.secret)
+        else {
+            return;
+        };
+        if let Some(warning) = tun::rule_provider_warning(yaml, &providers) {
+            self.log(format!("TUN rule provider warning: {warning}"));
+        }
+    }
+
     /// Re-stages the effective config into weir_tun_service and loads the
     /// resulting generation into the live service-hosted core. Returns an
     /// error when staging or the core config reload fails.
@@ -3404,6 +3415,7 @@ impl Supervisor {
             self.tun_core_pid = tun::query_service_status(&self.paths)
                 .ok()
                 .and_then(|status| status.core_pid);
+            self.warn_on_empty_rule_providers(&yaml);
             self.tun_last_error.clear();
             self.log("TUN runtime restaged through test hook");
             return Ok(());
@@ -3420,6 +3432,7 @@ impl Supervisor {
                 self.tun_core_pid = tun::query_service_status(&self.paths)
                     .ok()
                     .and_then(|status| status.core_pid);
+                self.warn_on_empty_rule_providers(&yaml);
                 self.tun_last_error.clear();
                 self.log("TUN runtime staged and reloaded into the live core");
                 Ok(())
@@ -3428,6 +3441,7 @@ impl Supervisor {
                 self.tun_core_pid = tun::query_service_status(&self.paths)
                     .ok()
                     .and_then(|status| status.core_pid);
+                self.warn_on_empty_rule_providers(&yaml);
                 self.tun_last_error.clear();
                 self.log("TUN runtime restaged with a service-side core restart");
                 Ok(())
@@ -4168,6 +4182,7 @@ impl Supervisor {
                     .and_then(|status| status.core_pid);
                 self.tun_last_error.clear();
                 self.mark_healthy(&slot, &info);
+                self.warn_on_empty_rule_providers(&yaml);
                 self.log(format!(
                     "tun enabled via weir_tun_service version={} probe_ms={}",
                     info.version, info.probe_ms
@@ -5857,12 +5872,18 @@ fn recover_active_profile(
     {
         return None;
     }
+    let subscription_state_present =
+        subscriptions.has_valid_entries() || !subscriptions.active_id().trim().is_empty();
     let source = subscriptions
         .last_good_for_active()
         .map(|(_, yaml)| yaml)
         .or_else(|| subscriptions.any_saved_yaml().map(|(_, yaml)| yaml))
         .or_else(|| fs::read_to_string(&paths.profile_json).ok())
-        .or_else(|| fs::read_to_string(paths.run.join("last-good-subscription.yaml")).ok());
+        .or_else(|| {
+            subscription_state_present
+                .then(|| fs::read_to_string(paths.run.join("last-good-subscription.yaml")).ok())
+                .flatten()
+        });
     let source = source?;
     if !profile_text_is_object(&source) {
         return None;
@@ -7513,6 +7534,76 @@ mod tests {
         assert_eq!(persisted.api_port, fresh.api_port);
         drop(occupied_mixed);
         drop(occupied_api);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn empty_subscription_table_does_not_restore_a_stale_last_good_backup() {
+        let home = unique_test_home("stale-last-good-gate");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let yaml = "proxies:\n  - { name: stale, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        fs::write(paths.run.join("last-good-subscription.yaml"), yaml).unwrap();
+        assert!(!paths.profile_yaml.exists());
+
+        let subscriptions = SubscriptionManager::new(&paths);
+        assert!(subscriptions.active_id().is_empty());
+        assert!(subscriptions.snapshot().entries.is_empty());
+        assert!(
+            recover_active_profile(&paths, &subscriptions).is_none(),
+            "an empty subscription table must not resurrect last-good data"
+        );
+        assert!(!paths.profile_yaml.exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn last_good_backup_still_restores_when_subscription_state_exists() {
+        let home = unique_test_home("last-good-gate-active");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let yaml = "proxies:\n  - { name: active, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        fs::write(
+            home.join("subscriptions.json"),
+            br#"{"version":1,"active_id":"sub_a","entries":[{"id":"sub_a","name":"A","url":"https://sub.example.test/a"}]}"#,
+        )
+        .unwrap();
+        fs::write(paths.run.join("last-good-subscription.yaml"), yaml).unwrap();
+
+        let subscriptions = SubscriptionManager::new(&paths);
+        assert_eq!(subscriptions.active_id(), "sub_a");
+        assert!(recover_active_profile(&paths, &subscriptions).is_some());
+        assert_eq!(fs::read_to_string(&paths.profile_yaml).unwrap(), yaml);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn deleting_the_only_subscription_keeps_onboarding_after_supervisor_restart() {
+        let home = unique_test_home("delete-last-ghost-profile");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let mut subscriptions = SubscriptionManager::new(&paths);
+        let raw = "proxies:\n  - { name: only, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = subscriptions.prepare_local("only", raw).unwrap();
+        subscriptions.commit_local("only", raw, &cleaned).unwrap();
+        let id = subscriptions.active_id().to_string();
+        fs::write(&paths.profile_yaml, cleaned.yaml.as_bytes()).unwrap();
+
+        assert_eq!(subscriptions.delete(&id).unwrap().as_deref(), Some(""));
+        assert!(!paths.profile_yaml.exists());
+        assert!(!paths.run.join("last-good-subscription.yaml").exists());
+
+        let restarted_subscriptions = SubscriptionManager::new(&paths);
+        assert!(recover_active_profile(&paths, &restarted_subscriptions).is_none());
+        let restarted = build_stress_supervisor(&home, 1, 1);
+        let snapshot = restarted.snapshot();
+        assert!(!snapshot.subscriptions.has_profile);
+        assert!(snapshot.subscriptions.entries.is_empty());
+        assert!(
+            !snapshot.subscriptions.has_profile && snapshot.subscriptions.entries.is_empty(),
+            "onboarding condition must hold after restart"
+        );
+        assert!(!paths.profile_yaml.exists());
         let _ = fs::remove_dir_all(&home);
     }
 

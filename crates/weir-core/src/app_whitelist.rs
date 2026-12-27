@@ -172,12 +172,15 @@ pub fn compile_rules(cfg: &AppWhitelistConfig, groups: &[String]) -> Option<(Vec
 }
 
 /// Applies the whitelist policy to a composed config map. Returns the resolved
-/// target group when the policy was injected.
+/// target group when the policy was injected. The policy is only valid for
+/// TUN rule-mode routing; all other combinations leave source rules untouched.
 pub fn apply_to_composed(
     composed: &mut serde_json::Map<String, serde_json::Value>,
     cfg: &AppWhitelistConfig,
+    tun_enabled: bool,
+    mode: &str,
 ) -> Option<String> {
-    if !cfg.is_active() {
+    if !tun_enabled || !mode.trim().eq_ignore_ascii_case("rule") || !cfg.is_active() {
         return None;
     }
     let groups: Vec<String> = composed
@@ -238,7 +241,7 @@ mod tests {
             "rules".into(),
             json!(["DOMAIN-SUFFIX,example.test,PROXY", "MATCH,PROXY"]),
         );
-        let target = apply_to_composed(&mut composed, &cfg).unwrap();
+        let target = apply_to_composed(&mut composed, &cfg, true, "rule").unwrap();
         assert_eq!(target, "PROXY");
         assert_eq!(composed["find-process-mode"], json!("strict"));
         assert_eq!(
@@ -264,7 +267,7 @@ mod tests {
             target_group: "PROXY".into(),
             apps: vec![entry("name", "chrome.exe")],
         };
-        assert!(apply_to_composed(&mut composed, &disabled).is_none());
+        assert!(apply_to_composed(&mut composed, &disabled, true, "rule").is_none());
         assert_eq!(composed["rules"], json!(["MATCH,PROXY"]));
         assert!(composed.get("find-process-mode").is_none());
 
@@ -273,8 +276,38 @@ mod tests {
             target_group: "PROXY".into(),
             apps: vec![],
         };
-        assert!(apply_to_composed(&mut composed, &empty).is_none());
+        assert!(apply_to_composed(&mut composed, &empty, true, "rule").is_none());
         assert!(composed.get("find-process-mode").is_none());
+    }
+
+    #[test]
+    fn apply_to_composed_requires_tun_and_rule_mode() {
+        let cfg = AppWhitelistConfig {
+            enabled: true,
+            target_group: "PROXY".into(),
+            apps: vec![entry("name", "chrome.exe")],
+        };
+        for (tun_enabled, mode) in [
+            (false, "rule"),
+            (false, "global"),
+            (false, "direct"),
+            (true, "global"),
+            (true, "direct"),
+        ] {
+            let mut composed = serde_json::Map::new();
+            composed.insert(
+                "proxy-groups".into(),
+                json!([{"name": "PROXY", "type": "select", "proxies": ["a"]}]),
+            );
+            composed.insert("rules".into(), json!(["GEOIP,CN,DIRECT", "MATCH,PROXY"]));
+            composed.insert("find-process-mode".into(), json!("off"));
+            assert!(
+                apply_to_composed(&mut composed, &cfg, tun_enabled, mode).is_none(),
+                "tun={tun_enabled} mode={mode}"
+            );
+            assert_eq!(composed["rules"], json!(["GEOIP,CN,DIRECT", "MATCH,PROXY"]));
+            assert_eq!(composed["find-process-mode"], json!("off"));
+        }
     }
 
     #[test]

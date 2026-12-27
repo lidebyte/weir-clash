@@ -433,6 +433,41 @@ pub(crate) fn is_compact(window: &Window) -> bool {
     viewport.width < px(960.) || viewport.height < px(700.)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PresentationWindowAction {
+    Present,
+    Resize(f32, f32),
+}
+
+fn window_work_area(window: &Window, cx: &App) -> Option<(f32, f32)> {
+    let display = window.display(cx).or_else(|| cx.primary_display())?;
+    let bounds = display.visible_bounds();
+    let width = bounds.size.width.as_f32();
+    let height = bounds.size.height.as_f32();
+    (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+        .then_some((width, height))
+}
+
+pub(crate) fn presentation_window_action(
+    width: f32,
+    height: f32,
+    last_valid: Option<(f32, f32)>,
+    work_area: Option<(f32, f32)>,
+) -> PresentationWindowAction {
+    if weir_contract::instance::main_window_size_valid_for_work_area(width, height, work_area) {
+        return PresentationWindowAction::Present;
+    }
+    let (recovered_width, recovered_height) =
+        weir_contract::instance::recover_main_window_size_for_work_area(
+            width, height, last_valid, work_area,
+        )
+        .unwrap_or((
+            weir_contract::instance::MAIN_WINDOW_DEFAULT_WIDTH,
+            weir_contract::instance::MAIN_WINDOW_DEFAULT_HEIGHT,
+        ));
+    PresentationWindowAction::Resize(recovered_width, recovered_height)
+}
+
 pub(crate) fn mixed_port_placeholder() -> &'static str {
     weir_text!("如 17890", "e.g. 17890")
 }
@@ -768,7 +803,10 @@ impl WeirApp {
                 let viewport = window.viewport_size();
                 let width = viewport.width.as_f32();
                 let height = viewport.height.as_f32();
-                if weir_contract::instance::main_window_size_valid(width, height) {
+                let work_area = window_work_area(window, cx);
+                if weir_contract::instance::main_window_size_valid_for_work_area(
+                    width, height, work_area,
+                ) {
                     this.last_valid_window_size = Some((width, height));
                 }
                 this.sync_traffic_compact_layout(window, cx);
@@ -1214,19 +1252,21 @@ impl WeirApp {
         });
     }
 
-    pub(crate) fn window_ready_for_summon(&self, window: &Window) -> bool {
+    pub(crate) fn window_ready_for_summon(&self, window: &Window, cx: &App) -> bool {
         let viewport = window.viewport_size();
+        let work_area = window_work_area(window, cx);
         self.main_window_gate.is_presented()
             && self.first_frame_rendered
-            && weir_contract::instance::main_window_size_valid(
+            && weir_contract::instance::main_window_size_valid_for_work_area(
                 viewport.width.as_f32(),
                 viewport.height.as_f32(),
+                work_area,
             )
     }
 
     pub(crate) fn poll_shell_summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let seq = weir_contract::instance::shell_summon_sequence();
-        let ready = self.window_ready_for_summon(window);
+        let ready = self.window_ready_for_summon(window, cx);
         match self.main_window_gate.note_summon(seq, ready) {
             weir_contract::instance::ShellSummonDecision::Ignore => {}
             weir_contract::instance::ShellSummonDecision::DeferPendingShow => {
@@ -1246,11 +1286,13 @@ impl WeirApp {
         let viewport = window.viewport_size();
         let width = viewport.width.as_f32();
         let height = viewport.height.as_f32();
+        let work_area = window_work_area(window, cx);
         if let Some((recovered_width, recovered_height)) =
-            weir_contract::instance::recover_main_window_size(
+            weir_contract::instance::recover_main_window_size_for_work_area(
                 width,
                 height,
                 self.last_valid_window_size,
+                work_area,
             )
         {
             self.last_valid_window_size = Some((recovered_width, recovered_height));
@@ -1300,37 +1342,40 @@ impl WeirApp {
                         let viewport = window.viewport_size();
                         let width = viewport.width.as_f32();
                         let height = viewport.height.as_f32();
-                        if !weir_contract::instance::main_window_size_valid(width, height) {
-                            let (recovered_width, recovered_height) =
-                                weir_contract::instance::recover_main_window_size(
+                        let work_area = window_work_area(window, cx);
+                        match presentation_window_action(
+                            width,
+                            height,
+                            app.last_valid_window_size,
+                            work_area,
+                        ) {
+                            PresentationWindowAction::Resize(recovered_width, recovered_height) => {
+                                app.last_valid_window_size =
+                                    Some((recovered_width, recovered_height));
+                                window.resize(size(px(recovered_width), px(recovered_height)));
+                                window.refresh();
+                                tracing::warn!(
+                                    target: "weir::shell",
                                     width,
                                     height,
-                                    app.last_valid_window_size,
-                                )
-                                .unwrap_or((
-                                    weir_contract::instance::MAIN_WINDOW_DEFAULT_WIDTH,
-                                    weir_contract::instance::MAIN_WINDOW_DEFAULT_HEIGHT,
-                                ));
-                            app.last_valid_window_size = Some((recovered_width, recovered_height));
-                            window.resize(size(px(recovered_width), px(recovered_height)));
-                            window.refresh();
-                            tracing::warn!(
-                                target: "weir::shell",
-                                width,
-                                height,
-                                recovered_width,
-                                recovered_height,
-                                "invalid window size blocked before presentation"
-                            );
-                            return false;
+                                    recovered_width,
+                                    recovered_height,
+                                    "invalid window size clamped before presentation"
+                                );
+                                return false;
+                            }
+                            PresentationWindowAction::Present => {}
                         }
                         let ready =
                             (frame_ready && (snapshot_ready || grace_elapsed)) || warm_ms >= 600;
                         if ready {
                             let pending_show = app.main_window_gate.pending_show_on_ready();
-                            let _ =
-                                app.main_window_gate
-                                    .take_show_on_ready(frame_ready, width, height);
+                            let _ = app.main_window_gate.take_show_on_ready_in_work_area(
+                                frame_ready,
+                                width,
+                                height,
+                                work_area,
+                            );
                             app.main_window_gate.mark_presented();
                             app.seen_visible = true;
                             window.activate_window();

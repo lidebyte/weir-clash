@@ -1518,6 +1518,7 @@ const GEODATA_ASSET_NAMES: &[&str] = &[
     "GeoIP.dat",
     "Country.mmdb",
     "geoip.metadb",
+    "ASN.mmdb",
     "GeoLite2-ASN.mmdb",
 ];
 
@@ -1555,6 +1556,179 @@ fn normalize_provider_path(raw: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+fn md5_hex(input: &[u8]) -> String {
+    const SHIFT: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut message = input.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for chunk in message.as_chunks::<64>().0 {
+        let mut words = [0u32; 16];
+        for (slot, word) in words.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*word);
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+        for index in 0..64 {
+            let (mixed, word_index) = match index {
+                0..=15 => ((b & c) | (!b & d), index),
+                16..=31 => ((d & b) | (!d & c), (5 * index + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * index + 5) % 16),
+                _ => (c ^ (b | !d), (7 * index) % 16),
+            };
+            let next_b = b.wrapping_add(
+                a.wrapping_add(mixed)
+                    .wrapping_add(K[index])
+                    .wrapping_add(words[word_index])
+                    .rotate_left(SHIFT[index]),
+            );
+            let next_a = d;
+            let next_c = b;
+            let next_d = c;
+            a = next_a;
+            b = next_b;
+            c = next_c;
+            d = next_d;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut digest = String::with_capacity(32);
+    for word in state {
+        use std::fmt::Write as _;
+        for byte in word.to_le_bytes() {
+            let _ = write!(digest, "{byte:02x}");
+        }
+    }
+    digest
+}
+
+fn provider_cache_destination(
+    provider: &Value,
+    default_prefix: &str,
+) -> Option<(String, Option<String>)> {
+    let map = provider.as_object()?;
+    let is_http = map
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("http"));
+    let raw_path = map
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let explicit_destination = match raw_path {
+        Some(raw) => Some(normalize_provider_path(raw)?),
+        None => None,
+    };
+    if is_http {
+        let url = map
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.trim().is_empty())?;
+        let destination = explicit_destination
+            .unwrap_or_else(|| format!("{default_prefix}/{}", md5_hex(url.as_bytes())));
+        Some((destination, Some(url.to_string())))
+    } else {
+        explicit_destination.map(|destination| (destination, None))
+    }
+}
+
+fn provider_caches(yaml: &str) -> Vec<(String, Option<String>)> {
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(yaml) else {
+        return Vec::new();
+    };
+    let mut caches = Vec::new();
+    for (section, prefix) in [("rule-providers", "rules"), ("proxy-providers", "proxies")] {
+        let Some(providers) = root.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for provider in providers.values() {
+            if let Some(cache) = provider_cache_destination(provider, prefix) {
+                caches.push(cache);
+            }
+        }
+    }
+    caches
+}
+
+fn runtime_remote_providers(yaml: &str) -> Vec<RemoteProvider> {
+    let mut remote = Vec::new();
+    for (destination, url) in provider_caches(yaml) {
+        let Some(url) = url else {
+            continue;
+        };
+        if !remote.iter().any(|provider: &RemoteProvider| {
+            provider.destination == destination && provider.url == url
+        }) {
+            remote.push(RemoteProvider { destination, url });
+        }
+    }
+    remote
+}
+
+pub(crate) fn rule_provider_warning(yaml: &str, providers: &Value) -> Option<String> {
+    let config: Value = serde_json::from_str(yaml)
+        .ok()
+        .or_else(|| serde_yaml::from_str(yaml).ok())?;
+    let declared = config.get("rule-providers")?.as_object()?;
+    if declared.is_empty() {
+        return None;
+    }
+    let provider_map = providers
+        .get("providers")
+        .and_then(Value::as_object)
+        .or_else(|| providers.as_object())?;
+    let mut empty: Vec<&str> = declared
+        .keys()
+        .filter(|name| {
+            provider_map
+                .get(*name)
+                .and_then(|provider| provider.get("ruleCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0
+        })
+        .map(String::as_str)
+        .collect();
+    if empty.is_empty() {
+        return None;
+    }
+    empty.sort_unstable();
+    let names = empty.join(", ");
+    Some(format!(
+        weir_text!(
+            "TUN 规则集提供者未加载或规则为空（{names}），相关规则无法命中并可能回落至 MATCH",
+            "TUN rule providers are missing or empty ({names}); related rules cannot match and may fall through to MATCH"
+        ),
+        names = names
+    ))
+}
+
 /// The service-hosted core runs with its own private `-d` directory. Without
 /// these assets, profiles that use `geosite:`/`GEOIP` or remote rule-providers
 /// stall `mihomo` during startup (GeoSite download) or lose rules, and the
@@ -1588,30 +1762,17 @@ fn runtime_assets(paths: &RuntimePaths, yaml: &str, core_path: &str) -> Vec<Runt
             });
         }
     }
-    if let Ok(Value::Object(root)) = serde_json::from_str::<Value>(yaml) {
-        for section in ["rule-providers", "proxy-providers"] {
-            let Some(providers) = root.get(section).and_then(Value::as_object) else {
-                continue;
-            };
-            for provider in providers.values() {
-                let Some(path) = provider.get("path").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(destination) = normalize_provider_path(path) else {
-                    continue;
-                };
-                if destinations.contains(&destination) {
-                    continue;
-                }
-                if let Some(source) = canonical_asset_source(&paths.run.join(&destination))
-                    && destinations.insert(destination.clone())
-                {
-                    assets.push(RuntimeAsset {
-                        source,
-                        destination,
-                    });
-                }
-            }
+    for (destination, _) in provider_caches(yaml) {
+        if destinations.contains(&destination) {
+            continue;
+        }
+        if let Some(source) = canonical_asset_source(&paths.run.join(&destination))
+            && destinations.insert(destination.clone())
+        {
+            assets.push(RuntimeAsset {
+                source,
+                destination,
+            });
         }
     }
     assets
@@ -1621,7 +1782,7 @@ fn runtime_bundle(paths: &RuntimePaths, yaml: &str, core_path: &str) -> RuntimeB
     RuntimeBundle {
         yaml: yaml.to_string(),
         assets: runtime_assets(paths, yaml, core_path),
-        remote_providers: Vec::new(),
+        remote_providers: runtime_remote_providers(yaml),
         core_path: core_path.to_string(),
     }
 }
@@ -2516,6 +2677,64 @@ mod tests {
     }
 
     #[test]
+    fn rule_provider_warning_flags_missing_or_empty_declared_providers() {
+        let yaml = json!({
+            "rule-providers": {
+                "ipcidr": {
+                    "type": "http",
+                    "behavior": "ipcidr",
+                    "url": "https://rules.example.test/ipcidr.yaml"
+                },
+                "domain": {
+                    "type": "http",
+                    "behavior": "domain",
+                    "url": "https://rules.example.test/domain.yaml"
+                }
+            }
+        })
+        .to_string();
+        let empty = json!({
+            "providers": {
+                "ipcidr": {"ruleCount": 0},
+                "domain": {"ruleCount": 12}
+            }
+        });
+        let warning = rule_provider_warning(&yaml, &empty).expect("empty ipcidr warning");
+        assert!(warning.contains("ipcidr"), "{warning}");
+        assert!(!warning.contains("domain,"), "{warning}");
+        assert!(
+            warning.contains(weir_text!("回落至 MATCH", "fall through to MATCH")),
+            "{warning}"
+        );
+
+        let missing = json!({"providers": {"domain": {"ruleCount": 12}}});
+        assert!(
+            rule_provider_warning(&yaml, &missing)
+                .expect("missing provider warning")
+                .contains("ipcidr")
+        );
+
+        let healthy = json!({
+            "providers": {
+                "ipcidr": {"ruleCount": 3},
+                "domain": {"ruleCount": 12}
+            }
+        });
+        assert!(rule_provider_warning(&yaml, &healthy).is_none());
+        assert!(rule_provider_warning("{}", &healthy).is_none());
+    }
+
+    #[test]
+    fn md5_hex_matches_reference_digests() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"https://rules.example.test/ipcidr.yaml"),
+            "af5d22f19e4ac8b370fa40f706122ebc"
+        );
+    }
+
+    #[test]
     fn provider_paths_are_normalized_without_traversal() {
         assert_eq!(
             normalize_provider_path("./ruleset/reject.yaml").as_deref(),
@@ -2622,6 +2841,128 @@ mod tests {
             "{pairs:?}"
         );
         assert!(!pairs.iter().any(|(d, _)| d == "ruleset/missing.yaml"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_bundle_carries_pathless_provider_caches_and_remote_urls() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-tun-provider-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        let rule_url = "https://rules.example.test/ipcidr.yaml";
+        let proxy_url = "https://providers.example.test/nodes.yaml";
+        let rule_destination = "rules/af5d22f19e4ac8b370fa40f706122ebc";
+        let proxy_destination = "proxies/2de00654d2aff990e01d915807f0a59c";
+        fs::create_dir_all(paths.run.join("rules")).unwrap();
+        fs::create_dir_all(paths.run.join("proxies")).unwrap();
+        fs::write(
+            paths.run.join(rule_destination),
+            b"payload:\n  - 1.1.1.1/32\n",
+        )
+        .unwrap();
+        fs::write(paths.run.join(proxy_destination), b"proxies: []\n").unwrap();
+        let yaml = json!({
+            "rule-providers": {
+                "ipcidr": {
+                    "type": "http",
+                    "behavior": "ipcidr",
+                    "url": rule_url
+                }
+            },
+            "proxy-providers": {
+                "nodes": {
+                    "type": "http",
+                    "url": proxy_url
+                }
+            }
+        })
+        .to_string();
+
+        let bundle = runtime_bundle(
+            &paths,
+            &yaml,
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        let mut pairs: Vec<(String, String)> = bundle
+            .assets
+            .iter()
+            .map(|asset| (asset.destination.clone(), asset.source.replace('\\', "/")))
+            .collect();
+        pairs.sort();
+        assert!(
+            pairs.iter().any(|(destination, source)| {
+                destination == rule_destination
+                    && source.ends_with("/run/rules/af5d22f19e4ac8b370fa40f706122ebc")
+            }),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.iter().any(|(destination, source)| {
+                destination == proxy_destination
+                    && source.ends_with("/run/proxies/2de00654d2aff990e01d915807f0a59c")
+            }),
+            "{pairs:?}"
+        );
+        assert!(
+            bundle.remote_providers.iter().any(|provider| {
+                provider.destination == rule_destination && provider.url == rule_url
+            }),
+            "{:?}",
+            bundle.remote_providers
+        );
+        assert!(
+            bundle.remote_providers.iter().any(|provider| {
+                provider.destination == proxy_destination && provider.url == proxy_url
+            }),
+            "{:?}",
+            bundle.remote_providers
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_assets_carry_asn_mmdb_and_legacy_geolite_alias() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-tun-asn-asset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        fs::create_dir_all(&paths.run).unwrap();
+        fs::write(paths.run.join("ASN.mmdb"), b"asn").unwrap();
+        fs::write(paths.run.join("GeoLite2-ASN.mmdb"), b"legacy-asn").unwrap();
+
+        let assets = runtime_assets(
+            &paths,
+            "{}",
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        let mut pairs: Vec<(String, String)> = assets
+            .into_iter()
+            .map(|asset| (asset.destination, asset.source.replace('\\', "/")))
+            .collect();
+        pairs.sort();
+        assert!(
+            pairs.iter().any(|(destination, source)| {
+                destination == "ASN.mmdb" && source.ends_with("/run/ASN.mmdb")
+            }),
+            "{pairs:?}"
+        );
+        assert!(
+            pairs.iter().any(|(destination, source)| {
+                destination == "GeoLite2-ASN.mmdb" && source.ends_with("/run/GeoLite2-ASN.mmdb")
+            }),
+            "{pairs:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

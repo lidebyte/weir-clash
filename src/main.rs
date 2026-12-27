@@ -65,43 +65,16 @@ pub(crate) fn fit_initial_window_to_work_area(
     minimum: Size<Pixels>,
     work_area: Option<Bounds<Pixels>>,
 ) -> (Size<Pixels>, Size<Pixels>) {
-    let Some(work_area) = work_area else {
-        return (desired, minimum);
-    };
-    let available_width = work_area.size.width.as_f32();
-    let available_height = work_area.size.height.as_f32();
-    if !available_width.is_finite()
-        || !available_height.is_finite()
-        || available_width <= 0.0
-        || available_height <= 0.0
-    {
-        return (desired, minimum);
-    }
-    let fit_dimension = |desired: f32, minimum: f32, available: f32| -> (f32, f32) {
-        let desired = if desired.is_finite() && desired > 0.0 {
-            desired
-        } else {
-            available
-        };
-        let mut minimum = if minimum.is_finite() && minimum > 0.0 {
-            minimum
-        } else {
-            1.0
-        };
-        minimum = minimum.min(available);
-        let fitted = desired.min(available).max(minimum);
-        (fitted, minimum)
-    };
-    let (width, min_width) = fit_dimension(
-        desired.width.as_f32(),
-        minimum.width.as_f32(),
-        available_width,
-    );
-    let (height, min_height) = fit_dimension(
-        desired.height.as_f32(),
-        minimum.height.as_f32(),
-        available_height,
-    );
+    let work_area =
+        work_area.map(|bounds| (bounds.size.width.as_f32(), bounds.size.height.as_f32()));
+    let ((width, height), (min_width, min_height)) =
+        weir_contract::instance::fit_main_window_size_to_work_area(
+            desired.width.as_f32(),
+            desired.height.as_f32(),
+            minimum.width.as_f32(),
+            minimum.height.as_f32(),
+            work_area,
+        );
     (
         size(px(width), px(height)),
         size(px(min_width), px(min_height)),
@@ -319,14 +292,23 @@ fn main() {
         ]);
 
         let (width, height) = if launch.compact {
-            (800., 640.)
+            (
+                weir_contract::instance::MAIN_WINDOW_MIN_WIDTH,
+                weir_contract::instance::MAIN_WINDOW_MIN_HEIGHT,
+            )
         } else {
-            (1120., 740.)
+            (
+                weir_contract::instance::MAIN_WINDOW_DEFAULT_WIDTH,
+                weir_contract::instance::MAIN_WINDOW_DEFAULT_HEIGHT,
+            )
         };
         let work_area = cx.primary_display().map(|display| display.visible_bounds());
         let (initial_size, initial_min_size) = fit_initial_window_to_work_area(
             size(px(width), px(height)),
-            size(px(800.), px(640.)),
+            size(
+                px(weir_contract::instance::MAIN_WINDOW_MIN_WIDTH),
+                px(weir_contract::instance::MAIN_WINDOW_MIN_HEIGHT),
+            ),
             work_area,
         );
         let window_bounds = if launch.maximized {

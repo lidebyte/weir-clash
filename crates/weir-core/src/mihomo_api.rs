@@ -425,6 +425,24 @@ pub fn get_configs(api_port: u16, secret: &str) -> Result<Value, String> {
     serde_json::from_str(&body).map_err(|e| format!("invalid /configs JSON: {e}"))
 }
 
+pub fn get_rule_providers(api_port: u16, secret: &str) -> Result<Value, String> {
+    let (status, body) = http_request(
+        api_port,
+        "GET",
+        "/providers/rules",
+        secret,
+        None,
+        Duration::from_millis(900),
+    )?;
+    if status != 200 {
+        return Err(format!(
+            "GET /providers/rules -> HTTP {status}: {}",
+            body.trim()
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("invalid /providers/rules JSON: {e}"))
+}
+
 pub fn get_proxies(api_port: u16, secret: &str) -> Result<Value, String> {
     let (status, body) = http_request(
         api_port,

@@ -59,7 +59,20 @@ impl MainWindowGate {
     }
 
     pub fn take_show_on_ready(&mut self, frame_ready: bool, width: f32, height: f32) -> bool {
-        if self.pending_show_on_ready && frame_ready && main_window_size_valid(width, height) {
+        self.take_show_on_ready_in_work_area(frame_ready, width, height, None)
+    }
+
+    pub fn take_show_on_ready_in_work_area(
+        &mut self,
+        frame_ready: bool,
+        width: f32,
+        height: f32,
+        work_area: Option<(f32, f32)>,
+    ) -> bool {
+        if self.pending_show_on_ready
+            && frame_ready
+            && main_window_size_valid_for_work_area(width, height, work_area)
+        {
             self.pending_show_on_ready = false;
             return true;
         }
@@ -100,6 +113,136 @@ pub fn main_window_size_valid(width: f32, height: f32) -> bool {
         && height.is_finite()
         && width >= MAIN_WINDOW_MIN_WIDTH
         && height >= MAIN_WINDOW_MIN_HEIGHT
+}
+
+const WORK_AREA_EPSILON: f32 = 1.0;
+
+fn finite_positive(value: f32) -> Option<f32> {
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+/// Returns the minimum window size clamped to the current logical work area.
+/// When a work area is shorter than the nominal 640 px minimum (for example
+/// 1366x768 at 125% or 1920x1080 at 175%), the available dimension becomes the
+/// effective minimum so a fitted window can be presented directly.
+pub fn effective_main_window_min_size(work_area: Option<(f32, f32)>) -> (f32, f32) {
+    let clamp = |minimum: f32, available: Option<f32>| {
+        available.map_or(minimum, |available| minimum.min(available))
+    };
+    let (work_width, work_height) = work_area
+        .map(|(width, height)| (finite_positive(width), finite_positive(height)))
+        .unwrap_or((None, None));
+    (
+        clamp(MAIN_WINDOW_MIN_WIDTH, work_width),
+        clamp(MAIN_WINDOW_MIN_HEIGHT, work_height),
+    )
+}
+
+pub fn main_window_size_valid_for_work_area(
+    width: f32,
+    height: f32,
+    work_area: Option<(f32, f32)>,
+) -> bool {
+    if !width.is_finite() || !height.is_finite() {
+        return false;
+    }
+    let (min_width, min_height) = effective_main_window_min_size(work_area);
+    if width < min_width || height < min_height {
+        return false;
+    }
+    if let Some((work_width, work_height)) = work_area {
+        if let Some(work_width) = finite_positive(work_width)
+            && width > work_width + WORK_AREA_EPSILON
+        {
+            return false;
+        }
+        if let Some(work_height) = finite_positive(work_height)
+            && height > work_height + WORK_AREA_EPSILON
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Clamps a desired window size and its minimum into a logical work area.
+/// Invalid work areas leave the requested dimensions untouched.
+pub fn fit_main_window_size_to_work_area(
+    desired_width: f32,
+    desired_height: f32,
+    minimum_width: f32,
+    minimum_height: f32,
+    work_area: Option<(f32, f32)>,
+) -> ((f32, f32), (f32, f32)) {
+    let Some((available_width, available_height)) = work_area else {
+        return (
+            (desired_width, desired_height),
+            (minimum_width, minimum_height),
+        );
+    };
+    if !available_width.is_finite()
+        || !available_height.is_finite()
+        || available_width <= 0.0
+        || available_height <= 0.0
+    {
+        return (
+            (desired_width, desired_height),
+            (minimum_width, minimum_height),
+        );
+    }
+    let fit_dimension = |desired: f32, minimum: f32, available: f32| -> (f32, f32) {
+        let desired = if desired.is_finite() && desired > 0.0 {
+            desired
+        } else {
+            available
+        };
+        let mut minimum = if minimum.is_finite() && minimum > 0.0 {
+            minimum
+        } else {
+            1.0
+        };
+        minimum = minimum.min(available);
+        let fitted = desired.min(available).max(minimum);
+        (fitted, minimum)
+    };
+    let (width, min_width) = fit_dimension(desired_width, minimum_width, available_width);
+    let (height, min_height) = fit_dimension(desired_height, minimum_height, available_height);
+    ((width, height), (min_width, min_height))
+}
+
+fn clamp_main_window_dimension(desired: f32, minimum: f32, available: Option<f32>) -> f32 {
+    let desired = if desired.is_finite() && desired > 0.0 {
+        desired
+    } else {
+        available.unwrap_or(minimum)
+    };
+    match available {
+        Some(available) => desired.min(available).max(minimum),
+        None => desired.max(minimum),
+    }
+}
+
+pub fn recover_main_window_size_for_work_area(
+    current_width: f32,
+    current_height: f32,
+    last_valid: Option<(f32, f32)>,
+    work_area: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if main_window_size_valid_for_work_area(current_width, current_height, work_area) {
+        return None;
+    }
+    let (min_width, min_height) = effective_main_window_min_size(work_area);
+    let work_width = work_area.and_then(|(width, _)| finite_positive(width));
+    let work_height = work_area.and_then(|(_, height)| finite_positive(height));
+    let fallback = last_valid
+        .filter(|(width, height)| {
+            width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0
+        })
+        .unwrap_or((MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT));
+    Some((
+        clamp_main_window_dimension(fallback.0, min_width, work_width),
+        clamp_main_window_dimension(fallback.1, min_height, work_height),
+    ))
 }
 
 pub fn recover_main_window_size(
@@ -910,6 +1053,84 @@ mod tests {
             recover_main_window_size(320.0, 240.0, Some((200.0, 100.0))),
             Some((MAIN_WINDOW_DEFAULT_WIDTH, MAIN_WINDOW_DEFAULT_HEIGHT))
         );
+    }
+
+    #[test]
+    fn small_logical_work_areas_allow_clamped_presentation_and_recovery() {
+        for (native_width, native_height, scale) in [(1366.0, 768.0, 1.25), (1920.0, 1080.0, 1.75)]
+        {
+            let logical = (native_width / scale, native_height / scale);
+            assert!(logical.1 < MAIN_WINDOW_MIN_HEIGHT);
+            let ((fitted_width, fitted_height), (min_width, min_height)) =
+                fit_main_window_size_to_work_area(
+                    MAIN_WINDOW_DEFAULT_WIDTH,
+                    MAIN_WINDOW_DEFAULT_HEIGHT,
+                    MAIN_WINDOW_MIN_WIDTH,
+                    MAIN_WINDOW_MIN_HEIGHT,
+                    Some(logical),
+                );
+            let (expected_min_width, expected_min_height) =
+                effective_main_window_min_size(Some(logical));
+            assert!((min_width - expected_min_width).abs() < 0.01);
+            assert!((min_height - expected_min_height).abs() < 0.01);
+            assert_eq!(min_height, logical.1);
+            assert!(fitted_width <= logical.0 + 0.01);
+            assert!(fitted_height <= logical.1 + 0.01);
+            assert!(!main_window_size_valid(fitted_width, fitted_height));
+            assert!(main_window_size_valid_for_work_area(
+                fitted_width,
+                fitted_height,
+                Some(logical)
+            ));
+            assert_eq!(
+                recover_main_window_size_for_work_area(
+                    fitted_width,
+                    fitted_height,
+                    None,
+                    Some(logical)
+                ),
+                None
+            );
+
+            let (recovered_width, recovered_height) = recover_main_window_size_for_work_area(
+                320.0,
+                240.0,
+                Some((1200.0, 700.0)),
+                Some(logical),
+            )
+            .expect("collapsed window is recovered");
+            assert!(recovered_width <= logical.0 + 0.01, "{recovered_width}");
+            assert!(recovered_height <= logical.1 + 0.01, "{recovered_height}");
+            assert!(main_window_size_valid_for_work_area(
+                recovered_width,
+                recovered_height,
+                Some(logical)
+            ));
+            assert_eq!(
+                recover_main_window_size_for_work_area(
+                    recovered_width,
+                    recovered_height,
+                    None,
+                    Some(logical)
+                ),
+                None
+            );
+
+            let mut gate = MainWindowGate::new();
+            assert_eq!(
+                gate.note_summon(1, false),
+                ShellSummonDecision::DeferPendingShow
+            );
+            assert!(
+                gate.take_show_on_ready_in_work_area(
+                    true,
+                    fitted_width,
+                    fitted_height,
+                    Some(logical)
+                ),
+                "a fitted small-work-area window must present on ready"
+            );
+        }
     }
 
     #[test]
