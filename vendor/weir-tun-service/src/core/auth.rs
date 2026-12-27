@@ -273,7 +273,7 @@ pub(super) fn validate_open_asset_access(
 
 #[cfg(windows)]
 mod windows_auth {
-    use super::{AuthenticatedOwner, ServiceError};
+    use super::{AuthenticatedOwner, ServiceError, ServiceErrorCode};
     use crate::core::ace_security::{dacl_is_valid, inspect_allowed_ace};
     use crate::{OWNER_TOKEN_FILE_NAME, OwnerCredentials, OwnerIdentity, owner_key};
     use std::ffi::c_void;
@@ -281,21 +281,25 @@ mod windows_auth {
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+    };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-        GetTokenInformation, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        GetTokenInformation, INHERIT_ONLY_ACE, INHERITED_ACE, IsValidSid, IsWellKnownSid,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_QUERY,
+        TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL,
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFileInformationByHandle,
+        GetFileType, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -303,6 +307,16 @@ mod windows_auth {
 
     const TOKEN_BYTES: usize = 32;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ROOT_WRITE_ACCESS_MASK: u32 = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | GENERIC_ALL
+        | GENERIC_WRITE;
 
     pub(super) fn authenticate(
         credentials: &OwnerCredentials,
@@ -429,7 +443,6 @@ mod windows_auth {
         file: &std::fs::File,
         sid: &str,
     ) -> Result<(), ServiceError> {
-        use windows_sys::Win32::Security::INHERIT_ONLY_ACE;
         let declared_sid = LocalSid::from_string(sid)?;
         let security = SecurityInfo::read(
             file.as_raw_handle(),
@@ -537,13 +550,146 @@ mod windows_auth {
     }
 
     fn validate_owner(handle: *mut c_void, declared_sid: PSID) -> Result<(), ServiceError> {
-        let security = SecurityInfo::read(handle, OWNER_SECURITY_INFORMATION)?;
-        if security.owner.is_null() || unsafe { EqualSid(security.owner, declared_sid) } == 0 {
-            return Err(unauthorized(
+        let security = SecurityInfo::read(
+            handle,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        )
+        .map_err(|_| app_data_root_not_owned("owner credential security could not be inspected"))?;
+        validate_root_owner_security(
+            security.owner,
+            handle,
+            security.descriptor.0,
+            security.dacl,
+            declared_sid,
+        )
+    }
+
+    fn validate_root_owner_security(
+        owner: PSID,
+        handle: *mut c_void,
+        descriptor: PSECURITY_DESCRIPTOR,
+        dacl: *mut ACL,
+        declared_sid: PSID,
+    ) -> Result<(), ServiceError> {
+        if owner.is_null() {
+            return Err(app_data_root_not_owned(
                 "owner credential path has an unexpected owner",
             ));
         }
+        if unsafe { EqualSid(owner, declared_sid) } != 0 {
+            return Ok(());
+        }
+        if unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } == 0 {
+            return Err(app_data_root_not_owned(
+                "owner credential path has an unexpected owner",
+            ));
+        }
+        if !handle_is_plain_directory(handle) {
+            return Err(app_data_root_not_owned(
+                "owner credential path has an invalid file type",
+            ));
+        }
+        validate_administrators_owned_root_dacl(descriptor, dacl, declared_sid)
+    }
+
+    fn handle_is_plain_directory(handle: *mut c_void) -> bool {
+        let mut information = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+            return false;
+        }
+        information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    fn validate_administrators_owned_root_dacl(
+        descriptor: PSECURITY_DESCRIPTOR,
+        dacl: *mut ACL,
+        declared_sid: PSID,
+    ) -> Result<(), ServiceError> {
+        if !dacl_is_valid(dacl) {
+            return Err(app_data_root_not_owned(
+                "application data root has no inspectable DACL",
+            ));
+        }
+        let mut control = 0_u16;
+        let mut revision = 0_u32;
+        if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
+            || control & SE_DACL_PROTECTED == 0
+        {
+            return Err(app_data_root_not_owned(
+                "application data root DACL is not protected",
+            ));
+        }
+        let mut caller_controls = false;
+        for index in 0..unsafe { (*dacl).AceCount } as u32 {
+            let mut ace = std::ptr::null_mut();
+            if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+                return Err(app_data_root_not_owned(
+                    "application data root DACL could not be inspected",
+                ));
+            }
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+                || header.AceFlags & INHERITED_ACE as u8 != 0
+            {
+                return Err(app_data_root_not_owned(
+                    "application data root DACL contains an unsupported ACE",
+                ));
+            }
+            let inspected = inspect_allowed_ace(ace).map_err(|_| {
+                app_data_root_not_owned("application data root DACL contains an invalid ACE")
+            })?;
+            let is_caller = unsafe { EqualSid(inspected.sid, declared_sid) } != 0;
+            let is_system = unsafe { IsWellKnownSid(inspected.sid, WinLocalSystemSid) } != 0;
+            let is_administrators =
+                unsafe { IsWellKnownSid(inspected.sid, WinBuiltinAdministratorsSid) } != 0;
+            if !is_caller
+                && !is_system
+                && !is_administrators
+                && inspected.mask & ROOT_WRITE_ACCESS_MASK != 0
+            {
+                return Err(app_data_root_not_owned(
+                    "application data root DACL grants write access to an untrusted principal",
+                ));
+            }
+            let caller_has_full_control = inspected.mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS
+                || inspected.mask & GENERIC_ALL != 0;
+            if is_caller
+                && inspected.ace_flags & INHERIT_ONLY_ACE as u8 == 0
+                && caller_has_full_control
+            {
+                caller_controls = true;
+            }
+        }
+        if !caller_controls {
+            return Err(app_data_root_not_owned(
+                "application data root DACL does not grant the authenticated SID full control",
+            ));
+        }
         Ok(())
+    }
+
+    #[cfg(all(test, feature = "test"))]
+    pub(super) fn test_validate_owner_as(
+        path: &Path,
+        owner_sid: &str,
+        declared_sid: &str,
+    ) -> Result<(), ServiceError> {
+        let root = open_no_reparse(path, true, READ_CONTROL)?;
+        validate_file_kind(&root, true)?;
+        let owner = LocalSid::from_string(owner_sid)?;
+        let declared = LocalSid::from_string(declared_sid)?;
+        let security = SecurityInfo::read(
+            root.as_raw_handle(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        )?;
+        validate_root_owner_security(
+            owner.as_ptr(),
+            root.as_raw_handle(),
+            security.descriptor.0,
+            security.dacl,
+            declared.as_ptr(),
+        )
     }
 
     fn validate_token_security(
@@ -651,6 +797,10 @@ mod windows_auth {
 
     fn unauthorized(message: impl Into<String>) -> ServiceError {
         ServiceError::unauthorized(message)
+    }
+
+    fn app_data_root_not_owned(message: impl Into<String>) -> ServiceError {
+        ServiceError::new(ServiceErrorCode::AppDataRootNotOwned, message)
     }
 
     struct LocalSid(*mut c_void);
@@ -790,15 +940,19 @@ mod tests {
 
 #[cfg(all(test, windows, feature = "test"))]
 mod windows_tests {
-    use super::windows_auth::{authenticate, validate_open_asset_access, validate_open_file_owner};
+    use super::windows_auth::{
+        authenticate, test_validate_owner_as, validate_open_asset_access, validate_open_file_owner,
+    };
     use crate::{OWNER_TOKEN_FILE_NAME, OwnerIdentity, ServiceErrorCode, test_owner_credentials};
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetFileSecurityW,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION,
+        SetFileSecurityW, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
 
     fn test_root(name: &str) -> std::path::PathBuf {
@@ -810,6 +964,22 @@ mod windows_tests {
     }
 
     fn apply_dacl(path: &std::path::Path, sddl: &str) -> anyhow::Result<()> {
+        apply_dacl_with_flags(
+            path,
+            sddl,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        )
+    }
+
+    fn apply_dacl_unprotected(path: &std::path::Path, sddl: &str) -> anyhow::Result<()> {
+        apply_dacl_with_flags(
+            path,
+            sddl,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+        )
+    }
+
+    fn apply_dacl_with_flags(path: &std::path::Path, sddl: &str, flags: u32) -> anyhow::Result<()> {
         let mut sddl = sddl
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -839,14 +1009,35 @@ mod windows_tests {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect::<Vec<_>>();
-        if unsafe {
-            SetFileSecurityW(
-                wide.as_ptr(),
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                descriptor.0,
-            )
-        } == 0
-        {
+        if flags & UNPROTECTED_DACL_SECURITY_INFORMATION != 0 {
+            let mut present = 0;
+            let mut dacl = std::ptr::null_mut();
+            let mut defaulted = 0;
+            if unsafe {
+                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
+            } == 0
+                || present == 0
+                || dacl.is_null()
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let code = unsafe {
+                SetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    flags,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            if code != 0 {
+                return Err(std::io::Error::from_raw_os_error(code as i32).into());
+            }
+            return Ok(());
+        }
+        if unsafe { SetFileSecurityW(wide.as_ptr(), flags, descriptor.0) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         Ok(())
@@ -976,6 +1167,65 @@ mod windows_tests {
 
         std::fs::remove_dir(&link_root)?;
         std::fs::remove_dir_all(dacl_root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn administrators_owned_root_requires_protected_dacl_and_caller_full_control()
+    -> anyhow::Result<()> {
+        let root = test_root("administrators-root");
+        let _ = std::fs::remove_dir_all(&root);
+        let credentials = test_owner_credentials(&root)?;
+        let OwnerIdentity::Windows { sid } = credentials.identity else {
+            unreachable!()
+        };
+        let admin_owner = "S-1-5-32-544";
+
+        apply_dacl(
+            &root,
+            &format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        )?;
+        test_validate_owner_as(&root, admin_owner, &sid)
+            .expect("protected Administrators-owned root with caller FullControl must pass");
+
+        let unknown_owner = "S-1-5-21-123456789-123456789-123456789-1001";
+        let error = test_validate_owner_as(&root, unknown_owner, &sid)
+            .expect_err("unknown root owner must be rejected");
+        assert_eq!(error.code, ServiceErrorCode::AppDataRootNotOwned);
+
+        for trustee in ["WD", "BU", "AU"] {
+            apply_dacl(
+                &root,
+                &format!(
+                    "D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FA;;;{trustee})"
+                ),
+            )?;
+            let error = test_validate_owner_as(&root, admin_owner, &sid)
+                .expect_err("untrusted write ACE must be rejected");
+            assert_eq!(
+                error.code,
+                ServiceErrorCode::AppDataRootNotOwned,
+                "{trustee}"
+            );
+        }
+
+        apply_dacl_unprotected(
+            &root,
+            &format!("D:(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        )?;
+        let error = test_validate_owner_as(&root, admin_owner, &sid)
+            .expect_err("unprotected DACL must be rejected");
+        assert_eq!(error.code, ServiceErrorCode::AppDataRootNotOwned);
+
+        apply_dacl(
+            &root,
+            &format!("D:P(A;OICI;FR;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+        )?;
+        let error = test_validate_owner_as(&root, admin_owner, &sid)
+            .expect_err("missing caller FullControl must be rejected");
+        assert_eq!(error.code, ServiceErrorCode::AppDataRootNotOwned);
+
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 }

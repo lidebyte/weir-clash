@@ -35,6 +35,7 @@ const BUILT_UNINSTALLER_SHA256: Option<&str> = option_env!("WEIR_TUN_UNINSTALLER
 const BUILT_MIHOMO_SHA256: Option<&str> = option_env!("WEIR_MIHOMO_SHA256");
 const TUN_PIPE_MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const WINDOWS_ENV: &str = "PROGRAMDATA";
+const SERVICE_ERROR_APP_DATA_ROOT_NOT_OWNED: u16 = 1012;
 
 #[derive(Debug, Clone)]
 pub struct TunError {
@@ -1320,6 +1321,15 @@ fn parse_envelope<T: DeserializeOwned>(response: &PipeHttpResponse) -> Result<T,
             )
         });
     }
+    if envelope.code == SERVICE_ERROR_APP_DATA_ROOT_NOT_OWNED {
+        return Err(TunError::new(
+            "TUN_SERVICE_UNAVAILABLE",
+            weir_text!(
+                "TUN 运行目录权限校验失败（错误码 1012）：目录可能由管理员组创建（常见于以管理员身份运行或关闭 UAC），或位于非 NTFS 分区。请以普通用户运行 Weir，或修复运行目录的所有者与权限后重试。",
+                "TUN runtime directory ownership validation failed (code 1012): the directory may have been created by Administrators (often from running elevated or with UAC disabled), or it is on a non-NTFS volume. Run Weir as a standard user, or repair the runtime directory ownership and permissions and retry."
+            ),
+        ));
+    }
     let message = if envelope.message.is_empty() {
         format!("HTTP {}", response.status)
     } else {
@@ -2461,6 +2471,37 @@ mod tests {
         };
         let err = parse_envelope::<Value>(&bad).unwrap_err();
         assert!(err.message.contains("stale"));
+    }
+
+    #[test]
+    fn app_data_root_not_owned_maps_to_actionable_bilingual_error() {
+        let response = PipeHttpResponse {
+            status: 401,
+            body: br#"{"code":1012,"message":"owner credential path has an unexpected owner"}"#
+                .to_vec(),
+        };
+        let err = parse_envelope::<Value>(&response).unwrap_err();
+        assert_eq!(err.code, "TUN_SERVICE_UNAVAILABLE");
+        assert!(err.message.contains("1012"), "{}", err.message);
+        assert!(
+            err.message
+                .contains(weir_text!("管理员组", "Administrators")),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("NTFS"), "{}", err.message);
+        assert!(
+            err.message
+                .contains(weir_text!("普通用户", "standard user")),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message
+                .contains("owner credential path has an unexpected owner"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

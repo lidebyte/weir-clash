@@ -24,28 +24,18 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-pub(super) const CORE_GOGC: &str = "100";
-pub(super) const CORE_GOMEMLIMIT: &str = "160MiB";
 const CORE_ENV_ALLOWLIST: &[&str] = &["SystemRoot", "WINDIR"];
 
 pub(super) fn core_runtime_env_pairs(
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
     pipe_sddl: Option<String>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let mut env = Vec::with_capacity(5);
+    let mut env = Vec::with_capacity(4);
     for key in CORE_ENV_ALLOWLIST {
         if let Some(value) = lookup(key).filter(|value| !value.is_empty()) {
             env.push((std::ffi::OsString::from(key), value));
         }
     }
-    env.push((
-        std::ffi::OsString::from("GOGC"),
-        std::ffi::OsString::from(CORE_GOGC),
-    ));
-    env.push((
-        std::ffi::OsString::from("GOMEMLIMIT"),
-        std::ffi::OsString::from(CORE_GOMEMLIMIT),
-    ));
     if let Some(sddl) = pipe_sddl.filter(|value| !value.is_empty()) {
         env.push((
             std::ffi::OsString::from("LISTEN_NAMEDPIPE_SDDL"),
@@ -1248,7 +1238,7 @@ pub static CORE_MANAGER: Lazy<Arc<Mutex<CoreManager>>> =
 
 #[cfg(test)]
 mod core_env_tests {
-    use super::{CORE_GOGC, CORE_GOMEMLIMIT, core_runtime_env_pairs};
+    use super::core_runtime_env_pairs;
     use std::collections::HashMap;
     use std::ffi::OsString;
 
@@ -1278,13 +1268,12 @@ mod core_env_tests {
                 )
             })
             .collect();
-        assert_eq!(pairs.get("GOGC").map(String::as_str), Some(CORE_GOGC));
-        assert_eq!(
-            pairs.get("GOMEMLIMIT").map(String::as_str),
-            Some(CORE_GOMEMLIMIT)
-        );
-        assert_eq!(CORE_GOGC, "100");
-        assert_eq!(CORE_GOMEMLIMIT, "160MiB");
+        for absent in ["GOGC", "GOMEMLIMIT"] {
+            assert!(
+                !pairs.contains_key(absent),
+                "managed core must not inject or inherit {absent}"
+            );
+        }
         assert_eq!(
             pairs.get("LISTEN_NAMEDPIPE_SDDL").map(String::as_str),
             Some(sddl)
@@ -1294,10 +1283,20 @@ mod core_env_tests {
             Some(r"C:\Windows")
         );
         assert_eq!(pairs.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
-        for blocked in ["PATH", "HTTP_PROXY", "LOCALAPPDATA", "WEIR_TEST_SECRET"] {
+        for blocked in [
+            "PATH",
+            "HTTP_PROXY",
+            "LOCALAPPDATA",
+            "WEIR_TEST_SECRET",
+            "GOGC",
+            "GOMEMLIMIT",
+        ] {
             assert!(!pairs.contains_key(blocked), "leaked host env: {blocked}");
         }
-        assert_eq!(pairs.len(), 5, "only the controlled allowlist may pass");
+        assert_eq!(pairs.len(), 3, "only the controlled allowlist may pass");
+
+        let empty = core_runtime_env_pairs(|_| None, None);
+        assert!(empty.is_empty(), "no Go runtime defaults may be injected");
     }
 }
 

@@ -45,39 +45,27 @@ const NODE_LIST_MAX: u64 = 100;
 const CONNECTIONS_MAX: u64 = 100;
 const MODE_STATE_FILE: &str = "routing-mode";
 
-/// Go runtime defaults for the ordinary (non-TUN) `mihomo.exe` child.
-/// A higher GC target and memory ceiling avoid frequent GC pauses under
-/// high-frequency UDP/game traffic while keeping idle retention bounded.
-/// Users can still override either variable in the process environment before
-/// starting Weir (for example `GOGC=200` or `GOMEMLIMIT=256MiB`); explicit
-/// non-empty values always win.
-pub const CORE_DEFAULT_GOGC: &str = "100";
-pub const CORE_DEFAULT_GOMEMLIMIT: &str = "128MiB";
-
-/// Resolves the Go runtime environment for the normal core. Each variable is
-/// defaulted independently when missing or blank so a user can override just
-/// one of `GOGC` / `GOMEMLIMIT`.
-fn core_go_runtime_env(
-    lookup: impl Fn(&str) -> Option<OsString>,
-) -> Vec<(&'static str, &'static str)> {
-    let missing =
-        |key: &str| lookup(key).is_none_or(|value| value.to_string_lossy().trim().is_empty());
+/// Returns explicit host `GOGC`/`GOMEMLIMIT` values for the normal core.
+/// Missing or blank variables are omitted so mihomo keeps native Go runtime
+/// defaults unless the host environment explicitly overrides them.
+fn core_go_runtime_env(lookup: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
     let mut env = Vec::with_capacity(2);
-    if missing("GOGC") {
-        env.push(("GOGC", CORE_DEFAULT_GOGC));
-    }
-    if missing("GOMEMLIMIT") {
-        env.push(("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT));
+    for key in ["GOGC", "GOMEMLIMIT"] {
+        if let Some(value) = lookup(key)
+            && !value.to_string_lossy().trim().is_empty()
+        {
+            env.push((key, value));
+        }
     }
     env
 }
 
-fn apply_core_go_runtime_env(cmd: &mut Command) -> Vec<(&'static str, &'static str)> {
-    let defaults = core_go_runtime_env(|key| std::env::var_os(key));
-    for (key, value) in &defaults {
+fn apply_core_go_runtime_env(cmd: &mut Command) -> Vec<(&'static str, OsString)> {
+    let overrides = core_go_runtime_env(|key| std::env::var_os(key));
+    for (key, value) in &overrides {
         cmd.env(key, value);
     }
-    defaults
+    overrides
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2165,6 +2153,31 @@ impl Supervisor {
                         )
                     }
                     Ok(Some(_)) => {
+                        if self.tun_enabled {
+                            match self.set_tun_enabled(false) {
+                                Ok(()) => {
+                                    self.clear_tun_runtime_state();
+                                    self.bump_revision();
+                                    self.log(format!(
+                                        "subscription deleted id={entry_id}; TUN disabled before onboarding"
+                                    ));
+                                    return RpcResponse::ok(id, self.snapshot_value());
+                                }
+                                Err(err) => {
+                                    self.tun_last_error = err.message.clone();
+                                    self.log(format!(
+                                        "TUN disable after last subscription delete failed: {} ({})",
+                                        sanitize_text(&err.message),
+                                        err.code
+                                    ));
+                                    return RpcResponse::err(
+                                        id,
+                                        err.code,
+                                        sanitize_text(&err.message),
+                                    );
+                                }
+                            }
+                        }
                         self.bump_revision();
                         self.log(format!(
                             "subscription deleted id={entry_id}; reconciling config in background"
@@ -3115,7 +3128,12 @@ impl Supervisor {
         }
     }
 
+    fn service_tun_active(&self) -> bool {
+        self.tun_enabled && self.tun_active_owner
+    }
+
     fn pipeline_config(&self, core_running: bool) -> PipelineConfig {
+        let core_running = core_running && !self.service_tun_active();
         PipelineConfig {
             mixed_port: self.effective_mixed_port,
             api_port: self.runtime.api_port,
@@ -3326,7 +3344,7 @@ impl Supervisor {
                     ));
                     self.restart_normal_core();
                 }
-                if self.tun_enabled && self.tun_active_owner && hot_reloaded && !port_changed {
+                if self.tun_enabled && self.tun_active_owner && !port_changed {
                     self.sync_tun_runtime_best_effort();
                 }
                 self.bump_revision();
@@ -4382,14 +4400,14 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let go_defaults = apply_core_go_runtime_env(&mut cmd);
-        if !go_defaults.is_empty() {
-            let summary = go_defaults
+        let go_env = apply_core_go_runtime_env(&mut cmd);
+        if !go_env.is_empty() {
+            let summary = go_env
                 .iter()
-                .map(|(key, value)| format!("{key}={value}"))
+                .map(|(key, value)| format!("{key}={}", value.to_string_lossy()))
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.log(format!("core go runtime defaults: {summary}"));
+            self.log(format!("core go runtime environment overrides: {summary}"));
         }
         #[cfg(target_os = "windows")]
         {
@@ -5003,7 +5021,7 @@ impl Supervisor {
                     "config verified in {} ms (hot_reloaded={})",
                     self.config.duration_ms, outcome.hot_reloaded
                 ));
-                if self.tun_enabled && self.tun_active_owner && outcome.hot_reloaded {
+                if self.tun_enabled && self.tun_active_owner {
                     self.sync_tun_runtime_best_effort();
                 }
                 self.complete_profile_job(job);
@@ -5149,6 +5167,37 @@ impl Supervisor {
         kind: ConfigJobKind,
         result: Result<PreparedConfig, ConfigIssueSnapshot>,
     ) {
+        if kind == ConfigJobKind::AfterDelete && self.tun_enabled {
+            self.log("last profile removed while TUN is active; disabling TUN before onboarding");
+            match self.set_tun_enabled(false) {
+                Ok(()) => {
+                    self.clear_tun_runtime_state();
+                    self.config.checked_at = now();
+                    self.config.verified = true;
+                    self.config.error = None;
+                    self.config.last_good_at = now();
+                    self.bump_revision();
+                    self.log("TUN disabled after last profile deletion; onboarding restored");
+                }
+                Err(err) => {
+                    let summary = sanitize_text(&err.message);
+                    self.config.checked_at = now();
+                    self.config.verified = false;
+                    self.config.error = Some(ConfigIssueSnapshot {
+                        file: "config.json".to_string(),
+                        line: 1,
+                        column: 1,
+                        summary: summary.clone(),
+                        detail: summary.clone(),
+                    });
+                    self.bump_revision();
+                    self.log(format!(
+                        "TUN disable after last profile deletion failed: {summary}"
+                    ));
+                }
+            }
+            return;
+        }
         match result {
             Err(issue) => {
                 self.config.checked_at = now();
@@ -5199,7 +5248,7 @@ impl Supervisor {
                             "{label}: {} ms (hot_reloaded={})",
                             self.config.duration_ms, outcome.hot_reloaded
                         ));
-                        if self.tun_enabled && self.tun_active_owner && outcome.hot_reloaded {
+                        if self.tun_enabled && self.tun_active_owner {
                             self.sync_tun_runtime_best_effort();
                         }
                     }
@@ -6265,41 +6314,42 @@ mod tests {
 
     #[test]
     fn core_go_runtime_env_defaults_and_respects_explicit_overrides() {
-        assert_eq!(CORE_DEFAULT_GOGC, "100");
-        assert_eq!(CORE_DEFAULT_GOMEMLIMIT, "128MiB");
-        assert_eq!(
-            core_go_runtime_env(|_| None),
-            vec![
-                ("GOGC", CORE_DEFAULT_GOGC),
-                ("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT)
-            ]
-        );
-        // Overriding only one variable keeps the default for the other.
-        assert_eq!(
-            core_go_runtime_env(|key| { (key == "GOGC").then(|| OsString::from("200")) }),
-            vec![("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT)]
-        );
-        assert_eq!(
-            core_go_runtime_env(|key| { (key == "GOMEMLIMIT").then(|| OsString::from("256MiB")) }),
-            vec![("GOGC", CORE_DEFAULT_GOGC)]
-        );
-        // Explicit values, including `off`, are passed through untouched.
+        fn pairs<V: AsRef<std::ffi::OsStr>>(
+            env: Vec<(&'static str, V)>,
+        ) -> Vec<(&'static str, String)> {
+            env.into_iter()
+                .map(|(key, value)| (key, value.as_ref().to_string_lossy().into_owned()))
+                .collect()
+        }
+        assert!(pairs(core_go_runtime_env(|_| None)).is_empty());
+        // Blank host values are treated as unset and never get defaults injected.
         assert!(
-            core_go_runtime_env(|key| Some(OsString::from(if key == "GOGC" {
-                "off"
-            } else {
-                "256MiB"
-            })))
+            pairs(core_go_runtime_env(|key| Some(OsString::from(
+                if key == "GOGC" { "   " } else { "" }
+            ))))
             .is_empty()
         );
-        // Blank environment values are treated as unset.
         assert_eq!(
-            core_go_runtime_env(|key| Some(OsString::from(if key == "GOGC" {
-                "   "
-            } else {
-                "256MiB"
-            }))),
-            vec![("GOGC", CORE_DEFAULT_GOGC)]
+            pairs(core_go_runtime_env(|key| {
+                (key == "GOGC").then(|| OsString::from("200"))
+            })),
+            vec![("GOGC", "200".to_string())]
+        );
+        assert_eq!(
+            pairs(core_go_runtime_env(|key| {
+                (key == "GOMEMLIMIT").then(|| OsString::from("256MiB"))
+            })),
+            vec![("GOMEMLIMIT", "256MiB".to_string())]
+        );
+        // Explicit values, including `off`, are passed through untouched.
+        assert_eq!(
+            pairs(core_go_runtime_env(|key| Some(OsString::from(
+                if key == "GOGC" { "off" } else { "256MiB" }
+            )))),
+            vec![
+                ("GOGC", "off".to_string()),
+                ("GOMEMLIMIT", "256MiB".to_string())
+            ]
         );
     }
 
@@ -6374,6 +6424,7 @@ mod tests {
         delays: AtomicUsize,
         in_flight: AtomicUsize,
         max_in_flight: AtomicUsize,
+        config_puts: AtomicUsize,
     }
 
     fn configure_fake_api_stream(stream: TcpStream) -> std::io::Result<TcpStream> {
@@ -6479,6 +6530,9 @@ mod tests {
         let Some((method, path)) = read_fake_api_request(&mut stream) else {
             return;
         };
+        if method == "PUT" && path.starts_with("/configs") {
+            stats.config_puts.fetch_add(1, Ordering::SeqCst);
+        }
         let is_delay = method == "GET" && path.starts_with("/proxies/") && path.contains("/delay");
         if is_delay {
             stats.delays.fetch_add(1, Ordering::Relaxed);
@@ -8043,6 +8097,285 @@ mod tests {
             .expect_err("TUN reload failure");
         assert_eq!(err.code, "TUN_STAGE_FAILED");
         assert_eq!(sup.tun_last_error, "simulated TUN staged reload failure");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_active_pipeline_config_disables_client_hot_reload() {
+        let home = unique_test_home("tun-pipeline-core-running");
+        let mut sup = build_stress_supervisor(&home, 61003, 1);
+        assert!(sup.pipeline_config(true).core_running);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        assert!(
+            !sup.pipeline_config(true).core_running,
+            "TUN-hosted core must never receive a client-path config PUT"
+        );
+        sup.tun_active_owner = false;
+        assert!(sup.pipeline_config(true).core_running);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_active_profile_apply_stages_service_config_without_client_put() {
+        let (api_port, stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("tun-profile-stage-only");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        let staged = Arc::new(std::sync::Mutex::new(Vec::<(
+            std::path::PathBuf,
+            String,
+            u16,
+        )>::new()));
+        let staged_hook = Arc::clone(&staged);
+        sup.tun_runtime_hook = Some(Box::new(move |path, yaml, port| {
+            staged_hook.lock().expect("stage lock").push((
+                path.to_path_buf(),
+                yaml.to_string(),
+                port,
+            ));
+            Ok(())
+        }));
+        let raw = "proxies:\n  - { name: Tokyo-01, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = crate::subscription::clean_local_import(raw).expect("clean candidate");
+        let composed = json!({
+            "mixed-port": sup.runtime.mixed_port,
+            "proxies": [{"name": "Tokyo-01", "type": "trojan", "server": "a.example.test", "port": 443}],
+            "proxy-groups": [{"name": "Proxy", "type": "Selector", "proxies": ["Tokyo-01"]}]
+        })
+        .to_string();
+        sup.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "reimport".to_string(),
+                raw_yaml: raw.to_string(),
+                cleaned,
+            },
+            Ok(PreparedConfig {
+                text: composed.clone(),
+                mixed_port: None,
+            }),
+        );
+        assert_eq!(
+            stats.config_puts.load(Ordering::SeqCst),
+            0,
+            "TUN-active profile apply must not PUT the client config path"
+        );
+        let staged = staged.lock().expect("stage lock");
+        assert_eq!(staged.len(), 1, "TUN runtime must be staged exactly once");
+        assert_eq!(staged[0].0, sup.paths.effective_config);
+        assert!(staged[0].1.contains("Tokyo-01"));
+        assert_eq!(staged[0].2, sup.effective_mixed_port);
+        drop(staged);
+        assert_eq!(
+            fs::read_to_string(&sup.paths.effective_config).unwrap(),
+            composed
+        );
+        assert!(sup.config.verified);
+        assert!(sup.config.error.is_none());
+        assert!(sup.snapshot().subscriptions.has_profile);
+        assert!(sup.tun_last_error.is_empty());
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_delete_last_profile_disables_tun_and_reimport_succeeds() {
+        let (api_port, stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("tun-delete-reimport");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        let raw = "proxies:\n  - { name: Only-01, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = sup
+            .subscriptions
+            .prepare_local("only", raw)
+            .expect("prepare local");
+        sup.subscriptions
+            .commit_local("only", raw, &cleaned)
+            .expect("commit local");
+        fs::write(&sup.paths.profile_yaml, cleaned.yaml.as_bytes()).unwrap();
+        let id = sup.subscriptions.snapshot().entries[0].id.clone();
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        sup.tun_core_pid = Some(4242);
+        let disable_calls = Arc::new(AtomicUsize::new(0));
+        let disable_count = Arc::clone(&disable_calls);
+        sup.tun_disable_hook = Some(Box::new(move || {
+            disable_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let stage_calls = Arc::new(AtomicUsize::new(0));
+        let stage_count = Arc::clone(&stage_calls);
+        sup.tun_runtime_hook = Some(Box::new(move |_path, _yaml, _port| {
+            stage_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+
+        let response = sup.execute_request(RpcRequest {
+            v: CONTRACT_VERSION,
+            id: 1,
+            auth: "stress-token".to_string(),
+            op: "subscription_delete".to_string(),
+            params: json!({ "id": id }),
+            source: "ui".to_string(),
+        });
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(disable_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stage_calls.load(Ordering::SeqCst), 0);
+        assert!(!sup.tun_enabled);
+        assert!(!sup.tun_active_owner);
+        assert!(sup.tun_core_pid.is_none());
+        assert!(!sup.paths.profile_yaml.exists());
+        let snapshot = sup.snapshot();
+        assert!(snapshot.subscriptions.entries.is_empty());
+        assert!(!snapshot.subscriptions.has_profile);
+        assert!(!snapshot.tun.enabled);
+
+        let raw_again = "proxies:\n  - { name: Again-01, type: trojan, server: b.example.test, port: 443, password: p }\n";
+        let cleaned_again =
+            crate::subscription::clean_local_import(raw_again).expect("clean again");
+        let composed_again = json!({
+            "mixed-port": sup.runtime.mixed_port,
+            "proxies": [{"name": "Again-01", "type": "trojan", "server": "b.example.test", "port": 443}],
+            "proxy-groups": [{"name": "Proxy", "type": "Selector", "proxies": ["Again-01"]}]
+        })
+        .to_string();
+        sup.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "again".to_string(),
+                raw_yaml: raw_again.to_string(),
+                cleaned: cleaned_again,
+            },
+            Ok(PreparedConfig {
+                text: composed_again.clone(),
+                mixed_port: None,
+            }),
+        );
+        assert_eq!(
+            stats.config_puts.load(Ordering::SeqCst),
+            1,
+            "reimport must hot reload the normal core after TUN is disabled"
+        );
+        assert_eq!(stage_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(disable_calls.load(Ordering::SeqCst), 1);
+        assert!(!sup.tun_enabled);
+        assert!(sup.paths.profile_yaml.exists());
+        assert_eq!(
+            fs::read_to_string(&sup.paths.effective_config).unwrap(),
+            composed_again
+        );
+        let snapshot = sup.snapshot();
+        assert_eq!(snapshot.subscriptions.entries.len(), 1);
+        assert!(snapshot.subscriptions.has_profile);
+        assert!(sup.config.verified);
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn after_delete_config_job_disables_tun_without_staging_empty_config() {
+        let (api_port, stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("after-delete-tun-disabled");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        sup.tun_core_pid = Some(777);
+        let disable_calls = Arc::new(AtomicUsize::new(0));
+        let disable_count = Arc::clone(&disable_calls);
+        sup.tun_disable_hook = Some(Box::new(move || {
+            disable_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let stage_calls = Arc::new(AtomicUsize::new(0));
+        let stage_count = Arc::clone(&stage_calls);
+        sup.tun_runtime_hook = Some(Box::new(move |_path, _yaml, _port| {
+            stage_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        sup.finish_config_job(
+            ConfigJobKind::AfterDelete,
+            Ok(PreparedConfig {
+                text: "{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"]}".to_string(),
+                mixed_port: None,
+            }),
+        );
+        assert_eq!(disable_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            stats.config_puts.load(Ordering::SeqCst),
+            0,
+            "no profile delete may push an empty config to a live TUN core"
+        );
+        assert_eq!(stage_calls.load(Ordering::SeqCst), 0);
+        assert!(!sup.tun_enabled);
+        assert!(!sup.tun_active_owner);
+        assert!(sup.tun_core_pid.is_none());
+        assert!(sup.config.verified);
+        assert!(sup.config.error.is_none());
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ordinary_delete_last_profile_and_reimport_use_client_hot_reload() {
+        let (api_port, stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("ordinary-delete-reimport");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        assert!(!sup.tun_enabled);
+        let raw = "proxies:\n  - { name: Normal-01, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = sup
+            .subscriptions
+            .prepare_local("normal", raw)
+            .expect("prepare local");
+        sup.subscriptions
+            .commit_local("normal", raw, &cleaned)
+            .expect("commit local");
+        fs::write(&sup.paths.profile_yaml, cleaned.yaml.as_bytes()).unwrap();
+        let id = sup.subscriptions.snapshot().entries[0].id.clone();
+        let deleted = sup.subscriptions.delete(&id).expect("delete last profile");
+        assert_eq!(deleted.as_deref(), Some(""));
+        assert!(sup.paths.active_profile().is_none());
+        sup.finish_config_job(
+            ConfigJobKind::AfterDelete,
+            Ok(PreparedConfig {
+                text: "{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"]}".to_string(),
+                mixed_port: None,
+            }),
+        );
+        assert_eq!(stats.config_puts.load(Ordering::SeqCst), 1);
+        assert!(sup.config.verified);
+        assert!(!sup.snapshot().subscriptions.has_profile);
+
+        let raw_again = "proxies:\n  - { name: Normal-02, type: trojan, server: b.example.test, port: 443, password: p }\n";
+        let cleaned_again =
+            crate::subscription::clean_local_import(raw_again).expect("clean again");
+        let composed_again = json!({
+            "mixed-port": sup.runtime.mixed_port,
+            "proxies": [{"name": "Normal-02", "type": "trojan", "server": "b.example.test", "port": 443}],
+            "proxy-groups": [{"name": "Proxy", "type": "Selector", "proxies": ["Normal-02"]}]
+        })
+        .to_string();
+        sup.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "normal-again".to_string(),
+                raw_yaml: raw_again.to_string(),
+                cleaned: cleaned_again,
+            },
+            Ok(PreparedConfig {
+                text: composed_again.clone(),
+                mixed_port: None,
+            }),
+        );
+        assert_eq!(stats.config_puts.load(Ordering::SeqCst), 2);
+        assert!(sup.config.verified);
+        assert!(!sup.tun_enabled);
+        assert!(sup.paths.profile_yaml.exists());
+        let snapshot = sup.snapshot();
+        assert_eq!(snapshot.subscriptions.entries.len(), 1);
+        assert!(snapshot.subscriptions.has_profile);
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
         let _ = fs::remove_dir_all(&home);
     }
 
