@@ -68,9 +68,10 @@ const GEODATA_FILES: &[&str] = &[
     "geoip.metadb",
     "GeoLite2-ASN.mmdb",
 ];
-/// Default geodata decoder: releases parsing buffers between lookups instead
-/// of keeping the whole dataset resident for the lifetime of the core.
-const DEFAULT_GEODATA_LOADER: &str = "memconservative";
+/// Default geodata decoder: standard keeps the datasets resident for lower
+/// lookup latency; explicit `geodata-loader` values (including
+/// `memconservative`) always win.
+const DEFAULT_GEODATA_LOADER: &str = "standard";
 /// Default TUN stack: TCP uses the OS kernel stack, UDP goes through gVisor.
 /// Lower overhead and memory than routing every flow through the user-space
 /// stack, while keeping UDP semantics intact. Explicit `tun.stack` wins.
@@ -1079,9 +1080,9 @@ fn compose_and_preflight(
 /// Geodata defaults:
 /// - `geox-url` falls back to a reachable mirror when neither profile nor
 ///   override supplies one (mainland networks otherwise stall `mihomo -t`);
-/// - `geodata-loader` falls back to `memconservative` unless either document
-///   explicitly sets it, keeping GeoIP/GeoSite decoding lean. Explicit values
-///   (including `"standard"`) and `geox-url: {}` are always respected.
+/// - `geodata-loader` falls back to `standard` unless either document
+///   explicitly sets it. Explicit values (including `"memconservative"`) and
+///   `geox-url: {}` are always respected.
 fn apply_geodata_defaults(
     composed: &mut Map<String, Value>,
     override_root: &Map<String, Value>,
@@ -1997,21 +1998,45 @@ mod tests {
         assert_eq!(dns["enhanced-mode"], json!("fake-ip"));
         assert_eq!(dns["default-nameserver"], json!(["1.1.1.1", "8.8.8.8"]));
         assert_eq!(dns["nameserver"], json!(["1.1.1.1", "8.8.8.8"]));
+        assert!(
+            dns.get("nameserver-policy").is_none(),
+            "no default nameserver-policy may be injected"
+        );
         let filter = dns["fake-ip-filter"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
+        assert_eq!(
+            filter.len(),
+            23,
+            "neutral baseline filter must stay minimal"
+        );
         for required in [
             "*.lan",
             "*.local",
+            "*.localhost",
             "dns.msftncsi.com",
+            "www.msftncsi.com",
             "www.msftconnecttest.com",
+            "*.msftconnecttest.com",
             "time.*.com",
+            "time.*.gov",
+            "time.*.edu",
+            "time.*.apple.com",
+            "time.nist.gov",
             "pool.ntp.org",
+            "ntp.*.com",
             "captive.apple.com",
+            "connectivitycheck.gstatic.com",
+            "connectivitycheck.android.com",
+            "clients3.google.com",
+            "detectportal.firefox.com",
+            "cp.cloudflare.com",
             "*.ts.net",
+            "*.tailscale.com",
+            "*.tailscale.io",
         ] {
             assert!(filter.contains(&required), "missing {required}");
         }
@@ -2057,6 +2082,7 @@ mod tests {
         let dns = composed["dns"].as_object().unwrap();
         assert_eq!(dns["default-nameserver"], json!(["9.9.9.9"]));
         assert_eq!(dns["nameserver"], json!(["1.1.1.1", "8.8.8.8"]));
+        assert!(dns.get("nameserver-policy").is_none());
         assert_eq!(
             dns["fake-ip-filter"],
             json!(["only.example"]),
@@ -2145,7 +2171,7 @@ mod tests {
         assert!(composed.get("geox-url").is_none());
         assert_eq!(
             composed["geodata-loader"],
-            json!("memconservative"),
+            json!("standard"),
             "loader default still applies when only geox-url is customised"
         );
 
@@ -2160,31 +2186,34 @@ mod tests {
     }
 
     #[test]
-    fn geodata_loader_defaults_to_memconservative_and_respects_explicit_values() {
+    fn geodata_loader_defaults_to_standard_and_respects_explicit_values() {
         let mut composed = Map::new();
         apply_geodata_defaults(&mut composed, &Map::new(), None);
-        assert_eq!(composed["geodata-loader"], json!("memconservative"));
+        assert_eq!(composed["geodata-loader"], json!("standard"));
         let text = serde_json::to_string(&composed).unwrap();
-        assert!(text.contains("\"geodata-loader\":\"memconservative\""));
+        assert!(text.contains("\"geodata-loader\":\"standard\""));
 
         // A different loader works without re-fetching geodata.
         let mut composed = Map::new();
         let mut override_root = Map::new();
-        override_root.insert("geodata-loader".into(), json!("standard"));
+        override_root.insert("geodata-loader".into(), json!("memconservative"));
         apply_geodata_defaults(&mut composed, &override_root, None);
         assert!(composed.get("geodata-loader").is_none());
         assert!(composed.get("geox-url").is_some());
 
         // Top-level override schema accepts the field and requires a string.
-        let parsed: Value = serde_json::from_str(r#"{"geodata-loader":"standard"}"#).unwrap();
+        let parsed: Value =
+            serde_json::from_str(r#"{"geodata-loader":"memconservative"}"#).unwrap();
         assert!(override_doc::validate_document(&parsed).is_ok());
-        assert!(override_doc::validate_legacy_type("geodata-loader", &json!("standard")).is_ok());
+        assert!(
+            override_doc::validate_legacy_type("geodata-loader", &json!("memconservative")).is_ok()
+        );
         assert!(override_doc::validate_legacy_type("geodata-loader", &json!(true)).is_err());
 
         // profile.yaml explicit value also wins.
         let mut composed = Map::new();
         let mut profile_root = Map::new();
-        profile_root.insert("geodata-loader".into(), json!("standard"));
+        profile_root.insert("geodata-loader".into(), json!("memconservative"));
         apply_geodata_defaults(&mut composed, &Map::new(), Some(&profile_root));
         assert!(composed.get("geodata-loader").is_none());
     }

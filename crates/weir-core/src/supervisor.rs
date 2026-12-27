@@ -45,13 +45,14 @@ const NODE_LIST_MAX: u64 = 100;
 const CONNECTIONS_MAX: u64 = 100;
 const MODE_STATE_FILE: &str = "routing-mode";
 
-/// Lean Go runtime defaults for the ordinary (non-TUN) `mihomo.exe` child.
-/// They cut idle heap retention without swapping the core binary. Advanced
-/// users under very high concurrency can override either variable in the
-/// process environment before starting Weir (for example `GOGC=100` or
-/// `GOMEMLIMIT=128MiB`); explicit non-empty values always win.
-pub const CORE_DEFAULT_GOGC: &str = "25";
-pub const CORE_DEFAULT_GOMEMLIMIT: &str = "40MiB";
+/// Go runtime defaults for the ordinary (non-TUN) `mihomo.exe` child.
+/// A higher GC target and memory ceiling avoid frequent GC pauses under
+/// high-frequency UDP/game traffic while keeping idle retention bounded.
+/// Users can still override either variable in the process environment before
+/// starting Weir (for example `GOGC=200` or `GOMEMLIMIT=256MiB`); explicit
+/// non-empty values always win.
+pub const CORE_DEFAULT_GOGC: &str = "100";
+pub const CORE_DEFAULT_GOMEMLIMIT: &str = "128MiB";
 
 /// Resolves the Go runtime environment for the normal core. Each variable is
 /// defaulted independently when missing or blank so a user can override just
@@ -350,12 +351,16 @@ pub struct Supervisor {
     last_tun_state_poll: Instant,
     #[cfg(test)]
     tun_runtime_hook: Option<TunRuntimeHook>,
+    #[cfg(test)]
+    tun_disable_hook: Option<TunDisableHook>,
     #[cfg(target_os = "windows")]
     child_job: Option<isize>,
 }
 
 #[cfg(test)]
 type TunRuntimeHook = Box<dyn FnMut(&Path, &str, u16) -> Result<(), String> + Send>;
+#[cfg(test)]
+type TunDisableHook = Box<dyn FnMut() -> Result<(), TunError> + Send>;
 
 #[cfg(target_os = "windows")]
 mod child_job {
@@ -431,6 +436,23 @@ fn saved_mode_or_rule(value: Option<&str>) -> &'static str {
 
 fn hot_reload_allowed(allow_hot_reload: bool, core_running: bool, healthy: bool) -> bool {
     allow_hot_reload && core_running && healthy
+}
+
+fn tun_core_adoption_allowed(alignment: &tun::ServiceAlignment) -> bool {
+    !alignment.upgrade_required
+}
+
+fn tun_service_upgrade_error(alignment: &tun::ServiceAlignment) -> Option<TunError> {
+    if !alignment.upgrade_required {
+        return None;
+    }
+    Some(TunError::new(
+        "TUN_SERVICE_UNAVAILABLE",
+        weir_text!(
+            "Weir TUN 服务已过期或与随包版本不一致；请前往“设置 → 虚拟网卡（TUN）服务”点击“更新服务”后再开启",
+            "Weir TUN service is outdated or differs from the bundled release; open Settings → Virtual adapter (TUN) service and click Update service before enabling"
+        ),
+    ))
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -1073,6 +1095,8 @@ impl Supervisor {
             last_tun_state_poll: Instant::now(),
             #[cfg(test)]
             tun_runtime_hook: None,
+            #[cfg(test)]
+            tun_disable_hook: None,
             #[cfg(target_os = "windows")]
             child_job: None,
         };
@@ -1105,10 +1129,19 @@ impl Supervisor {
         sup.tun_wintun_detail = wintun_detail;
 
         // TUN adoption: a previous L1 may have crashed while weir_tun_service was
-        // hosting the core. Never spawn a second mihomo on the same ports.
+        // hosting the core. Never spawn a second mihomo on the same ports, and
+        // never silently adopt a stale service binary that requires an update.
+        let adopt_tun_core = tun_core_adoption_allowed(&tun_alignment);
+        if scm.installed && scm.running && !adopt_tun_core {
+            sup.log(format!(
+                "skipping stale TUN core adoption: {}",
+                sanitize_text(&tun_alignment.detail)
+            ));
+        }
         let mut adopted_tun_core = false;
         if scm.installed
             && scm.running
+            && adopt_tun_core
             && let Ok(status) = tun::query_service_status(&sup.paths)
             && status.is_active
             && status.desired_core_should_be_running
@@ -2360,6 +2393,11 @@ impl Supervisor {
                 } else {
                     TunJobKind::Install
                 };
+                if kind == TunJobKind::Update
+                    && let Err(err) = self.prepare_tun_service_update()
+                {
+                    return RpcResponse::err(id, err.code, sanitize_text(&err.message));
+                }
                 let paths = self.paths.clone();
                 let slot_bin = self.slot_bin_path();
                 let tx = self.worker_tx.clone();
@@ -3980,6 +4018,38 @@ impl Supervisor {
         }
     }
 
+    fn guard_tun_service_for_enable(
+        &mut self,
+        scm: tun::ScmState,
+        alignment: &tun::ServiceAlignment,
+    ) -> Result<(), TunError> {
+        self.tun_installed = scm.installed;
+        self.tun_service_running = scm.running;
+        self.apply_tun_alignment(alignment);
+        if !scm.installed {
+            return Err(TunError::new(
+                "TUN_SERVICE_NOT_INSTALLED",
+                weir_text!(
+                    "Weir TUN 服务尚未安装；请在“设置 → 虚拟网卡（TUN）服务”中安装（需要管理员授权）",
+                    "Weir TUN service is not installed; install it in Settings → Virtual adapter (TUN) service (administrator authorization required)"
+                ),
+            ));
+        }
+        if !scm.running {
+            return Err(TunError::new(
+                "TUN_SERVICE_UNAVAILABLE",
+                weir_text!(
+                    "Weir TUN 服务未运行；请重新安装或启动服务",
+                    "Weir TUN service is not running; reinstall or start the service"
+                ),
+            ));
+        }
+        if let Some(err) = tun_service_upgrade_error(alignment) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn enable_tun(&mut self) -> Result<(), TunError> {
         // Strict mutual exclusion: the system proxy must be turned off first.
         let system_proxy_enabled = sysproxy_guard::snapshot_for_port(
@@ -4015,26 +4085,8 @@ impl Supervisor {
             )),
         }
         let scm = tun::scm_state();
-        self.tun_installed = scm.installed;
-        self.tun_service_running = scm.running;
-        if !scm.installed {
-            return Err(TunError::new(
-                "TUN_SERVICE_NOT_INSTALLED",
-                weir_text!(
-                    "Weir TUN 服务尚未安装；请在“设置 → 虚拟网卡（TUN）服务”中安装（需要管理员授权）",
-                    "Weir TUN service is not installed; install it in Settings → Virtual adapter (TUN) service (administrator authorization required)"
-                ),
-            ));
-        }
-        if !scm.running {
-            return Err(TunError::new(
-                "TUN_SERVICE_UNAVAILABLE",
-                weir_text!(
-                    "Weir TUN 服务未运行；请重新安装或启动服务",
-                    "Weir TUN service is not running; reinstall or start the service"
-                ),
-            ));
-        }
+        let alignment = tun::probe_alignment(scm.installed, scm.running);
+        self.guard_tun_service_for_enable(scm, &alignment)?;
         let (ready, detail) = tun::wintun_self_check(&self.slot_bin_path());
         self.tun_wintun_ready = ready;
         self.tun_wintun_detail = detail.clone();
@@ -4133,6 +4185,10 @@ impl Supervisor {
     }
 
     fn disable_tun(&mut self) -> Result<(), TunError> {
+        #[cfg(test)]
+        if let Some(hook) = self.tun_disable_hook.as_mut() {
+            return hook();
+        }
         let scm = tun::scm_state();
         self.tun_installed = scm.installed;
         self.tun_service_running = scm.running;
@@ -4616,8 +4672,7 @@ impl Supervisor {
         self.healthy = false;
     }
 
-    fn refresh_tun_alignment(&mut self) {
-        let alignment = tun::probe_alignment(self.tun_installed, self.tun_service_running);
+    fn apply_tun_alignment(&mut self, alignment: &tun::ServiceAlignment) {
         self.tun_service_version = if self.tun_installed {
             if alignment.installed_version.is_empty() {
                 format!("weir-tun-service-ipc v{}", tun::BUNDLED_TUN_SERVICE_VERSION)
@@ -4636,6 +4691,28 @@ impl Supervisor {
                 sanitize_text(&alignment.detail)
             ));
         }
+    }
+
+    fn refresh_tun_alignment(&mut self) {
+        let alignment = tun::probe_alignment(self.tun_installed, self.tun_service_running);
+        self.apply_tun_alignment(&alignment);
+    }
+
+    fn clear_tun_runtime_state(&mut self) {
+        self.tun_enabled = false;
+        self.tun_active_owner = false;
+        self.tun_core_pid = None;
+        tun::clear_session(&self.paths);
+    }
+
+    fn prepare_tun_service_update(&mut self) -> Result<(), TunError> {
+        if self.tun_enabled {
+            self.set_tun_enabled(false)?;
+            self.clear_tun_runtime_state();
+            self.bump_revision();
+            self.log("TUN disabled before service update");
+        }
+        Ok(())
     }
 
     fn maybe_auto_refresh_subscription(&mut self) {
@@ -5132,6 +5209,9 @@ impl Supervisor {
     }
 
     fn finish_tun_job(&mut self, kind: TunJobKind, result: Result<String, TunError>) {
+        if kind == TunJobKind::Update {
+            self.clear_tun_runtime_state();
+        }
         match kind {
             TunJobKind::Install | TunJobKind::Update => match result {
                 Ok(detail) => {
@@ -5154,6 +5234,12 @@ impl Supervisor {
                     self.bump_revision();
                 }
                 Err(err) => {
+                    if kind == TunJobKind::Update {
+                        let scm = tun::scm_state();
+                        self.tun_installed = scm.installed;
+                        self.tun_service_running = scm.running;
+                        self.refresh_tun_alignment();
+                    }
                     self.tun_last_error = err.message.clone();
                     self.log(format!(
                         "tun service {} failed: {} ({})",
@@ -6179,8 +6265,8 @@ mod tests {
 
     #[test]
     fn core_go_runtime_env_defaults_and_respects_explicit_overrides() {
-        assert_eq!(CORE_DEFAULT_GOGC, "25");
-        assert_eq!(CORE_DEFAULT_GOMEMLIMIT, "40MiB");
+        assert_eq!(CORE_DEFAULT_GOGC, "100");
+        assert_eq!(CORE_DEFAULT_GOMEMLIMIT, "128MiB");
         assert_eq!(
             core_go_runtime_env(|_| None),
             vec![
@@ -6190,11 +6276,11 @@ mod tests {
         );
         // Overriding only one variable keeps the default for the other.
         assert_eq!(
-            core_go_runtime_env(|key| { (key == "GOGC").then(|| OsString::from("100")) }),
+            core_go_runtime_env(|key| { (key == "GOGC").then(|| OsString::from("200")) }),
             vec![("GOMEMLIMIT", CORE_DEFAULT_GOMEMLIMIT)]
         );
         assert_eq!(
-            core_go_runtime_env(|key| { (key == "GOMEMLIMIT").then(|| OsString::from("128MiB")) }),
+            core_go_runtime_env(|key| { (key == "GOMEMLIMIT").then(|| OsString::from("256MiB")) }),
             vec![("GOGC", CORE_DEFAULT_GOGC)]
         );
         // Explicit values, including `off`, are passed through untouched.
@@ -6550,6 +6636,8 @@ mod tests {
             last_tun_state_poll: Instant::now(),
             #[cfg(test)]
             tun_runtime_hook: None,
+            #[cfg(test)]
+            tun_disable_hook: None,
             #[cfg(target_os = "windows")]
             child_job: None,
         }
@@ -7955,6 +8043,143 @@ mod tests {
             .expect_err("TUN reload failure");
         assert_eq!(err.code, "TUN_STAGE_FAILED");
         assert_eq!(sup.tun_last_error, "simulated TUN staged reload failure");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_tun_service_hash_mismatch_blocks_enable_and_startup_adoption() {
+        let current = tun::ServiceProtocolInfo {
+            build_version: tun::BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            epoch: tun::PROTOCOL_EPOCH,
+            revision: tun::MIN_SERVICE_REVISION,
+            min_client_revision: 2,
+        };
+        let stale = tun::evaluate_alignment(
+            true,
+            true,
+            Some(&current),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            tun::BUNDLED_TUN_SERVICE_VERSION,
+        );
+        assert!(stale.upgrade_required, "{}", stale.detail);
+        assert!(stale.detail.contains("differs"), "{}", stale.detail);
+        assert!(!tun_core_adoption_allowed(&stale));
+        let error = tun_service_upgrade_error(&stale).expect("stale service must be rejected");
+        assert_eq!(error.code, "TUN_SERVICE_UNAVAILABLE");
+        assert!(
+            error.message.contains("更新服务") || error.message.contains("Update service"),
+            "{}",
+            error.message
+        );
+
+        let home = unique_test_home("tun-hash-mismatch");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.core_running = true;
+        sup.healthy = true;
+        sup.tun_enabled = false;
+        let scm = tun::ScmState {
+            installed: true,
+            running: true,
+            pid: None,
+        };
+        let err = sup
+            .guard_tun_service_for_enable(scm, &stale)
+            .expect_err("stale installed service must not start");
+        assert_eq!(err.code, "TUN_SERVICE_UNAVAILABLE");
+        assert!(sup.tun_service_upgrade_required);
+        assert!(sup.tun_service_alignment.contains("differs"));
+        assert!(!sup.tun_enabled, "rejected enable must not mark TUN active");
+
+        let aligned = tun::evaluate_alignment(
+            true,
+            true,
+            Some(&current),
+            Some("same"),
+            Some("same"),
+            tun::BUNDLED_TUN_SERVICE_VERSION,
+        );
+        assert!(!aligned.upgrade_required, "{}", aligned.detail);
+        assert!(tun_core_adoption_allowed(&aligned));
+        assert!(tun_service_upgrade_error(&aligned).is_none());
+        sup.guard_tun_service_for_enable(scm, &aligned)
+            .expect("aligned service passes enable guard");
+        assert!(!sup.tun_service_upgrade_required);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_service_update_pre_disable_and_finish_cleanup_converge_state() {
+        let home = unique_test_home("tun-update-state");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        sup.tun_core_pid = Some(4242);
+        fs::write(
+            tun::session_path(&sup.paths),
+            br#"{"generation":7,"token":"test-token"}"#,
+        )
+        .unwrap();
+        let disable_calls = Arc::new(AtomicUsize::new(0));
+        let disable_calls_hook = Arc::clone(&disable_calls);
+        sup.tun_disable_hook = Some(Box::new(move || {
+            disable_calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let revision = sup.revision;
+        sup.prepare_tun_service_update()
+            .expect("pre-disable succeeds before update");
+        assert_eq!(disable_calls.load(Ordering::SeqCst), 1);
+        assert!(!sup.tun_enabled);
+        assert!(!sup.tun_active_owner);
+        assert_eq!(sup.tun_core_pid, None);
+        assert!(!tun::session_path(&sup.paths).exists());
+        assert!(sup.revision > revision);
+
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        sup.tun_core_pid = Some(5151);
+        sup.tun_disable_hook = Some(Box::new(|| {
+            Err(TunError::new("TUN_STOP_FAILED", "simulated stop failure"))
+        }));
+        let err = sup
+            .prepare_tun_service_update()
+            .expect_err("failed stop must abort update pre-disable");
+        assert_eq!(err.code, "TUN_STOP_FAILED");
+        assert!(sup.tun_enabled);
+        assert!(sup.tun_active_owner);
+        assert_eq!(sup.tun_core_pid, Some(5151));
+
+        fs::write(
+            tun::session_path(&sup.paths),
+            br#"{"generation":8,"token":"stale-token"}"#,
+        )
+        .unwrap();
+        sup.clear_tun_runtime_state();
+        assert!(!sup.tun_enabled);
+        assert!(!sup.tun_active_owner);
+        assert_eq!(sup.tun_core_pid, None);
+        assert!(!tun::session_path(&sup.paths).exists());
+
+        let stale = tun::ServiceAlignment {
+            upgrade_required: true,
+            epoch: tun::PROTOCOL_EPOCH,
+            installed_version: tun::BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            detail: "installed service binary differs from bundled bin/weir-tun-service.exe"
+                .to_string(),
+        };
+        sup.tun_installed = true;
+        sup.apply_tun_alignment(&stale);
+        assert!(sup.tun_service_upgrade_required);
+        assert_eq!(sup.tun_service_alignment, stale.detail);
+        let aligned = tun::ServiceAlignment {
+            upgrade_required: false,
+            epoch: tun::PROTOCOL_EPOCH,
+            installed_version: tun::BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            detail: "service matches bundled release".to_string(),
+        };
+        sup.apply_tun_alignment(&aligned);
+        assert!(!sup.tun_service_upgrade_required);
         let _ = fs::remove_dir_all(&home);
     }
 

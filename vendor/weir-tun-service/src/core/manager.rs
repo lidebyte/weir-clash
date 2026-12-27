@@ -24,8 +24,8 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-pub(super) const CORE_GOGC: &str = "25";
-pub(super) const CORE_GOMEMLIMIT: &str = "64MiB";
+pub(super) const CORE_GOGC: &str = "100";
+pub(super) const CORE_GOMEMLIMIT: &str = "160MiB";
 const CORE_ENV_ALLOWLIST: &[&str] = &["SystemRoot", "WINDIR"];
 
 pub(super) fn core_runtime_env_pairs(
@@ -1258,7 +1258,7 @@ mod core_env_tests {
             ("SystemRoot".to_string(), OsString::from(r"C:\Windows")),
             ("WINDIR".to_string(), OsString::from(r"C:\Windows")),
             ("PATH".to_string(), OsString::from(r"C:\leak\bin")),
-            ("GOGC".to_string(), OsString::from("100")),
+            ("GOGC".to_string(), OsString::from("200")),
             ("GOMEMLIMIT".to_string(), OsString::from("1GiB")),
             (
                 "HTTP_PROXY".to_string(),
@@ -1283,8 +1283,8 @@ mod core_env_tests {
             pairs.get("GOMEMLIMIT").map(String::as_str),
             Some(CORE_GOMEMLIMIT)
         );
-        assert_eq!(CORE_GOGC, "25");
-        assert_eq!(CORE_GOMEMLIMIT, "64MiB");
+        assert_eq!(CORE_GOGC, "100");
+        assert_eq!(CORE_GOMEMLIMIT, "160MiB");
         assert_eq!(
             pairs.get("LISTEN_NAMEDPIPE_SDDL").map(String::as_str),
             Some(sddl)
