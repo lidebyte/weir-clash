@@ -244,6 +244,30 @@ pub async fn clear_active_owner() -> Result<()> {
     }
 }
 
+fn stale_restore_reason(
+    active_owner: &ActiveOwnerState,
+    owner_root_exists: bool,
+) -> Option<&'static str> {
+    if !owner_root_exists {
+        return Some("owner state directory is missing");
+    }
+    if active_owner.generation == 0 {
+        return Some("active owner generation is missing or zero");
+    }
+    let hash = active_owner.session_token_hash.as_str();
+    if hash.len() != crate::SESSION_TOKEN_HEX_LEN
+        || !hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Some("active owner session token hash is malformed");
+    }
+    if active_owner.app_data_root.trim().is_empty() {
+        return Some("active owner app data root is empty");
+    }
+    None
+}
+
 pub async fn restore_desired_state() -> Result<()> {
     backup_legacy_desired_states().await;
 
@@ -251,14 +275,32 @@ pub async fn restore_desired_state() -> Result<()> {
         info!("No active owner to restore");
         return Ok(());
     };
-    CORE_MANAGER
-        .lock()
-        .await
-        .restore_proxy_scope(active_owner.clone());
     let path = service_paths()?
         .for_owner_key(&active_owner.owner_key)
         .desired_state_path();
     let state = read_owner_desired_state_resilient(&path).await;
+    let owner_root_exists = tokio::fs::metadata(&active_owner.app_data_root)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir());
+    if let Some(reason) = stale_restore_reason(&active_owner, owner_root_exists) {
+        warn!(
+            "Refusing stale desired-state restore for owner generation {}: {}; clearing active owner",
+            active_owner.generation, reason
+        );
+        CORE_MANAGER
+            .lock()
+            .await
+            .restore_proxy_scope(active_owner.clone());
+        CORE_MANAGER.lock().await.proxy_scope().finish().await?;
+        let _ = persist_owner_core_stopped_by_key(&active_owner.owner_key).await;
+        clear_active_owner().await?;
+        set_core_lifecycle_state(ServiceLifecycleState::Running);
+        return Ok(());
+    }
+    CORE_MANAGER
+        .lock()
+        .await
+        .restore_proxy_scope(active_owner.clone());
     *LIVE_DESIRED_STATE.write() = Some((active_owner.owner_key.clone(), state.clone()));
 
     if !state.core_should_be_running {
@@ -555,6 +597,42 @@ fn unix_timestamp_secs() -> u64 {
 #[cfg(test)]
 mod owner_tests {
 
+    #[test]
+    fn stale_restore_guard_rejects_missing_root_legacy_generation_and_bad_hash() {
+        use super::ActiveOwnerState;
+        let valid = ActiveOwnerState {
+            owner_key: "1000".into(),
+            identity: OwnerIdentity::Unix { uid: 1000, gid: 20 },
+            app_data_root: "/tmp/owner".into(),
+            generation: 3,
+            session_token_hash: "ab".repeat(32),
+            start_request_hash: None,
+            start_proxy_outcome: None,
+            #[cfg(target_os = "macos")]
+            proxy_receipt: None,
+        };
+        assert!(super::stale_restore_reason(&valid, true).is_none());
+        assert!(
+            super::stale_restore_reason(&valid, false)
+                .unwrap_or_default()
+                .contains("directory")
+        );
+        let mut legacy = valid.clone();
+        legacy.generation = 0;
+        assert!(
+            super::stale_restore_reason(&legacy, true)
+                .unwrap_or_default()
+                .contains("generation")
+        );
+        let mut bad_hash = valid.clone();
+        bad_hash.session_token_hash = "not-a-hash".into();
+        assert!(
+            super::stale_restore_reason(&bad_hash, true)
+                .unwrap_or_default()
+                .contains("token")
+        );
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn missing_restore_configuration_is_not_reported_as_settling() -> anyhow::Result<()> {
@@ -632,6 +710,7 @@ mod owner_tests {
             key: uid.to_string(),
             identity: OwnerIdentity::Unix { uid, gid: 20 },
             app_data_root: std::env::temp_dir(),
+            is_admin: false,
         }
     }
 

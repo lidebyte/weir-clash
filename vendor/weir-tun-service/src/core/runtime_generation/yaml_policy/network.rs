@@ -39,6 +39,34 @@ pub(super) fn validate_provider_url(raw: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
+pub(super) fn is_public_https_url(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_PROVIDER_URL_BYTES {
+        return false;
+    }
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) || raw.contains('\\') {
+        return false;
+    }
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "https"
+        || url.port() == Some(0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = url.host() else {
+        return false;
+    };
+    let forbidden = match host {
+        Host::Ipv4(ip) => ipv4_forbidden(ip),
+        Host::Ipv6(ip) => ipv6_forbidden(ip),
+        Host::Domain(domain) => domain_forbidden(domain),
+    };
+    !forbidden
+}
+
 fn ipv4_forbidden(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     ip.is_loopback()

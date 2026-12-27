@@ -11,8 +11,10 @@ mod tests {
 
     use crate::app::sync_prefs_from_settings;
     use crate::app::{
-        Page, SettingsState, SubscriptionNoticeAction, mixed_port_placeholder,
-        parse_preferred_port_input, subscription_notice_action,
+        GroupUi, NodeSelectionPending, Page, SettingsState, SubscriptionEditPending,
+        SubscriptionNoticeAction, mixed_port_placeholder, parse_preferred_port_input,
+        restore_subscription_edit_after_failure, rollback_node_selection_state,
+        subscription_notice_action,
     };
     use crate::command::{command_list_max_height, system_proxy_command_state, tun_command_state};
     use crate::config::{
@@ -1631,6 +1633,58 @@ mod tests {
         assert!(include_str!("update_ui.rs").contains("dot_matrix_update"));
         assert!(include_str!("console_ui.rs").contains("dot_matrix_console"));
         assert!(include_str!("app/view.rs").contains("sync_dot_matrix_loaders"));
+    }
+
+    #[test]
+    fn smoke_28_node_and_subscription_edit_rollback_restore_optimistic_state() {
+        let node = |name: &str| NodeInfo {
+            id: 0,
+            region: "HK".into(),
+            group: "Proxy".into(),
+            code: "01".into(),
+            name: name.into(),
+            protocol: "TROJAN".into(),
+            multiplier: "live".into(),
+            base_latency: 0,
+            timeout: false,
+            real: true,
+            tested: false,
+            testing: false,
+            latency: None,
+        };
+        let mut groups = vec![GroupUi {
+            name: "Proxy".into(),
+            now: "Node-B".into(),
+            nodes: vec![node("Node-A"), node("Node-B")],
+            active_node_id: 1,
+        }];
+        let mut active_node_id = 1usize;
+        rollback_node_selection_state(
+            &mut groups,
+            &mut active_node_id,
+            NodeSelectionPending {
+                group_index: 0,
+                previous_node_id: 0,
+                previous_active_node_id: 0,
+                target_node_id: 1,
+            },
+        );
+        assert_eq!(active_node_id, 0);
+        assert_eq!(groups[0].active_node_id, 0);
+        assert_eq!(groups[0].now, "Node-A");
+
+        let mut edit_id = None;
+        restore_subscription_edit_after_failure(
+            &mut edit_id,
+            Some(SubscriptionEditPending {
+                id: "sub-pending".into(),
+            }),
+        );
+        assert_eq!(
+            edit_id.as_deref(),
+            Some("sub-pending"),
+            "failed subscription edit must reopen the editor with the pending subscription"
+        );
     }
 
     #[test]

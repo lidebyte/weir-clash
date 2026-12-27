@@ -1,6 +1,6 @@
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -366,15 +366,18 @@ fn update_track_override() -> Option<UpdateTrack> {
     None
 }
 
+pub(crate) fn updater_event_channel(
+    _capacity_hint: usize,
+) -> (Sender<UpdaterEvent>, Receiver<UpdaterEvent>) {
+    std::sync::mpsc::channel()
+}
+
 pub fn spawn_update_loop(
     home: PathBuf,
     exe: PathBuf,
     current_version: &'static str,
-) -> (
-    Receiver<UpdaterEvent>,
-    std::sync::mpsc::SyncSender<UpdaterEvent>,
-) {
-    let (tx, rx) = sync_channel::<UpdaterEvent>(32);
+) -> (Receiver<UpdaterEvent>, Sender<UpdaterEvent>) {
+    let (tx, rx) = updater_event_channel(32);
     let thread_tx = tx.clone();
     std::thread::Builder::new()
         .name("weir-updater".into())
@@ -390,7 +393,7 @@ pub fn spawn_update_loop(
                     let Some(created) =
                         UpdateEngine::from_env(home.clone(), exe.clone(), current_version)
                     else {
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: weir_text!("未配置更新源", "Update feed not configured")
                                 .to_string(),
                             last_check: String::new(),
@@ -414,21 +417,21 @@ pub fn spawn_update_loop(
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 match outcome {
                     CheckOutcome::Disabled => {
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: weir_text!("更新已关闭", "Updates off").to_string(),
                             last_check: now,
                             clear_offers: true,
                         });
                     }
                     CheckOutcome::NotModified => {
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
                             last_check: now,
                             clear_offers: true,
                         });
                     }
                     CheckOutcome::UpToDate { latest } => {
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: format!(weir_text!("已是最新 · v{}", "Up to date · v{}"), latest),
                             last_check: now,
                             clear_offers: true,
@@ -438,8 +441,8 @@ pub fn spawn_update_loop(
                         version,
                         channel_switch,
                     } => {
-                        let _ = thread_tx.try_send(UpdaterEvent::Available(version.clone()));
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Available(version.clone()));
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: update_available_status(&version, channel_switch),
                             last_check: now,
                             clear_offers: false,
@@ -449,8 +452,8 @@ pub fn spawn_update_loop(
                         version,
                         channel_switch,
                     } => {
-                        let _ = thread_tx.try_send(UpdaterEvent::Ready(version.clone()));
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Ready(version.clone()));
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: update_ready_status(&version, channel_switch),
                             last_check: now,
                             clear_offers: false,
@@ -458,7 +461,7 @@ pub fn spawn_update_loop(
                     }
                     CheckOutcome::Error(err) => {
                         log_update_failure(err.kind);
-                        let _ = thread_tx.try_send(UpdaterEvent::Status {
+                        let _ = thread_tx.send(UpdaterEvent::Status {
                             line: update_failure_status(err.kind).to_string(),
                             last_check: now,
                             clear_offers: true,
@@ -480,7 +483,7 @@ pub fn spawn_update_download(
     current_version: &'static str,
     version: String,
     proxy_port: Option<u16>,
-    tx: std::sync::mpsc::SyncSender<UpdaterEvent>,
+    tx: Sender<UpdaterEvent>,
 ) {
     let _ = std::thread::Builder::new()
         .name("weir-update-download".into())
@@ -501,7 +504,7 @@ pub fn spawn_update_download(
                         "update download failed version={version} code=other detail=no update feed configured"
                     ),
                 );
-                let _ = tx.try_send(UpdaterEvent::DownloadFailed {
+                let _ = tx.send(UpdaterEvent::DownloadFailed {
                     version,
                     kind: CheckErrorKind::Other,
                     detail: "no update feed configured".to_string(),
@@ -526,7 +529,7 @@ pub fn spawn_update_download(
             let verify_home = log_home.clone();
             let progress = move |event: StageProgress| match event {
                 StageProgress::Downloading { downloaded, total } => {
-                    let _ = progress_tx.try_send(UpdaterEvent::DownloadProgress {
+                    let _ = progress_tx.send(UpdaterEvent::DownloadProgress {
                         version: event_version.clone(),
                         downloaded,
                         total,
@@ -537,7 +540,7 @@ pub fn spawn_update_download(
                         &verify_home,
                         &format!("update verify start version={event_version}"),
                     );
-                    let _ = progress_tx.try_send(UpdaterEvent::Verifying(event_version.clone()));
+                    let _ = progress_tx.send(UpdaterEvent::Verifying(event_version.clone()));
                 }
             };
             let outcome = engine.download_update_for_version(
@@ -560,7 +563,7 @@ pub fn spawn_update_download(
                         "update_transition",
                         &format!("download ready version={ready_version}"),
                     );
-                    let _ = tx.try_send(UpdaterEvent::Ready(ready_version));
+                    let _ = tx.send(UpdaterEvent::Ready(ready_version));
                 }
                 CheckOutcome::Error(err) => {
                     let clean_detail = sanitize_update_detail(&err.detail, 160);
@@ -579,12 +582,12 @@ pub fn spawn_update_download(
                         ),
                     );
                     log_update_failure(err.kind);
-                    let _ = tx.try_send(UpdaterEvent::DownloadFailed {
+                    let _ = tx.send(UpdaterEvent::DownloadFailed {
                         version: version.clone(),
                         kind: err.kind,
                         detail: clean_detail,
                     });
-                    let _ = tx.try_send(UpdaterEvent::Status {
+                    let _ = tx.send(UpdaterEvent::Status {
                         line: update_failure_status(err.kind).to_string(),
                         last_check: now,
                         clear_offers: false,
@@ -602,7 +605,7 @@ pub fn spawn_update_download(
                         "update_transition",
                         &format!("download failed version={version} code=other"),
                     );
-                    let _ = tx.try_send(UpdaterEvent::DownloadFailed {
+                    let _ = tx.send(UpdaterEvent::DownloadFailed {
                         version,
                         kind: CheckErrorKind::Other,
                         detail,
@@ -1056,12 +1059,49 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedUpdatePrefs, apply_outcome_view_to_slots, current_track_for_build_channel,
-        mock_update_outcome_view, read_prefs, resolve_effective_mode, resolve_effective_track,
-        secs_from_override, update_available_status, update_outcome_view, update_ready_status,
+        SavedUpdatePrefs, UpdaterEvent, apply_outcome_view_to_slots,
+        current_track_for_build_channel, mock_update_outcome_view, read_prefs,
+        resolve_effective_mode, resolve_effective_track, secs_from_override,
+        update_available_status, update_outcome_view, update_ready_status, updater_event_channel,
     };
     use weir_contract::weir_text;
     use weir_updater::{CheckError, CheckErrorKind, CheckOutcome, UpdateMode, UpdateTrack};
+
+    #[test]
+    fn terminal_update_events_are_guaranteed_under_queue_pressure() {
+        let (tx, rx) = updater_event_channel(4);
+        for index in 0..64u64 {
+            tx.send(UpdaterEvent::DownloadProgress {
+                version: "0.3.4".into(),
+                downloaded: index,
+                total: 64,
+            })
+            .expect("progress event");
+        }
+        tx.send(UpdaterEvent::Ready("0.3.4".into()))
+            .expect("terminal ready event must be queued");
+        tx.send(UpdaterEvent::DownloadFailed {
+            version: "0.3.5".into(),
+            kind: weir_updater::CheckErrorKind::Other,
+            detail: "failed".into(),
+        })
+        .expect("terminal failure event must be queued");
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        assert!(
+            matches!(events.last(), Some(UpdaterEvent::DownloadFailed { .. })),
+            "terminal failure event must not be dropped when the queue is full"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, UpdaterEvent::Ready(_))),
+            "terminal ready event must not be dropped when the queue is full"
+        );
+        assert_eq!(events.len(), 66);
+    }
 
     #[test]
     fn manual_update_outcomes_map_to_localized_status_and_capsules() {

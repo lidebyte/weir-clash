@@ -329,7 +329,9 @@ impl WeirApp {
 
     pub(crate) fn delete_subscription(&mut self, id: String, cx: &mut Context<Self>) {
         self.tun_error = None;
-        self.tun_notice = Some(weir_text!("正在删除订阅…", "Removing subscription…").to_string());
+        let notice = weir_text!("正在删除订阅…", "Removing subscription…").to_string();
+        self.tun_notice = Some(notice.clone());
+        self.subscription_delete_pending = Some(notice);
         self.bridge.send(BridgeCommand::SubscriptionDelete(id));
         cx.notify();
     }
@@ -341,6 +343,8 @@ impl WeirApp {
         cx: &mut Context<Self>,
     ) {
         self.tun_error = None;
+        self.tun_notice =
+            Some(weir_text!("正在更新订阅计划…", "Updating subscription schedule…").to_string());
         self.bridge
             .send(BridgeCommand::SubscriptionSetSchedule { id, hours });
         cx.notify();
@@ -387,6 +391,8 @@ impl WeirApp {
         } else {
             Some(url_raw)
         };
+        self.subscription_edit_pending =
+            Some(crate::app::SubscriptionEditPending { id: id.clone() });
         self.tun_error = None;
         self.tun_notice = Some(
             weir_text!(

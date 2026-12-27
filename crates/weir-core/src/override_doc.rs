@@ -489,6 +489,16 @@ fn parse_controlled_overrides(value: &Value) -> Result<ControlledOverrides, Over
                     ));
                 };
                 for dns_key in dns.keys() {
+                    let normalized = normalized_override_key(dns_key);
+                    if normalized == "listen" {
+                        return Err(OverrideError::new(
+                            "INVALID_VALUE",
+                            Some("overrides"),
+                            Some(format!("overrides.dns.{dns_key}")),
+                            format!("`overrides.dns.{dns_key}` is not allowed"),
+                            "Weir never binds a DNS listener; remove `dns.listen`.".to_string(),
+                        ));
+                    }
                     if PROTECTED_CONTROL_FIELDS.contains(&dns_key.as_str()) {
                         return Err(OverrideError::new(
                             "PROTECTED_FIELD",
@@ -498,6 +508,16 @@ fn parse_controlled_overrides(value: &Value) -> Result<ControlledOverrides, Over
                             protected_control_detail(dns_key),
                         ));
                     }
+                }
+                if let Err(detail) = validate_nested_override_keys(val, "dns", "overrides.dns", 0) {
+                    return Err(OverrideError::new(
+                        "INVALID_VALUE",
+                        Some("overrides"),
+                        Some(path),
+                        detail.clone(),
+                        "Nested DNS overrides must not contain listen or protected control fields."
+                            .to_string(),
+                    ));
                 }
                 out.dns = Some(dns.clone());
             }
@@ -517,6 +537,201 @@ fn parse_controlled_overrides(value: &Value) -> Result<ControlledOverrides, Over
         }
     }
     Ok(out)
+}
+
+fn normalized_override_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase()
+}
+
+fn is_protected_nested_key(normalized: &str) -> bool {
+    PROTECTED_CONTROL_FIELDS
+        .iter()
+        .any(|field| field.eq_ignore_ascii_case(normalized))
+        || matches!(
+            normalized,
+            "external-controller" | "secret" | "allow-lan" | "bind-address"
+        )
+        || normalized.starts_with("external-controller-")
+}
+
+fn is_dangerous_tun_nested_key(normalized: &str) -> bool {
+    is_protected_nested_key(normalized)
+        || matches!(
+            normalized,
+            "listen"
+                | "script"
+                | "post-up"
+                | "pre-up"
+                | "pre-down"
+                | "post-down"
+                | "hook"
+                | "hooks"
+                | "command"
+                | "exec"
+                | "path"
+                | "file"
+        )
+}
+
+fn validate_nested_override_keys(
+    value: &Value,
+    section: &str,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err(format!("`{path}` exceeds the maximum nesting depth"));
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let normalized = normalized_override_key(key);
+                let child_path = format!("{path}.{key}");
+                if section == "dns" && normalized == "listen" {
+                    return Err(format!("`{child_path}` is not allowed"));
+                }
+                if section == "dns" && is_protected_nested_key(&normalized) {
+                    return Err(format!("`{child_path}` is a protected field"));
+                }
+                if section == "tun" && is_dangerous_tun_nested_key(&normalized) {
+                    return Err(format!("`{child_path}` is a disallowed TUN field"));
+                }
+                validate_nested_override_keys(child, section, &child_path, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                validate_nested_override_keys(
+                    item,
+                    section,
+                    &format!("{path}[{index}]"),
+                    depth + 1,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_public_geox_url(raw: &str, path: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != raw.len()
+        || !trimmed.to_ascii_lowercase().starts_with("https://")
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("`{path}` must be a public https URL"));
+    }
+    crate::subscription::validate_subscription_url(trimmed)
+        .map_err(|_| format!("`{path}` must point to a public host"))?;
+    Ok(())
+}
+
+fn validate_legacy_geox_url(value: &Value) -> Result<(), String> {
+    let Some(map) = value.as_object() else {
+        return Err("expected object".to_string());
+    };
+    for (key, child) in map {
+        let normalized = normalized_override_key(key);
+        if normalized.is_empty()
+            || normalized.len() > 64
+            || !normalized
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(format!("invalid geox-url key `{key}`"));
+        }
+        let Some(url) = child.as_str() else {
+            return Err(format!("`geox-url.{key}` must be a string URL"));
+        };
+        validate_public_geox_url(url, &format!("geox-url.{key}"))?;
+    }
+    Ok(())
+}
+
+fn validate_legacy_tun_fields(value: &Value) -> Result<(), String> {
+    let Some(map) = value.as_object() else {
+        return Err("expected object".to_string());
+    };
+    for (key, child) in map {
+        let normalized = normalized_override_key(key);
+        if is_dangerous_tun_nested_key(&normalized) {
+            return Err(format!("`tun.{key}` is a disallowed TUN field"));
+        }
+        match normalized.as_str() {
+            "stack" => {
+                let Some(text) = child.as_str() else {
+                    return Err("`tun.stack` must be a string".to_string());
+                };
+                if !matches!(
+                    text.trim().to_ascii_lowercase().as_str(),
+                    "system" | "gvisor" | "mixed"
+                ) {
+                    return Err("`tun.stack` must be system, gvisor or mixed".to_string());
+                }
+            }
+            "mtu" => {
+                if !child
+                    .as_u64()
+                    .is_some_and(|mtu| (576..=65535).contains(&mtu))
+                {
+                    return Err("`tun.mtu` must be between 576 and 65535".to_string());
+                }
+            }
+            "udp-timeout" => {
+                if !child
+                    .as_u64()
+                    .is_some_and(|timeout| (1..=600).contains(&timeout))
+                {
+                    return Err("`tun.udp-timeout` must be between 1 and 600".to_string());
+                }
+            }
+            "auto-route"
+            | "auto-detect-interface"
+            | "strict-route"
+            | "endpoint-independent-nat"
+            | "gso"
+            | "enable" => {
+                if !child.is_boolean() {
+                    return Err(format!("`tun.{key}` must be a boolean"));
+                }
+            }
+            "device" => {
+                if !child
+                    .as_str()
+                    .is_some_and(|device| !device.trim().is_empty())
+                {
+                    return Err("`tun.device` must be a non-empty string".to_string());
+                }
+            }
+            "dns-hijack" | "route-exclude-address" => {
+                let valid = child.as_array().is_some_and(|items| {
+                    items.iter().all(|item| {
+                        item.as_str().is_some_and(|text| {
+                            !text.trim().is_empty() && !text.chars().any(char::is_control)
+                        })
+                    })
+                });
+                if !valid {
+                    return Err(format!("`tun.{key}` must be an array of strings"));
+                }
+            }
+            _ => {}
+        }
+    }
+    validate_nested_override_keys(value, "tun", "tun", 0)
+}
+
+fn validate_legacy_nested_fields(key: &str, value: &Value) -> Result<(), String> {
+    match key {
+        "dns" => validate_nested_override_keys(value, "dns", "dns", 0),
+        "tun" => validate_legacy_tun_fields(value),
+        "geox-url" => validate_legacy_geox_url(value),
+        _ => Ok(()),
+    }
 }
 
 /// Validates a legacy top-level field value; mirrors the Contract v1 checks.
@@ -694,6 +909,16 @@ pub fn parse_document(root: &Map<String, Value>) -> Result<OverrideDocument, Ove
                         Some(other.to_string()),
                         format!("invalid type for `{other}`: {detail}"),
                         "Contract v1 schema checked before temp compose and mihomo -t.".to_string(),
+                    ));
+                }
+                if let Err(detail) = validate_legacy_nested_fields(other, value) {
+                    return Err(OverrideError::new(
+                        "INVALID_VALUE",
+                        Some(other),
+                        Some(other.to_string()),
+                        detail.clone(),
+                        "Legacy override fields are validated recursively before composition."
+                            .to_string(),
                     ));
                 }
                 if (other == "rule-providers" || other == "proxy-providers")
@@ -1390,32 +1615,51 @@ mod tests {
     }
 
     #[test]
-    fn dns_listen_is_dropped_from_structured_and_legacy_dns_without_rejecting() {
+    fn dns_listen_is_rejected_from_legacy_and_structured_dns() {
+        for raw in [
+            r#"{"dns":{"enable":true,"listen":"0.0.0.0:53","nameserver":["1.1.1.1"]}}"#,
+            r#"{"schema_version":1,"overrides":{"dns":{"listen":"127.0.0.1:53"}}}"#,
+            r#"{"dns":{"nested":{"LISTEN":"0.0.0.0:53"}}}"#,
+        ] {
+            let err = parse(raw).expect_err("dns.listen must be rejected, never silently accepted");
+            assert!(
+                err.summary.to_ascii_lowercase().contains("listen")
+                    || err.detail.to_ascii_lowercase().contains("listen"),
+                "error must identify the disallowed DNS listen key: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_geox_url_and_tun_nested_fields_are_validated() {
+        for raw in [
+            r#"{"geox-url":{"geoip":"http://127.0.0.1/geoip.dat"}}"#,
+            r#"{"geox-url":{"geoip":"https://127.0.0.1/geoip.dat"}}"#,
+            r#"{"geox-url":{"geoip":"https://192.168.1.2/geoip.dat"}}"#,
+            r#"{"geox-url":{"geoip":"https://[fe80::1]/geoip.dat"}}"#,
+            r#"{"geox-url":{"geoip":"file:///C:/geoip.dat"}}"#,
+            r#"{"geox-url":{"geoip":123}}"#,
+            r#"{"tun":{"enable":true,"script":"/tmp/evil"}}"#,
+            r#"{"tun":{"enable":true,"hooks":{"post-up":"evil"}}}"#,
+            r#"{"tun":{"enable":true,"external-controller":"0.0.0.0:9090"}}"#,
+        ] {
+            assert!(
+                parse(raw).is_err(),
+                "unsafe legacy override field must be rejected: {raw}"
+            );
+        }
         let doc = parse(
             r#"{
-                "schema_version": 1,
-                "dns": {"enable": true, "listen": "0.0.0.0:53", "nameserver": ["1.1.1.1"]},
-                "overrides": {"dns": {"listen": "127.0.0.1:53", "fake-ip-filter": ["one.test"]}}
+                "geox-url": {
+                    "geoip": "https://cdn.example.test/geoip.dat",
+                    "geosite": "https://cdn.example.test/geosite.dat"
+                },
+                "tun": {"enable": false, "stack": "system", "mtu": 1500}
             }"#,
         )
-        .expect("dns.listen is sanitized, not rejected");
-        let mut composed = Map::new();
-        composed.insert(
-            "dns".into(),
-            json!({"enable": true, "listen": "0.0.0.0:53", "nameserver": ["9.9.9.9"]}),
-        );
-        merge_dns_into_composed(&mut composed, &doc);
-        let dns = composed["dns"].as_object().unwrap();
-        assert!(!dns.contains_key("listen"));
-        assert_eq!(dns["enable"], true);
-        assert_eq!(dns["nameserver"], json!(["9.9.9.9"]));
-        assert_eq!(dns["fake-ip-filter"], json!(["one.test"]));
-
-        let root = effective_override_root(&doc);
-        assert!(
-            !root["dns"].as_object().unwrap().contains_key("listen"),
-            "effective override root must not carry dns.listen"
-        );
+        .expect("public HTTPS geox-url and safe legacy tun fields stay accepted");
+        assert!(doc.legacy.contains_key("geox-url"));
+        assert!(doc.legacy.contains_key("tun"));
     }
 
     #[test]

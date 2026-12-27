@@ -13,6 +13,7 @@ pub struct AuthenticatedOwner {
     pub key: String,
     pub identity: OwnerIdentity,
     pub app_data_root: PathBuf,
+    pub is_admin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +191,7 @@ pub fn authenticate_owner(
             key: owner_key(&credentials.identity),
             identity: credentials.identity.clone(),
             app_data_root,
+            is_admin: false,
         })
     }
 
@@ -252,6 +254,7 @@ fn authenticate_synthetic_test_owner(
         key: owner_key(&credentials.identity),
         identity: credentials.identity.clone(),
         app_data_root,
+        is_admin: false,
     }))
 }
 
@@ -288,10 +291,11 @@ mod windows_auth {
         ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-        GetTokenInformation, INHERIT_ONLY_ACE, INHERITED_ACE, IsValidSid, IsWellKnownSid,
-        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_QUERY,
-        TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACE_HEADER, ACL, CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+        EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE,
+        INHERITED_ACE, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
@@ -339,6 +343,7 @@ mod windows_auth {
             .ok_or_else(|| unauthorized("owner token is missing or malformed"))?;
         let declared_sid = LocalSid::from_string(sid)?;
         validate_peer_identity(peer_pid, declared_sid.as_ptr())?;
+        let is_admin = peer_is_administrator(peer_pid);
         let app_data_root = canonical_app_data_root(Path::new(&credentials.app_data_dir))?;
 
         let root = open_no_reparse(&app_data_root, true, READ_CONTROL)?;
@@ -362,7 +367,48 @@ mod windows_auth {
             key: owner_key(&credentials.identity),
             identity: credentials.identity.clone(),
             app_data_root,
+            is_admin,
         })
+    }
+
+    fn peer_is_administrator(peer_pid: Option<u32>) -> bool {
+        let Some(pid) = peer_pid.filter(|pid| *pid != 0) else {
+            return false;
+        };
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return false;
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return false;
+        }
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut admins_sid = [0u32; 17];
+        let mut sid_size = (std::mem::size_of_val(&admins_sid)) as u32;
+        if unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                std::ptr::null_mut(),
+                admins_sid.as_mut_ptr().cast(),
+                &mut sid_size,
+            )
+        } == 0
+        {
+            return false;
+        }
+        let mut is_member = 0i32;
+        let checked = unsafe {
+            CheckTokenMembership(
+                token.as_raw_handle(),
+                admins_sid.as_mut_ptr().cast(),
+                &mut is_member,
+            )
+        };
+        checked != 0 && is_member != 0
     }
 
     fn canonical_app_data_root(path: &Path) -> Result<PathBuf, ServiceError> {

@@ -1,0 +1,3 @@
+[advisories]
+# Linux-only transitive dep via gpui_platform_linux (not in Windows target graph); review on 2027-02-01
+ignore = ["RUSTSEC-2026-0724"]

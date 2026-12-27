@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
@@ -91,6 +91,44 @@ impl TakeoverMemory {
 struct ModePending {
     previous: ProxyMode,
     target: ProxyMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NodeSelectionPending {
+    pub(crate) group_index: usize,
+    pub(crate) previous_node_id: usize,
+    pub(crate) previous_active_node_id: usize,
+    pub(crate) target_node_id: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SubscriptionEditPending {
+    pub(crate) id: String,
+}
+
+pub(crate) fn rollback_node_selection_state(
+    groups: &mut [GroupUi],
+    active_node_id: &mut usize,
+    pending: NodeSelectionPending,
+) {
+    if let Some(group) = groups.get_mut(pending.group_index)
+        && let Some(previous) = group.nodes.get(pending.previous_node_id)
+    {
+        group.active_node_id = pending.previous_node_id;
+        group.now = previous.name.clone();
+    }
+    if pending.group_index == 0 {
+        *active_node_id = pending.previous_active_node_id;
+    }
+}
+
+pub(crate) fn restore_subscription_edit_after_failure(
+    edit_id: &mut Option<String>,
+    pending: Option<SubscriptionEditPending>,
+) {
+    if let Some(pending) = pending {
+        *edit_id = Some(pending.id);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +358,9 @@ pub struct WeirApp {
     capsule_last_visible: bool,
     diff: UiDiff,
     mode_pending: Option<ModePending>,
+    node_selection_pending: Option<NodeSelectionPending>,
+    pub(crate) subscription_edit_pending: Option<SubscriptionEditPending>,
+    pub(crate) subscription_delete_pending: Option<String>,
     system_proxy_pending: Option<SystemProxyPending>,
     tun_optimistic: Option<bool>,
     synced_nodes_revision: u64,
@@ -355,7 +396,7 @@ pub struct WeirApp {
     pub(crate) rollback_notice: Option<String>,
     pub(crate) update_ui: UpdateUiState,
     updater_rx: Receiver<UpdaterEvent>,
-    pub(crate) updater_tx: SyncSender<UpdaterEvent>,
+    pub(crate) updater_tx: std::sync::mpsc::Sender<UpdaterEvent>,
     pub(crate) test_start_tick: u64,
     pub(crate) test_nonce: u32,
     pub(crate) proxy_region: Option<&'static str>,
@@ -839,7 +880,7 @@ impl WeirApp {
             prefs.update_mode != "off" || simulate_update_available,
         );
         let (updater_rx, updater_tx) = if simulate_update_available {
-            let (tx, rx) = std::sync::mpsc::sync_channel(32);
+            let (tx, rx) = std::sync::mpsc::channel();
             (rx, tx)
         } else {
             spawn_update_loop(
@@ -869,6 +910,9 @@ impl WeirApp {
             capsule_last_visible: false,
             diff: UiDiff::default(),
             mode_pending: None,
+            node_selection_pending: None,
+            subscription_edit_pending: None,
+            subscription_delete_pending: None,
             system_proxy_pending: None,
             tun_optimistic: None,
             synced_nodes_revision: 0,
@@ -1807,7 +1851,6 @@ impl WeirApp {
             "subscription_add"
             | "subscription_import_yaml"
             | "subscription_select"
-            | "subscription_delete"
             | "local_nodes_import" => {
                 if !ok {
                     self.pending_profile_notice_seq = None;
@@ -1816,8 +1859,20 @@ impl WeirApp {
                     cx.notify();
                 }
             }
-            "subscription_clear_notice" => {}
-            "subscription_edit" | "subscription_set_auto" => {
+            "subscription_delete" => {
+                self.subscription_delete_pending = None;
+                if ok {
+                    self.pending_profile_notice_seq = None;
+                    self.tun_notice = None;
+                    self.tun_error = None;
+                } else {
+                    self.pending_profile_notice_seq = None;
+                    self.tun_notice = None;
+                    self.tun_error = Some(message);
+                }
+                cx.notify();
+            }
+            "subscription_refresh" | "subscription_set_auto" => {
                 if ok {
                     self.tun_error = None;
                     self.tun_notice = None;
@@ -1827,6 +1882,44 @@ impl WeirApp {
                 }
                 cx.notify();
             }
+            "subscription_edit" => {
+                let pending = self.subscription_edit_pending.take();
+                if ok {
+                    self.tun_error = None;
+                    self.tun_notice = None;
+                } else {
+                    restore_subscription_edit_after_failure(
+                        &mut self.subscription_edit_id,
+                        pending,
+                    );
+                    self.tun_notice = None;
+                    self.tun_error = Some(message);
+                }
+                cx.notify();
+            }
+            "select_proxy" => {
+                let pending = self.node_selection_pending.take();
+                if ok {
+                    self.tun_error = None;
+                } else {
+                    if let Some(pending) = pending {
+                        self.rollback_pending_node_selection(pending, cx);
+                    }
+                    let detail = if message.trim().is_empty() {
+                        weir_text!("节点切换失败", "Node switch failed").to_string()
+                    } else {
+                        format!(
+                            weir_text!("节点切换失败：{}", "Node switch failed: {}"),
+                            message
+                        )
+                    };
+                    self.tun_notice = None;
+                    self.tun_error = Some(detail);
+                    tracing::warn!(target: "weir::bridge", "proxy selection failed");
+                }
+                cx.notify();
+            }
+            "subscription_clear_notice" => {}
             "set_preferred_mixed_port" => {
                 if ok {
                     self.tun_error = None;
@@ -2616,6 +2709,30 @@ impl WeirApp {
         cx.notify();
     }
 
+    fn rollback_pending_node_selection(
+        &mut self,
+        pending: NodeSelectionPending,
+        cx: &mut Context<Self>,
+    ) {
+        rollback_node_selection_state(&mut self.groups, &mut self.active_node_id, pending);
+        if self.selected_group == pending.group_index {
+            let active = self
+                .groups
+                .get(pending.group_index)
+                .map(|group| group.active_node_id)
+                .unwrap_or(pending.previous_node_id);
+            let shift = self.test_shift();
+            self.proxies_list.update(cx, |list, cx| {
+                let delegate = list.delegate_mut();
+                delegate.active_node_id = active;
+                delegate.test_shift = shift;
+                cx.notify();
+            });
+        }
+        let _ = pending.target_node_id;
+        cx.notify();
+    }
+
     pub(crate) fn select_node(
         &mut self,
         node_id: usize,
@@ -2635,6 +2752,15 @@ impl WeirApp {
                 return;
             };
             let group_name = group.name.clone();
+            let previous_node_id = group.active_node_id;
+            let previous_active_node_id = self.active_node_id;
+            let group_index = self.selected_group;
+            self.node_selection_pending = Some(NodeSelectionPending {
+                group_index,
+                previous_node_id,
+                previous_active_node_id,
+                target_node_id: node_id,
+            });
             self.bridge.send(BridgeCommand::SelectProxy {
                 group: group_name,
                 name: node.name.clone(),

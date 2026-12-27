@@ -196,6 +196,16 @@ pub fn clear_stale_quit_marker() {
     let _ = std::fs::remove_file(paths.run.join(SHELL_QUIT_MARKER));
 }
 
+fn read_ui_session_token(paths: &RuntimePaths) -> Option<String> {
+    let raw = std::fs::read_to_string(paths.run.join("ui.token")).ok()?;
+    let token = raw.trim();
+    (!token.is_empty() && token.len() <= 256).then(|| token.to_string())
+}
+
+fn session_end_rpc_succeeded(result: &Result<weir_contract::RpcResponse, String>) -> bool {
+    matches!(result, Ok(response) if response.ok)
+}
+
 /// Best-effort notification to the L1 supervisor when the UI shell exits
 /// (including OS shutdown/logoff). Bounded so app quit never hangs.
 pub fn notify_l1_session_end() {
@@ -203,15 +213,45 @@ pub fn notify_l1_session_end() {
     let Some(info) = weir_contract::read_control_info(&paths.control_file) else {
         return;
     };
-    let _ = weir_contract::rpc_call_from(
+    let Some(ui_token) = read_ui_session_token(&paths) else {
+        tracing::warn!(
+            target: "weir::ipc",
+            "session end cleanup skipped: ui.token is unavailable"
+        );
+        return;
+    };
+    let result = weir_contract::rpc_call_from(
         info.port,
-        &info.token,
+        &ui_token,
         1,
         "session_end",
         serde_json::json!({}),
         Duration::from_millis(1300),
         "ui",
     );
+    if session_end_rpc_succeeded(&result) {
+        tracing::info!(
+            target: "weir::ipc",
+            "session end cleanup acknowledged by supervisor"
+        );
+    } else {
+        match result {
+            Ok(response) => tracing::warn!(
+                target: "weir::ipc",
+                code = response
+                    .error
+                    .as_ref()
+                    .map(|error| error.code.as_str())
+                    .unwrap_or("UNKNOWN"),
+                "session end cleanup was rejected by supervisor"
+            ),
+            Err(error) => tracing::warn!(
+                target: "weir::ipc",
+                error = %error,
+                "session end cleanup transport failed"
+            ),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -765,6 +805,36 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn session_end_uses_ui_token_file_and_checks_rpc_response() {
+        let paths = RuntimePaths::new(temp_dir("session-end-token"));
+        paths.ensure_dirs().unwrap();
+        assert!(read_ui_session_token(&paths).is_none());
+        std::fs::write(
+            paths.run.join("ui.token"),
+            format!("  {}  \n", "a".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.control_file,
+            format!("{{\"token\":\"{}\"}}", "b".repeat(64)),
+        )
+        .unwrap();
+        let expected = "a".repeat(64);
+        assert_eq!(
+            read_ui_session_token(&paths).as_deref(),
+            Some(expected.as_str()),
+            "session_end must authenticate with run/ui.token, never control.json"
+        );
+        let ok = Ok(weir_contract::RpcResponse::ok(1, serde_json::json!({})));
+        let rejected = Ok(weir_contract::RpcResponse::err(1, "UNAUTHORIZED", "denied"));
+        let transport = Err("offline".to_string());
+        assert!(session_end_rpc_succeeded(&ok));
+        assert!(!session_end_rpc_succeeded(&rejected));
+        assert!(!session_end_rpc_succeeded(&transport));
+        let _ = std::fs::remove_dir_all(&paths.home);
     }
 
     #[test]

@@ -196,7 +196,7 @@ pub(crate) async fn stage_runtime(
     bundle: &RuntimeBundle,
 ) -> Result<StageRuntimeOutcome, ServiceError> {
     // Validate before inspecting or mutating the live generation.
-    let yaml = super::yaml_policy::sanitize_runtime_config(&bundle.yaml)?;
+    let yaml = super::yaml_policy::sanitize_runtime_config(&bundle.yaml, owner.is_admin)?;
     let Some((core_pid, running)) = CORE_MANAGER.lock().await.running_core_config() else {
         return Ok(StageRuntimeOutcome::RestartRequired {
             reason: StageRejection::CoreNotRunning,
@@ -280,7 +280,14 @@ pub(crate) async fn stage_runtime(
     }
 
     let config_path = PathBuf::from(&running.core_config.config_path);
-    if let Err(error) = commit_staged_config(&generation, &config_path, &yaml, &plan.manifest).await
+    if let Err(error) = commit_staged_config(
+        &generation,
+        &config_path,
+        &yaml,
+        &plan.manifest,
+        owner.is_admin,
+    )
+    .await
     {
         // A failed config commit leaves the newly written manifest untrusted; discard it.
         if let Err(discard) = remove_staged_file(&generation.join(MANIFEST_FILE_NAME)).await {
@@ -438,9 +445,10 @@ pub(super) async fn commit_staged_config(
     config_path: &Path,
     yaml: &str,
     manifest: &RuntimeManifest,
+    owner_is_admin: bool,
 ) -> std::io::Result<()> {
     // Defense in depth: every writer of config.yaml passes through the same gate.
-    let yaml = super::yaml_policy::sanitize_runtime_config(yaml)
+    let yaml = super::yaml_policy::sanitize_runtime_config(yaml, owner_is_admin)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.message))?;
     // Record completed file changes first; the caller removes it if config commit fails.
     let manifest_path = generation.join(MANIFEST_FILE_NAME);

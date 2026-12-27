@@ -1317,6 +1317,76 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn locked_self_image_verifies_pe_hash_and_blocks_replacement() -> Result<(), String> {
+        let root = std::env::temp_dir().join(format!(
+            "weir-autostart-locked-image-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).map_err(|err| err.to_string())?;
+        let valid = root.join("Weir.exe");
+        let mut pe = vec![0u8; 0x100];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        std::fs::write(&valid, &pe).map_err(|err| err.to_string())?;
+
+        let locked = windows_impl::open_locked_self_image(&valid)
+            .map_err(|err| format!("valid PE must pass the locked image check: {err}"))?;
+        assert_eq!(locked.digest, windows_impl::sha256_hex(&pe));
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&valid)
+                .is_err(),
+            "locked self image must reject write sharing"
+        );
+        assert!(
+            std::fs::rename(&valid, root.join("renamed.exe")).is_err(),
+            "locked self image must reject rename/delete"
+        );
+        drop(locked);
+        assert!(std::fs::rename(&valid, root.join("renamed.exe")).is_ok());
+
+        let invalid = root.join("not-pe.exe");
+        std::fs::write(&invalid, b"not-a-pe-image").map_err(|err| err.to_string())?;
+        let error = match windows_impl::open_locked_self_image(&invalid) {
+            Ok(_) => return Err("non-PE helper image must be rejected".to_string()),
+            Err(error) => error,
+        };
+        assert!(error.contains("PE"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn helper_elevation_argument_whitelist_rejects_unexpected_commands() {
+        assert!(
+            windows_impl::validate_helper_elevation_args(&["register", "S-1-5-21-1-2-3-1001"])
+                .is_ok()
+        );
+        assert!(windows_impl::validate_helper_elevation_args(&["remove"]).is_ok());
+        for rejected in [
+            vec!["exec"],
+            vec!["remove", "extra"],
+            vec!["register"],
+            vec!["register", "S-1-5-18"],
+            vec!["register", "S-1-5-21-1-2-3-1001", "extra"],
+            vec!["--autostart"],
+        ] {
+            assert!(
+                windows_impl::validate_helper_elevation_args(&rejected).is_err(),
+                "unexpected helper arguments must be rejected: {rejected:?}"
+            );
+        }
+    }
+
     #[test]
     fn switching_modes_never_leaves_double_registration() {
         let current = exe(r"C:\Apps\Weir\Weir.exe");
@@ -1413,6 +1483,7 @@ mod windows_impl {
     const WAIT_OBJECT_0: u32 = 0;
     const PROCESS_WAIT_MS: u32 = 30_000;
     const INVALID_HANDLE_VALUE: Handle = !0usize as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const READ_CONTROL: u32 = 0x0002_0000;
     const FILE_SHARE_READ: u32 = 1;
@@ -1982,6 +2053,159 @@ mod windows_impl {
         Ok(args.join(" "))
     }
 
+    pub(super) fn validate_helper_elevation_args(
+        args: &[&str],
+    ) -> Result<String, AutostartFailure> {
+        let parsed = match args {
+            ["register", sid] => {
+                validate_helper_sid(sid)
+                    .map_err(|error| AutostartFailure::new("AUTOSTART_FAILED", error))?;
+                true
+            }
+            ["remove"] => true,
+            _ => false,
+        };
+        if !parsed {
+            return Err(AutostartFailure::new(
+                "AUTOSTART_FAILED",
+                "autostart helper command is not allowlisted",
+            ));
+        }
+        ensure_safe_helper_args(args)
+    }
+
+    pub(super) struct LockedSelfImage {
+        _file: std::fs::File,
+        pub(super) digest: String,
+    }
+
+    pub(super) fn sha256_hex(bytes: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut state: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (bytes.len() as u64).wrapping_mul(8);
+        let mut message = bytes.to_vec();
+        message.push(0x80);
+        while message.len() % 64 != 56 {
+            message.push(0);
+        }
+        message.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in message.as_chunks::<64>().0 {
+            let mut words = [0u32; 64];
+            for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                words[index] = u32::from_be_bytes(*word);
+            }
+            for index in 16..64 {
+                let s0 = words[index - 15].rotate_right(7)
+                    ^ words[index - 15].rotate_right(18)
+                    ^ (words[index - 15] >> 3);
+                let s1 = words[index - 2].rotate_right(17)
+                    ^ words[index - 2].rotate_right(19)
+                    ^ (words[index - 2] >> 10);
+                words[index] = words[index - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(words[index - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+            for index in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[index])
+                    .wrapping_add(words[index]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+                *slot = slot.wrapping_add(value);
+            }
+        }
+        let mut out = String::with_capacity(64);
+        for word in state {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{word:08x}");
+        }
+        out
+    }
+
+    fn valid_pe_image(bytes: &[u8]) -> bool {
+        if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+            return false;
+        }
+        let offset =
+            u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+        offset
+            .checked_add(4)
+            .is_some_and(|end| end <= bytes.len() && &bytes[offset..end] == b"PE\0\0")
+    }
+
+    pub(super) fn open_locked_self_image(path: &Path) -> Result<LockedSelfImage, String> {
+        let wide = wide_path(path)?;
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "cannot open the running executable for locked verification: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut information = ByHandleFileInformation::default();
+        let ordinary = unsafe { GetFileInformationByHandle(handle, &mut information) } != 0
+            && information.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && information.file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            && unsafe { GetFileType(handle) } == FILE_TYPE_DISK;
+        if !ordinary {
+            unsafe { CloseHandle(handle) };
+            return Err("running executable is not an ordinary PE file".to_string());
+        }
+        let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .map_err(|err| format!("cannot read the locked executable image: {err}"))?;
+        if !valid_pe_image(&bytes) {
+            return Err("running executable is not a valid PE image".to_string());
+        }
+        let digest = sha256_hex(&bytes);
+        Ok(LockedSelfImage {
+            _file: file,
+            digest,
+        })
+    }
+
     /// Launches the running executable again through UAC with only the hidden
     /// helper subcommand and strictly validated arguments. No XML file path,
     /// task command or arbitrary executable crosses the elevation boundary.
@@ -2005,8 +2229,17 @@ mod windows_impl {
                 "Weir executable path contains unsupported characters",
             ));
         }
-        let parameters = ensure_safe_helper_args(args)?;
+        let parameters = validate_helper_elevation_args(args)
+            .map_err(|failure| AutostartFailure::new(failure.code, failure.message))?;
         let parameters = format!("{AUTOSTART_HELPER_FLAG} {parameters}");
+        let locked_image = open_locked_self_image(&exe)
+            .map_err(|error| AutostartFailure::new("AUTOSTART_FAILED", error))?;
+        if locked_image.digest.len() != 64 {
+            return Err(AutostartFailure::new(
+                "AUTOSTART_FAILED",
+                "running Weir executable digest is malformed",
+            ));
+        }
         let verb = wide("runas");
         let file = wide(&exe_text);
         let params_wide = wide(&parameters);
@@ -2027,8 +2260,10 @@ mod windows_impl {
             h_icon_or_monitor: std::ptr::null_mut(),
             h_process: std::ptr::null_mut(),
         };
+        let launched = unsafe { ShellExecuteExW(&mut info) };
+        drop(locked_image);
         unsafe {
-            if ShellExecuteExW(&mut info) == 0 {
+            if launched == 0 {
                 let code = GetLastError();
                 if code == ERROR_CANCELLED {
                     return Err(AutostartFailure::new(

@@ -312,6 +312,20 @@ pub async fn stop_clash(
     .await
 }
 
+/// Explicit recovery path for the same authenticated owner when its local
+/// session proof file was lost while the service-hosted core is still active.
+pub async fn reclaim_clash(credentials: &OwnerCredentials) -> Result<Response<()>> {
+    protected_call(
+        Verb::Delete,
+        IpcCommand::ReclaimClash,
+        credentials,
+        None,
+        (),
+        Some(LIFECYCLE_TIMEOUT),
+    )
+    .await
+}
+
 /// Stages `body` into the running core's generation without restarting it.
 /// Call only when [`ProtocolInfo::supports_runtime_staging`] is true; `RestartRequired` is a
 /// successful response that asks the caller to fall back to stop and start.

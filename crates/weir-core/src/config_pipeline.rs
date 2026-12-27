@@ -1197,19 +1197,18 @@ fn apply_tun_linkage(
         tun_obj.insert("route-exclude-address".into(), Value::Array(excludes));
         composed.insert("tun".into(), Value::Object(tun_obj));
 
-        let explicit_dns_enable =
-            dns_flag(profile_root, "enable").or_else(|| dns_flag(Some(override_root), "enable"));
-        if explicit_dns_enable == Some(false) {
-            strip_dns_listen(composed);
-            return;
-        }
         let mut dns = composed
             .get("dns")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
         dns.remove("listen");
-        if explicit_dns_enable.is_none() {
+        let final_dns_enable = dns.get("enable").and_then(Value::as_bool);
+        if final_dns_enable == Some(false) {
+            strip_dns_listen(composed);
+            return;
+        }
+        if final_dns_enable.is_none() {
             dns.entry("enable".to_string())
                 .or_insert_with(|| json!(true));
             dns.entry("enhanced-mode".to_string())
@@ -1243,13 +1242,6 @@ fn apply_tun_linkage(
         tun_obj.insert("enable".into(), json!(false));
         composed.insert("tun".into(), Value::Object(tun_obj));
     }
-}
-
-fn dns_flag(root: Option<&Map<String, Value>>, key: &str) -> Option<bool> {
-    root.and_then(|root| root.get("dns"))
-        .and_then(Value::as_object)
-        .and_then(|dns| dns.get(key))
-        .and_then(Value::as_bool)
 }
 
 fn has_dns_values(dns: &Map<String, Value>, key: &str) -> bool {
@@ -2044,6 +2036,62 @@ mod tests {
     }
 
     #[test]
+    fn tun_linkage_uses_final_merged_dns_enable_for_neutral_baseline() {
+        let mut composed = Map::new();
+        composed.insert(
+            "dns".into(),
+            json!({"enable": true, "nameserver": ["9.9.9.9"]}),
+        );
+        let mut profile_root = Map::new();
+        profile_root.insert(
+            "dns".into(),
+            json!({"enable": false, "nameserver": ["9.9.9.9"]}),
+        );
+        apply_tun_linkage(&mut composed, &Map::new(), Some(&profile_root), true);
+        let dns = composed["dns"].as_object().unwrap();
+        assert_eq!(dns["enable"], json!(true));
+        assert_eq!(dns["nameserver"], json!(["9.9.9.9"]));
+        assert!(
+            dns.contains_key("default-nameserver"),
+            "a merged final dns.enable=true must receive the neutral DNS baseline"
+        );
+
+        let mut composed = Map::new();
+        composed.insert(
+            "dns".into(),
+            json!({"enable": false, "nameserver": ["1.1.1.1"]}),
+        );
+        let mut override_root = Map::new();
+        override_root.insert("dns".into(), json!({"enable": true}));
+        apply_tun_linkage(&mut composed, &override_root, None, true);
+        assert_eq!(
+            composed["dns"]["enable"],
+            json!(false),
+            "the merged final dns.enable must win over raw source order"
+        );
+        assert!(
+            composed["dns"].get("default-nameserver").is_none(),
+            "a disabled final DNS must not receive the neutral baseline"
+        );
+
+        let mut composed = Map::new();
+        composed.insert(
+            "dns".into(),
+            json!({"enable": false, "nameserver": ["8.8.8.8"]}),
+        );
+        let mut profile_root = Map::new();
+        profile_root.insert(
+            "dns".into(),
+            json!({"enable": false, "nameserver": ["8.8.8.8"]}),
+        );
+        apply_tun_linkage(&mut composed, &Map::new(), Some(&profile_root), true);
+        assert!(
+            composed["dns"].get("default-nameserver").is_none(),
+            "a disabled final DNS must stay baseline-free"
+        );
+    }
+
+    #[test]
     fn tun_linkage_preserves_profile_dns_and_only_fills_missing_keys() {
         // Explicit disable is fully respected.
         let mut composed = Map::new();
@@ -2554,29 +2602,22 @@ mod tests {
         assert!(!composed["dns"].as_object().unwrap().contains_key("listen"));
         assert!(composed["dns"]["nameserver-policy"]["geosite:cn"].is_array());
 
-        // Legacy + structured override DNS with listen is sanitized, not rejected.
-        let override_doc_parsed = parse_doc(json!({
-            "schema_version": 1,
-            "dns": {"enable": true, "listen": "127.0.0.1:53", "nameserver": ["2.2.2.2"]},
-            "overrides": {
-                "dns": {"listen": "0.0.0.0:53", "nameserver": ["9.9.9.9"]}
-            }
-        }));
-        let composed = compose_config(profile.as_object(), &override_doc_parsed, &whitelist, &cfg)
-            .expect("dns.listen is sanitized, not an apply failure");
-        let dns = composed["dns"].as_object().unwrap();
-        assert!(!dns.contains_key("listen"));
-        assert_eq!(dns["nameserver"], json!(["9.9.9.9"]));
-        assert_eq!(dns["enable"], true);
-
-        // Legacy-only DNS listen is stripped as well.
-        let legacy_only = parse_doc(json!({
-            "dns": {"enable": true, "listen": "127.0.0.1:53"}
-        }));
-        let composed = compose_config(None, &legacy_only, &whitelist, &cfg).expect("composes");
-        let dns = composed["dns"].as_object().unwrap();
-        assert!(!dns.contains_key("listen"));
-        assert_eq!(dns["enable"], true);
+        // Override DNS with listen is rejected before composition; profile DNS
+        // remains defensive and is still stripped.
+        assert!(
+            override_doc::validate_document(&json!({
+                "schema_version": 1,
+                "dns": {"enable": true, "listen": "127.0.0.1:53", "nameserver": ["2.2.2.2"]}
+            }))
+            .is_err()
+        );
+        assert!(
+            override_doc::validate_document(&json!({
+                "schema_version": 1,
+                "overrides": {"dns": {"listen": "0.0.0.0:53"}}
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2595,15 +2636,13 @@ mod tests {
             !composed["dns"].as_object().unwrap().contains_key("listen"),
             "occupied dns.listen must never reach the composed config"
         );
-        let structured = parse_doc(json!({
+        let structured = json!({
             "schema_version": 1,
             "overrides": {"dns": {"listen": listen.clone()}}
-        }));
-        let composed =
-            compose_config(None, &structured, &whitelist, &cfg).expect("structured composes");
+        });
         assert!(
-            !composed["dns"].as_object().unwrap().contains_key("listen"),
-            "occupied structured overrides.dns.listen must be stripped"
+            override_doc::validate_document(&structured).is_err(),
+            "structured overrides.dns.listen must be rejected"
         );
         drop(occupied);
     }

@@ -432,6 +432,7 @@ mod tests {
             key: crate::owner_key(&credentials.identity),
             identity: credentials.identity,
             app_data_root: root.clone(),
+            is_admin: false,
         };
         let config = WriterConfig {
             directory: root.join("logs").to_string_lossy().into_owned(),

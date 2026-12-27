@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1875,24 +1875,69 @@ fn stop_with_session(
     }
 }
 
+fn reclaim_without_session(paths: &RuntimePaths, timeout: Duration) -> Result<(), TunError> {
+    let creds = credentials_for(paths)?;
+    let body = serde_json::to_vec(&AuthenticatedRequest {
+        credentials: creds,
+        payload: (),
+    })
+    .map_err(|e| TunError::new("TUN_STOP_FAILED", e.to_string()))?;
+    let response = http_pipe_call("DELETE", "/clash/reclaim", &[], Some(&body), timeout)
+        .map_err(|err| TunError::new("TUN_STOP_FAILED", err.message))?;
+    parse_envelope::<Value>(&response)
+        .map(|_| ())
+        .map_err(|err| TunError::new("TUN_STOP_FAILED", err.message))
+}
+
+/// Explicit owner-authenticated safe stop for a live service core whose local
+/// `tun-session.json` proof file was lost.
+pub fn reclaim_clash_session(paths: &RuntimePaths, timeout: Duration) -> Result<(), TunError> {
+    let result = reclaim_without_session(paths, timeout);
+    if result.is_ok() {
+        clear_session(paths);
+    }
+    result
+}
+
+/// Explicit takeover path: starts a fresh core/session for this authenticated
+/// owner even when the previous local session proof was lost.
+pub fn takeover_clash(
+    paths: &RuntimePaths,
+    yaml: &str,
+    core_path: &str,
+) -> Result<StartedSession, TunError> {
+    start_clash(paths, yaml, core_path)
+}
+
 pub fn stop_clash(paths: &RuntimePaths) -> Result<(), TunError> {
     stop_clash_with_timeout(paths, Duration::from_secs(40))
 }
 
 pub fn stop_clash_with_timeout(paths: &RuntimePaths, timeout: Duration) -> Result<(), TunError> {
     let Some(session) = read_session(paths) else {
-        if let Ok(status) = query_service_status(paths)
-            && !status.is_active
-        {
+        let active = query_service_status(paths)
+            .map(|status| status.is_active)
+            .unwrap_or(true);
+        if !active {
+            clear_session(paths);
             return Ok(());
         }
-        return Err(TunError::new(
-            "TUN_STOP_FAILED",
-            weir_text!(
-                "缺少 TUN 会话凭据且服务仍处于活跃状态；请重新安装或重启 Weir TUN 服务",
-                "TUN session credentials are missing while the service is still active; reinstall or restart the Weir TUN service"
-            ),
-        ));
+        return match reclaim_without_session(paths, timeout) {
+            Ok(()) => {
+                clear_session(paths);
+                Ok(())
+            }
+            Err(err) => Err(TunError::new(
+                "TUN_STOP_FAILED",
+                format!(
+                    weir_text!(
+                        "缺少 TUN 会话凭据，且安全回收服务内核失败：{}",
+                        "TUN session credentials are missing and safe service-core reclaim failed: {}"
+                    ),
+                    err.message
+                ),
+            )),
+        };
     };
     let result = stop_with_session(paths, &session, timeout);
     if result.is_ok() {
@@ -1980,8 +2025,85 @@ pub fn stage_runtime(
 // Install / uninstall (UAC boundary; only ever called for `source = "ui"`)
 // ---------------------------------------------------------------------------
 
+struct LockedExecutable {
+    file: File,
+}
+
+impl LockedExecutable {
+    fn open(path: &Path, label: &str) -> Result<Self, TunError> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = options.open(path).map_err(|err| {
+            TunError::new(
+                "TUN_ANCHOR_IO",
+                format!("cannot open {label} candidate for locked verification: {err}"),
+            )
+        })?;
+        let metadata = file.metadata().map_err(|err| {
+            TunError::new(
+                "TUN_ANCHOR_IO",
+                format!("cannot inspect locked {label} candidate: {err}"),
+            )
+        })?;
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(TunError::new(
+                    "TUN_ANCHOR_IO",
+                    format!("{label} candidate is a reparse point"),
+                ));
+            }
+        }
+        if !metadata.is_file() {
+            return Err(TunError::new(
+                "TUN_ANCHOR_IO",
+                format!("{label} candidate is not an ordinary file"),
+            ));
+        }
+        Ok(Self { file })
+    }
+
+    fn sha256(&mut self) -> Result<String, String> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = self.file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+
 #[cfg(target_os = "windows")]
-fn run_elevated(exe: &Path, args: &str, wait: Duration) -> Result<(), TunError> {
+fn run_elevated(
+    exe: &Path,
+    args: &str,
+    wait: Duration,
+    anchor: Option<&str>,
+    debug_fallback: Option<&str>,
+    label: &str,
+) -> Result<(), TunError> {
     use win::*;
     if !exe.is_file() {
         return Err(TunError::new(
@@ -1992,6 +2114,8 @@ fn run_elevated(exe: &Path, args: &str, wait: Duration) -> Result<(), TunError> 
             ),
         ));
     }
+    let mut locked = LockedExecutable::open(exe, label)?;
+    verify_locked_anchor(&mut locked, anchor, debug_fallback, label)?;
     let verb = wide("runas");
     let file = wide(&exe.to_string_lossy());
     let params = wide(args);
@@ -2012,8 +2136,10 @@ fn run_elevated(exe: &Path, args: &str, wait: Duration) -> Result<(), TunError> 
         h_icon_or_monitor: std::ptr::null_mut(),
         h_process: std::ptr::null_mut(),
     };
+    let launched = unsafe { ShellExecuteExW(&mut info) };
+    drop(locked);
     unsafe {
-        if ShellExecuteExW(&mut info) == 0 {
+        if launched == 0 {
             let code = GetLastError();
             if code == 1223 {
                 return Err(TunError::new(
@@ -2075,7 +2201,14 @@ fn run_elevated(exe: &Path, args: &str, wait: Duration) -> Result<(), TunError> 
 }
 
 #[cfg(not(target_os = "windows"))]
-fn run_elevated(_exe: &Path, _args: &str, _wait: Duration) -> Result<(), TunError> {
+fn run_elevated(
+    _exe: &Path,
+    _args: &str,
+    _wait: Duration,
+    _anchor: Option<&str>,
+    _debug_fallback: Option<&str>,
+    _label: &str,
+) -> Result<(), TunError> {
     Err(TunError::new(
         "TUN_INSTALL_FAILED",
         weir_text!(
@@ -2089,39 +2222,47 @@ fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn verify_build_anchor(
-    path: &Path,
+fn expected_build_anchor(
     anchor: Option<&str>,
     debug_fallback: Option<&str>,
     label: &str,
-) -> Result<(), TunError> {
-    let expected = match anchor.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) if is_sha256_hex(value) => value.to_ascii_lowercase(),
-        Some(_) => {
-            return Err(TunError::new(
-                "TUN_ANCHOR_INVALID",
-                format!("build-time {label} sha256 anchor is malformed"),
-            ));
-        }
+) -> Result<Option<String>, TunError> {
+    match anchor.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if is_sha256_hex(value) => Ok(Some(value.to_ascii_lowercase())),
+        Some(_) => Err(TunError::new(
+            "TUN_ANCHOR_INVALID",
+            format!("build-time {label} sha256 anchor is malformed"),
+        )),
         None => {
             if let Some(fallback) = debug_fallback {
-                fallback.to_ascii_lowercase()
+                Ok(Some(fallback.to_ascii_lowercase()))
             } else if cfg!(any(debug_assertions, test)) {
-                return Ok(());
+                Ok(None)
             } else {
-                return Err(TunError::new(
+                Err(TunError::new(
                     "TUN_ANCHOR_MISSING",
                     format!(
                         "this release build has no {label} sha256 anchor; TUN service installation is disabled"
                     ),
-                ));
+                ))
             }
         }
+    }
+}
+
+fn verify_locked_anchor(
+    locked: &mut LockedExecutable,
+    anchor: Option<&str>,
+    debug_fallback: Option<&str>,
+    label: &str,
+) -> Result<(), TunError> {
+    let Some(expected) = expected_build_anchor(anchor, debug_fallback, label)? else {
+        return Ok(());
     };
-    let actual = sha256_file(path).map_err(|err| {
+    let actual = locked.sha256().map_err(|err| {
         TunError::new(
             "TUN_ANCHOR_IO",
-            format!("cannot hash {label} candidate: {err}"),
+            format!("cannot hash locked {label} candidate: {err}"),
         )
     })?;
     if actual != expected {
@@ -2133,20 +2274,27 @@ fn verify_build_anchor(
     Ok(())
 }
 
-fn verify_release_tun_binaries(
-    installer: &Path,
-    service: &Path,
-    uninstaller: &Path,
-    core: Option<&Path>,
+fn verify_locked_executable(
+    path: &Path,
+    anchor: Option<&str>,
+    debug_fallback: Option<&str>,
+    label: &str,
 ) -> Result<(), TunError> {
-    verify_build_anchor(installer, BUILT_INSTALLER_SHA256, None, "TUN installer")?;
+    let mut locked = LockedExecutable::open(path, label)?;
+    verify_locked_anchor(&mut locked, anchor, debug_fallback, label)
+}
+
+fn verify_build_anchor(
+    path: &Path,
+    anchor: Option<&str>,
+    debug_fallback: Option<&str>,
+    label: &str,
+) -> Result<(), TunError> {
+    verify_locked_executable(path, anchor, debug_fallback, label)
+}
+
+fn verify_release_support_binaries(service: &Path, core: Option<&Path>) -> Result<(), TunError> {
     verify_build_anchor(service, BUILT_SERVICE_SHA256, None, "TUN service")?;
-    verify_build_anchor(
-        uninstaller,
-        BUILT_UNINSTALLER_SHA256,
-        None,
-        "TUN uninstaller",
-    )?;
     if let Some(core) = core {
         verify_build_anchor(
             core,
@@ -2244,7 +2392,7 @@ fn install_or_update(paths: &RuntimePaths, core_bin: &Path) -> Result<String, Tu
             ),
         )
     })?;
-    let uninstaller_binary = sibling_binary("weir-tun-service-uninstall.exe").ok_or_else(|| {
+    let _uninstaller_binary = sibling_binary("weir-tun-service-uninstall.exe").ok_or_else(|| {
         TunError::new(
             "TUN_INSTALL_FAILED",
             weir_text!(
@@ -2253,18 +2401,20 @@ fn install_or_update(paths: &RuntimePaths, core_bin: &Path) -> Result<String, Tu
             ),
         )
     })?;
-    verify_release_tun_binaries(
-        &installer,
-        &service_binary,
-        &uninstaller_binary,
-        Some(core_bin),
-    )?;
+    verify_release_support_binaries(&service_binary, Some(core_bin))?;
     let anchor = BUILT_MIHOMO_SHA256
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(PINNED_CORE_SHA256);
     let args = install_service_args(core_bin, anchor);
-    let result = run_elevated(&installer, &args, Duration::from_secs(180));
+    let result = run_elevated(
+        &installer,
+        &args,
+        Duration::from_secs(180),
+        BUILT_INSTALLER_SHA256,
+        None,
+        "TUN installer",
+    );
     result?;
     // Wait for the service to come up and answer /version.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -2299,7 +2449,7 @@ pub fn uninstall_service(paths: &RuntimePaths) -> Result<String, TunError> {
             ),
         )
     })?;
-    let installer = sibling_binary("weir-tun-service-install.exe").ok_or_else(|| {
+    let _installer = sibling_binary("weir-tun-service-install.exe").ok_or_else(|| {
         TunError::new(
             "TUN_UNINSTALL_FAILED",
             weir_text!(
@@ -2317,8 +2467,15 @@ pub fn uninstall_service(paths: &RuntimePaths) -> Result<String, TunError> {
             ),
         )
     })?;
-    verify_release_tun_binaries(&installer, &service_binary, &uninstaller, None)?;
-    let result = run_elevated(&uninstaller, "", Duration::from_secs(180));
+    verify_release_support_binaries(&service_binary, None)?;
+    let result = run_elevated(
+        &uninstaller,
+        "",
+        Duration::from_secs(180),
+        BUILT_UNINSTALLER_SHA256,
+        None,
+        "TUN uninstaller",
+    );
     if let Err(err) = result {
         if err.code == "UAC_CANCELLED" {
             return Err(err);
@@ -2991,6 +3148,64 @@ mod tests {
         assert!(verify_build_anchor(&path, Some(&"0".repeat(64)), None, "test").is_err());
         assert!(verify_build_anchor(&path, Some("not-hex"), None, "test").is_err());
         assert!(verify_build_anchor(&path, None, None, "test").is_ok());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn locked_executable_hashes_same_handle_and_blocks_replacement() {
+        let path = std::env::temp_dir().join(format!(
+            "weir-tun-locked-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::write(&path, b"locked-installer-content").unwrap();
+        let actual = sha256_file(&path).unwrap();
+        let mut locked = LockedExecutable::open(&path, "TUN installer")
+            .expect("locked handle must open an ordinary file");
+        verify_locked_anchor(&mut locked, Some(&actual), None, "test")
+            .expect("same locked handle must verify the build anchor");
+
+        let write_blocked = fs::OpenOptions::new().write(true).open(&path).is_err();
+        let moved = path.with_extension("renamed");
+        let rename_blocked = fs::rename(&path, &moved).is_err();
+        let delete_blocked = fs::remove_file(&path).is_err();
+        assert!(write_blocked, "locked executable must reject write sharing");
+        assert!(
+            rename_blocked,
+            "locked executable must reject rename/delete"
+        );
+        assert!(delete_blocked, "locked executable must reject deletion");
+
+        drop(locked);
+        assert!(
+            fs::remove_file(&path).is_ok(),
+            "dropping the guard must release the executable lock"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn locked_executable_rejects_tampered_target_before_elevation() {
+        let path = std::env::temp_dir().join(format!(
+            "weir-tun-tampered-anchor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::write(&path, b"tampered-installer-content").unwrap();
+        let mismatch =
+            verify_locked_executable(&path, Some(&"0".repeat(64)), None, "TUN installer")
+                .expect_err("tampered target must not pass the build anchor");
+        assert_eq!(mismatch.code, "TUN_ANCHOR_MISMATCH");
+        let malformed = verify_locked_executable(&path, Some("not-hex"), None, "TUN installer")
+            .expect_err("malformed anchor must abort before elevation");
+        assert_eq!(malformed.code, "TUN_ANCHOR_INVALID");
         let _ = fs::remove_file(&path);
     }
 

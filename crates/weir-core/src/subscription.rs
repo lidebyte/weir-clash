@@ -162,6 +162,7 @@ pub struct PendingJob {
     pub name_hint: String,
     pub auto_update: bool,
     pub kind: JobKind,
+    pub token: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -170,10 +171,44 @@ pub struct JobOutcome {
     pub result: Result<FetchedSubscription, String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct DeletePlan {
+    id: String,
+    was_active: bool,
+    next_yaml: Option<String>,
+    last_active: bool,
+    candidate_store: SubscriptionStore,
+    store_before: SubscriptionStore,
+    saved_bytes: Option<Vec<u8>>,
+    profile_bytes: Option<Vec<u8>>,
+    profile_json_bytes: Option<Vec<u8>>,
+    last_good_bytes: Option<Vec<u8>>,
+    local_nodes_bytes: Option<Vec<u8>>,
+}
+
+impl DeletePlan {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn was_active(&self) -> bool {
+        self.was_active
+    }
+
+    pub fn next_yaml(&self) -> Option<&str> {
+        self.next_yaml.as_deref()
+    }
+
+    pub fn is_last_active(&self) -> bool {
+        self.last_active
+    }
+}
+
 pub struct SubscriptionManager {
     paths: RuntimePaths,
     store: SubscriptionStore,
     pending: Option<PendingJob>,
+    next_job_token: u64,
     tx: Sender<JobOutcome>,
     rx: Receiver<JobOutcome>,
     busy_action: String,
@@ -191,6 +226,7 @@ impl SubscriptionManager {
             paths: paths.clone(),
             store,
             pending: None,
+            next_job_token: 0,
             tx,
             rx,
             busy_action: String::new(),
@@ -290,6 +326,7 @@ impl SubscriptionManager {
             } else {
                 JobKind::Add
             },
+            token: 0,
         };
         self.spawn(job, proxy, "add");
         Ok(())
@@ -313,6 +350,7 @@ impl SubscriptionManager {
             name_hint: entry.name.clone(),
             auto_update: entry.auto_update,
             kind: JobKind::Refresh,
+            token: 0,
         };
         self.spawn(job, proxy, "refresh");
         Ok(())
@@ -346,12 +384,15 @@ impl SubscriptionManager {
             name_hint: due.name,
             auto_update: true,
             kind: JobKind::AutoRefresh,
+            token: 0,
         };
         self.spawn(job, proxy, "auto refresh");
         Some(id)
     }
 
-    fn spawn(&mut self, job: PendingJob, proxy: Option<String>, action: &str) {
+    fn spawn(&mut self, mut job: PendingJob, proxy: Option<String>, action: &str) {
+        self.next_job_token = self.next_job_token.wrapping_add(1).max(1);
+        job.token = self.next_job_token;
         let worker_job = job.clone();
         let tx = self.tx.clone();
         let _ = std::thread::Builder::new()
@@ -371,13 +412,35 @@ impl SubscriptionManager {
     }
 
     pub fn poll(&mut self) -> Option<JobOutcome> {
-        match self.rx.try_recv() {
-            Ok(outcome) => {
-                self.pending = None;
-                self.busy_action.clear();
-                Some(outcome)
+        loop {
+            match self.rx.try_recv() {
+                Ok(outcome) => {
+                    let Some(pending) = self.pending.as_ref() else {
+                        continue;
+                    };
+                    if outcome.job.token != pending.token {
+                        continue;
+                    }
+                    self.pending = None;
+                    self.busy_action.clear();
+                    return Some(outcome);
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return None,
             }
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    pub fn cancel_pending_for(&mut self, id: &str) -> bool {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.pending = None;
+            self.busy_action.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -411,6 +474,14 @@ impl SubscriptionManager {
         job: &PendingJob,
         fetched: FetchedSubscription,
     ) -> Result<(), String> {
+        let existing = self.store.entries.iter().any(|entry| entry.id == job.id);
+        if !existing && job.kind != JobKind::Add {
+            return Err(weir_text!(
+                "订阅已删除，刷新结果已丢弃",
+                "The subscription was deleted; the refresh result was discarded"
+            )
+            .to_string());
+        }
         let saved = saved_path(&self.paths.home, &job.id);
         let previous_saved = fs::read(&saved).ok();
         write_saved(&self.paths.home, &job.id, &fetched.cleaned.yaml)
@@ -541,64 +612,143 @@ impl SubscriptionManager {
         Ok(())
     }
 
-    /// Removes a subscription and its saved YAML. Returns the next active
-    /// cleaned YAML when another subscription should be applied, or an empty
-    /// string when no subscription remains and the active profile was removed.
-    pub fn delete(&mut self, id: &str) -> Result<Option<String>, String> {
+    /// Computes a transactional delete without mutating the store or files.
+    pub fn plan_delete(&self, id: &str) -> Result<DeletePlan, String> {
         let Some(pos) = self.store.entries.iter().position(|entry| entry.id == id) else {
             return Err(weir_text!("订阅不存在", "Subscription not found").to_string());
         };
         let mut candidate = self.store.clone();
         let was_active = candidate.active_id == id;
         candidate.entries.remove(pos);
-        let next_yaml = if !was_active {
+        let next = if !was_active {
             None
-        } else if let Some(next) = candidate
-            .entries
-            .iter()
-            .find(|entry| saved_path(&self.paths.home, &entry.id).is_file())
-            .map(|entry| entry.id.clone())
-        {
-            candidate.active_id = next.clone();
-            Some((
-                next.clone(),
-                fs::read_to_string(saved_path(&self.paths.home, &next)).ok(),
-            ))
+        } else if let Some(next) = candidate.entries.iter().find_map(|entry| {
+            fs::read_to_string(saved_path(&self.paths.home, &entry.id))
+                .ok()
+                .map(|yaml| (entry.id.clone(), yaml))
+        }) {
+            candidate.active_id = next.0.clone();
+            Some(next)
         } else {
             candidate.active_id.clear();
             None
         };
-        save_store(&self.paths.home, &candidate)?;
-        self.store = candidate;
-        let _ = fs::remove_file(saved_path(&self.paths.home, id));
-        if id == "local-nodes" {
-            let _ = fs::remove_file(
-                self.paths
-                    .home
-                    .join(weir_contract::local_nodes::LOCAL_NODES_STORE_FILE),
+        let last_active = was_active && next.is_none();
+        let next_yaml = next.map(|(_, yaml)| yaml);
+        let local_nodes_path = self
+            .paths
+            .home
+            .join(weir_contract::local_nodes::LOCAL_NODES_STORE_FILE);
+        Ok(DeletePlan {
+            id: id.to_string(),
+            was_active,
+            next_yaml,
+            last_active,
+            candidate_store: candidate,
+            store_before: self.store.clone(),
+            saved_bytes: fs::read(saved_path(&self.paths.home, id)).ok(),
+            profile_bytes: if last_active {
+                fs::read(&self.paths.profile_yaml).ok()
+            } else {
+                None
+            },
+            profile_json_bytes: if last_active {
+                fs::read(&self.paths.profile_json).ok()
+            } else {
+                None
+            },
+            last_good_bytes: if last_active {
+                fs::read(self.paths.run.join("last-good-subscription.yaml")).ok()
+            } else {
+                None
+            },
+            local_nodes_bytes: if id == "local-nodes" {
+                fs::read(&local_nodes_path).ok()
+            } else {
+                None
+            },
+        })
+    }
+
+    fn restore_delete_file(path: &Path, bytes: Option<&[u8]>) {
+        match bytes {
+            Some(bytes) => {
+                let _ = weir_contract::write_bytes_atomic_with(path, bytes, |staged| {
+                    let _ = crate::tun::protect_private_file(staged);
+                });
+                let _ = crate::tun::protect_private_file(path);
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Commits a prepared delete after fallback preflight and TUN safety checks.
+    /// A store write or file cleanup failure restores the previous store/files.
+    pub fn commit_delete(&mut self, plan: DeletePlan) -> Result<Option<String>, String> {
+        if plan.candidate_store.active_id.is_empty()
+            && plan
+                .candidate_store
+                .entries
+                .iter()
+                .any(|entry| entry.id == plan.id)
+        {
+            return Err(
+                weir_text!("删除事务状态无效", "Delete transaction state is invalid").to_string(),
             );
         }
-        if !was_active {
+        save_store(&self.paths.home, &plan.candidate_store)?;
+        let saved = saved_path(&self.paths.home, &plan.id);
+        let local_nodes_path = self
+            .paths
+            .home
+            .join(weir_contract::local_nodes::LOCAL_NODES_STORE_FILE);
+        let last_good = self.paths.run.join("last-good-subscription.yaml");
+        let cleanup_result = (|| -> Result<(), String> {
+            remove_if_exists(&saved)?;
+            if plan.id == "local-nodes" {
+                remove_if_exists(&local_nodes_path)?;
+            }
+            if plan.last_active {
+                remove_if_exists(&self.paths.profile_yaml)?;
+                remove_if_exists(&last_good)?;
+                remove_if_exists(&self.paths.profile_json)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = cleanup_result {
+            let _ = save_store(&self.paths.home, &plan.store_before);
+            Self::restore_delete_file(&saved, plan.saved_bytes.as_deref());
+            if plan.id == "local-nodes" {
+                Self::restore_delete_file(&local_nodes_path, plan.local_nodes_bytes.as_deref());
+            }
+            if plan.last_active {
+                Self::restore_delete_file(&self.paths.profile_yaml, plan.profile_bytes.as_deref());
+                Self::restore_delete_file(&last_good, plan.last_good_bytes.as_deref());
+                Self::restore_delete_file(
+                    &self.paths.profile_json,
+                    plan.profile_json_bytes.as_deref(),
+                );
+            }
+            return Err(err);
+        }
+        self.store = plan.candidate_store;
+        if !plan.was_active {
             return Ok(None);
         }
-        if let Some((next, yaml)) = next_yaml {
-            let yaml = match yaml {
-                Some(yaml) => yaml,
-                None => fs::read_to_string(saved_path(&self.paths.home, &next))
-                    .map_err(|e| e.to_string())?,
-            };
+        if let Some(yaml) = plan.next_yaml {
             return Ok(Some(yaml));
         }
-        let profile = self.paths.profile_yaml.clone();
-        if profile.exists() {
-            let _ = fs::remove_file(&profile);
-        }
-        let _ = fs::remove_file(self.paths.run.join("last-good-subscription.yaml"));
-        let json_profile = self.paths.profile_json.clone();
-        if json_profile.exists() {
-            let _ = fs::remove_file(&json_profile);
-        }
         Ok(Some(String::new()))
+    }
+
+    /// Removes a subscription and its saved YAML. Returns the next active
+    /// cleaned YAML when another subscription should be applied, or an empty
+    /// string when no subscription remains and the active profile was removed.
+    pub fn delete(&mut self, id: &str) -> Result<Option<String>, String> {
+        let plan = self.plan_delete(id)?;
+        self.commit_delete(plan)
     }
 
     pub fn set_auto(&mut self, id: &str, auto_update: bool) -> Result<(), String> {
@@ -713,6 +863,7 @@ impl SubscriptionManager {
         let cleaned = clean_local_import(raw_yaml)?;
         let id = local_id(name, raw_yaml);
         self.pending = None;
+        self.busy_action.clear();
         let _ = id;
         Ok(cleaned)
     }
@@ -903,6 +1054,14 @@ pub fn skipped_notice(skipped: u32, total: u32) -> String {
 
 fn subscription_dir(home: &Path) -> PathBuf {
     home.join(SUB_DIR)
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot remove {}: {err}", path.display())),
+    }
 }
 
 fn store_path(home: &Path) -> PathBuf {
@@ -2993,6 +3152,173 @@ rules:
     }
 
     #[test]
+    fn stale_job_tokens_are_discarded_and_never_overwrite_local_import() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-token-gate-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let stale_job = PendingJob {
+            id: "stale".into(),
+            url: "https://sub.example.test/stale".into(),
+            name_hint: "stale".into(),
+            auto_update: true,
+            kind: JobKind::Refresh,
+            token: 1,
+        };
+        let fetched = || {
+            FetchedSubscription {
+            cleaned: clean_subscription(
+                "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+            )
+            .unwrap(),
+            usage: SubscriptionUsage::default(),
+        }
+        };
+        manager.pending = Some(PendingJob {
+            token: 2,
+            ..stale_job.clone()
+        });
+        manager
+            .tx
+            .send(JobOutcome {
+                job: stale_job.clone(),
+                result: Ok(fetched()),
+            })
+            .unwrap();
+        assert!(
+            manager.poll().is_none(),
+            "an outcome from an older job token must be discarded"
+        );
+        let current_job = manager.pending.clone().unwrap();
+        manager
+            .tx
+            .send(JobOutcome {
+                job: current_job,
+                result: Ok(fetched()),
+            })
+            .unwrap();
+        assert!(
+            manager.poll().is_some(),
+            "the matching current job token must still be accepted"
+        );
+
+        manager.pending = Some(PendingJob {
+            token: 3,
+            ..stale_job.clone()
+        });
+        manager
+            .tx
+            .send(JobOutcome {
+                job: PendingJob {
+                    token: 3,
+                    ..stale_job
+                },
+                result: Ok(fetched()),
+            })
+            .unwrap();
+        let raw = "proxies:\n  - { name: local, type: trojan, server: b.example.test, port: 443, password: p }\n";
+        let cleaned = manager.prepare_local("local", raw).unwrap();
+        assert!(
+            manager.poll().is_none(),
+            "local import must invalidate any in-flight refresh outcome"
+        );
+        manager.commit_local("local", raw, &cleaned).unwrap();
+        assert_eq!(manager.snapshot().entries.len(), 1);
+        assert_eq!(manager.snapshot().entries[0].id, local_id("local", raw));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_commit_never_resurrects_a_deleted_subscription() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-no-resurrect-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let stale = PendingJob {
+            id: "deleted-id".into(),
+            url: "https://sub.example.test/deleted".into(),
+            name_hint: "deleted".into(),
+            auto_update: true,
+            kind: JobKind::Refresh,
+            token: 9,
+        };
+        let fetched = FetchedSubscription {
+            cleaned: clean_subscription(
+                "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+            )
+            .unwrap(),
+            usage: SubscriptionUsage::default(),
+        };
+        let error = manager
+            .commit_success(&stale, fetched)
+            .expect_err("refresh/auto-refresh results must not create a deleted entry");
+        assert!(
+            error.contains("deleted") || error.contains("已删除"),
+            "{error}"
+        );
+        assert!(manager.snapshot().entries.is_empty());
+        assert!(!saved_path(&paths.home, "deleted-id").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_prepare_is_non_mutating_until_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-sub-delete-tx-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let mut manager = SubscriptionManager::new(&paths);
+        let raw_a = "proxies:\n  - { name: a, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned_a = manager.prepare_local("A", raw_a).unwrap();
+        manager.commit_local("A", raw_a, &cleaned_a).unwrap();
+        let id_a = manager.active_id().to_string();
+        let raw_b = "proxies:\n  - { name: b, type: trojan, server: b.example.test, port: 443, password: p }\n";
+        let cleaned_b = manager.prepare_local("B", raw_b).unwrap();
+        manager.commit_local("B", raw_b, &cleaned_b).unwrap();
+        manager.commit_select(&id_a).unwrap();
+
+        let plan = manager
+            .plan_delete(&id_a)
+            .expect("active delete must prepare a plan");
+        assert_eq!(
+            manager.snapshot().entries.len(),
+            2,
+            "planning must not mutate the store before fallback/TUN safety checks"
+        );
+        assert!(saved_path(&paths.home, &id_a).is_file());
+        assert_eq!(manager.active_id(), id_a);
+
+        let outcome = manager.commit_delete(plan).unwrap();
+        assert!(
+            outcome
+                .as_deref()
+                .is_some_and(|yaml| yaml.contains("name: b")),
+            "commit must return the fallback YAML"
+        );
+        assert!(
+            manager
+                .snapshot()
+                .entries
+                .iter()
+                .all(|entry| entry.id != id_a)
+        );
+        assert!(!saved_path(&paths.home, &id_a).exists());
+        assert!(!manager.active_id().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn manager_persists_entries_and_restores_last_good() {
         let root = std::env::temp_dir().join(format!(
             "weir-sub-store-test-{}-{}",
@@ -3008,6 +3334,7 @@ rules:
             name_hint: "demo".into(),
             auto_update: true,
             kind: JobKind::Add,
+            token: 0,
         };
         let cleaned = clean_subscription(
             "proxies:\n  - { name: ok, type: trojan, server: a.test, port: 443, password: p }\n",
@@ -3321,6 +3648,7 @@ proxies:
             name_hint: "acl".into(),
             auto_update: true,
             kind: JobKind::Add,
+            token: 0,
         };
         let cleaned = clean_subscription(
             "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
@@ -4511,6 +4839,7 @@ rules:
             name_hint: "scheduled".into(),
             auto_update: true,
             kind: JobKind::Add,
+            token: 0,
         };
         let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
         let cleaned = clean_subscription(yaml).unwrap();
@@ -4531,6 +4860,7 @@ rules:
             name_hint: job.name_hint.clone(),
             auto_update: true,
             kind: JobKind::AutoRefresh,
+            token: 0,
         };
         manager.record_failure(
             Some(&auto_job),

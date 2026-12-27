@@ -219,7 +219,7 @@ pub(crate) async fn prepare_runtime(
     bundle: &RuntimeBundle,
 ) -> Result<PreparedRuntime, ServiceError> {
     // The service runs the core as LocalSystem; never trust client-side filtering.
-    let yaml = super::yaml_policy::sanitize_runtime_config(&bundle.yaml)?;
+    let yaml = super::yaml_policy::sanitize_runtime_config(&bundle.yaml, owner.is_admin)?;
     let core = validate_core_path(&bundle.core_path)?;
     let owner_paths = ensure_owner_state_directory(&owner.identity)
         .map_err(|error| invalid_asset(format!("failed to secure owner state root: {error:#}")))?;
@@ -335,7 +335,8 @@ async fn materialize_plan(
 
     let config_path = runtime.join(RUNTIME_CONFIG_FILE_NAME);
     if let Err(error) =
-        super::staging::commit_staged_config(runtime, &config_path, yaml, &manifest).await
+        super::staging::commit_staged_config(runtime, &config_path, yaml, &manifest, owner.is_admin)
+            .await
     {
         // A manifest written before a failed config commit may claim cache provenance for a URL
         // the core never loaded; discard it rather than trust stale provider data next time.
@@ -1082,6 +1083,7 @@ mod tests {
             key: uid.to_string(),
             identity: OwnerIdentity::Unix { uid, gid },
             app_data_root,
+            is_admin: false,
         }
     }
 

@@ -11,7 +11,113 @@ use crate::sysproxy_owner::{
 };
 
 const INTERNET_SETTINGS: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+const INTERNET_SETTINGS_POLICY: &str =
+    "SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 const WEIR_PROXY_BYPASS: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyRegistryView {
+    CurrentUser,
+    LocalMachine,
+}
+
+fn proxy_registry_view_from_policy(policy_per_user: Option<u32>) -> ProxyRegistryView {
+    if policy_per_user == Some(0) {
+        ProxyRegistryView::LocalMachine
+    } else {
+        ProxyRegistryView::CurrentUser
+    }
+}
+
+fn proxy_registry_view_os() -> ProxyRegistryView {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let policy = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(INTERNET_SETTINGS_POLICY, KEY_READ)
+        .ok()
+        .and_then(|key| key.get_value::<u32, _>("ProxySettingsPerUser").ok());
+    proxy_registry_view_from_policy(policy)
+}
+
+fn read_proxy_values(view: ProxyRegistryView) -> Result<RawProxySnapshot, String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+    let root = match view {
+        ProxyRegistryView::CurrentUser => RegKey::predef(HKEY_CURRENT_USER),
+        ProxyRegistryView::LocalMachine => RegKey::predef(HKEY_LOCAL_MACHINE),
+    };
+    let key = root
+        .open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
+        .map_err(|e| format!("open Internet Settings: {e}"))?;
+    Ok(RawProxySnapshot {
+        proxy_enable: key.get_value::<u32, _>("ProxyEnable").unwrap_or(0),
+        proxy_server: key.get_value::<String, _>("ProxyServer").ok(),
+        proxy_override: key.get_value::<String, _>("ProxyOverride").ok(),
+        auto_config_url: key.get_value::<String, _>("AutoConfigURL").ok(),
+        captured_at: now(),
+        owned: true,
+        restored_at: None,
+        owned_endpoint: None,
+    })
+}
+
+fn write_proxy_values(view: ProxyRegistryView, snap: &RawProxySnapshot) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE};
+    let root = match view {
+        ProxyRegistryView::CurrentUser => RegKey::predef(HKEY_CURRENT_USER),
+        ProxyRegistryView::LocalMachine => RegKey::predef(HKEY_LOCAL_MACHINE),
+    };
+    let key = root
+        .open_subkey_with_flags(INTERNET_SETTINGS, KEY_SET_VALUE)
+        .map_err(|e| format!("open Internet Settings for write: {e}"))?;
+    key.set_value("ProxyEnable", &snap.proxy_enable)
+        .map_err(|e| format!("write ProxyEnable: {e}"))?;
+    match &snap.proxy_server {
+        Some(v) => key
+            .set_value("ProxyServer", v)
+            .map_err(|e| format!("write ProxyServer: {e}"))?,
+        None => {
+            let _ = key.delete_value("ProxyServer");
+        }
+    }
+    match &snap.proxy_override {
+        Some(v) => key
+            .set_value("ProxyOverride", v)
+            .map_err(|e| format!("write ProxyOverride: {e}"))?,
+        None => {
+            let _ = key.delete_value("ProxyOverride");
+        }
+    }
+    match &snap.auto_config_url {
+        Some(v) => key
+            .set_value("AutoConfigURL", v)
+            .map_err(|e| format!("write AutoConfigURL: {e}"))?,
+        None => {
+            let _ = key.delete_value("AutoConfigURL");
+        }
+    }
+    Ok(())
+}
+
+fn notify_internet_settings_changed() {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "wininet")]
+        unsafe extern "system" {
+            fn InternetSetOptionW(
+                internet: *mut core::ffi::c_void,
+                option: u32,
+                buffer: *mut core::ffi::c_void,
+                length: u32,
+            ) -> i32;
+        }
+        unsafe {
+            InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+            InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RawProxySnapshot {
@@ -52,57 +158,12 @@ fn now() -> String {
 }
 
 fn read_raw_os() -> Result<RawProxySnapshot, String> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
-
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(INTERNET_SETTINGS, KEY_READ)
-        .map_err(|e| format!("open Internet Settings: {e}"))?;
-    Ok(RawProxySnapshot {
-        proxy_enable: key.get_value::<u32, _>("ProxyEnable").unwrap_or(0),
-        proxy_server: key.get_value::<String, _>("ProxyServer").ok(),
-        proxy_override: key.get_value::<String, _>("ProxyOverride").ok(),
-        auto_config_url: key.get_value::<String, _>("AutoConfigURL").ok(),
-        captured_at: now(),
-        owned: true,
-        restored_at: None,
-        owned_endpoint: None,
-    })
+    read_proxy_values(proxy_registry_view_os())
 }
 
 fn write_raw_exact_os(snap: &RawProxySnapshot) -> Result<(), String> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(INTERNET_SETTINGS, KEY_SET_VALUE)
-        .map_err(|e| format!("open Internet Settings for write: {e}"))?;
-    key.set_value("ProxyEnable", &snap.proxy_enable)
-        .map_err(|e| format!("write ProxyEnable: {e}"))?;
-    match &snap.proxy_server {
-        Some(v) => key
-            .set_value("ProxyServer", v)
-            .map_err(|e| format!("write ProxyServer: {e}"))?,
-        None => {
-            let _ = key.delete_value("ProxyServer");
-        }
-    }
-    match &snap.proxy_override {
-        Some(v) => key
-            .set_value("ProxyOverride", v)
-            .map_err(|e| format!("write ProxyOverride: {e}"))?,
-        None => {
-            let _ = key.delete_value("ProxyOverride");
-        }
-    }
-    match &snap.auto_config_url {
-        Some(v) => key
-            .set_value("AutoConfigURL", v)
-            .map_err(|e| format!("write AutoConfigURL: {e}"))?,
-        None => {
-            let _ = key.delete_value("AutoConfigURL");
-        }
-    }
+    write_proxy_values(proxy_registry_view_os(), snap)?;
+    notify_internet_settings_changed();
     Ok(())
 }
 
@@ -116,6 +177,17 @@ impl ProxyBackend for WindowsProxyBackend {
     }
 
     fn apply_enable(&self, host: &str, port: u16, bypass: &str) -> Result<(), String> {
+        let view = proxy_registry_view_os();
+        if view == ProxyRegistryView::LocalMachine {
+            let current = read_proxy_values(view)?;
+            let mut next = current;
+            next.proxy_enable = 1;
+            next.proxy_server = Some(format!("{host}:{port}"));
+            next.proxy_override = Some(bypass.to_string());
+            write_proxy_values(view, &next)?;
+            notify_internet_settings_changed();
+            return Ok(());
+        }
         Sysproxy {
             enable: true,
             host: host.to_string(),
@@ -127,6 +199,16 @@ impl ProxyBackend for WindowsProxyBackend {
     }
 
     fn apply_disable(&self) -> Result<(), String> {
+        let view = proxy_registry_view_os();
+        if view == ProxyRegistryView::LocalMachine {
+            let mut next = read_proxy_values(view)?;
+            next.proxy_enable = 0;
+            next.proxy_server = None;
+            next.proxy_override = None;
+            write_proxy_values(view, &next)?;
+            notify_internet_settings_changed();
+            return Ok(());
+        }
         Sysproxy {
             enable: false,
             host: String::new(),
@@ -354,10 +436,41 @@ pub fn enable_system_proxy(
     enable_with_backend(receipt_path, endpoint, port, &WindowsProxyBackend)
 }
 
+fn classify_with_legacy_port(
+    proxy_enable: u32,
+    proxy_server: Option<&str>,
+    auto_config_url: Option<&str>,
+    primary_port: u16,
+    legacy_port: Option<u16>,
+) -> ProxyOwnership {
+    let primary = classify_system_proxy(proxy_enable, proxy_server, auto_config_url, primary_port);
+    if primary.owned_by_weir {
+        return primary;
+    }
+    if let Some(legacy_port) = legacy_port.filter(|port| *port > 0 && *port != primary_port) {
+        let legacy =
+            classify_system_proxy(proxy_enable, proxy_server, auto_config_url, legacy_port);
+        if legacy.owned_by_weir {
+            return legacy;
+        }
+    }
+    primary
+}
+
 fn refresh_owned_endpoint_with_backend(
     receipt_path: &Path,
     endpoint: &str,
     new_port: u16,
+    backend: &dyn ProxyBackend,
+) -> Result<bool, String> {
+    refresh_owned_endpoint_with_backend_and_legacy(receipt_path, endpoint, new_port, None, backend)
+}
+
+fn refresh_owned_endpoint_with_backend_and_legacy(
+    receipt_path: &Path,
+    endpoint: &str,
+    new_port: u16,
+    legacy_port: Option<u16>,
     backend: &dyn ProxyBackend,
 ) -> Result<bool, String> {
     let Some(mut snap) = read_receipt(receipt_path) else {
@@ -368,11 +481,12 @@ fn refresh_owned_endpoint_with_backend(
     }
     let old_port = receipt_owned_port(&snap, new_port);
     let current = backend.read_raw()?;
-    let ownership = classify_system_proxy(
+    let ownership = classify_with_legacy_port(
         current.proxy_enable,
         current.proxy_server.as_deref(),
         current.auto_config_url.as_deref(),
         old_port,
+        legacy_port,
     );
     if !ownership.owned_by_weir {
         return Ok(false);
@@ -414,13 +528,43 @@ pub fn refresh_owned_endpoint(
     refresh_owned_endpoint_with_backend(receipt_path, endpoint, new_port, &WindowsProxyBackend)
 }
 
+pub fn refresh_owned_endpoint_with_legacy(
+    receipt_path: &Path,
+    endpoint: &str,
+    new_port: u16,
+    legacy_port: Option<u16>,
+) -> Result<bool, String> {
+    refresh_owned_endpoint_with_backend_and_legacy(
+        receipt_path,
+        endpoint,
+        new_port,
+        legacy_port,
+        &WindowsProxyBackend,
+    )
+}
+
 fn restore_from_receipt_with_backend(
     receipt_path: &Path,
     weir_port: u16,
     backend: &dyn ProxyBackend,
 ) -> Result<RestoreOutcome, String> {
+    restore_from_receipt_with_backend_and_legacy(receipt_path, weir_port, None, backend)
+}
+
+fn restore_from_receipt_with_backend_and_legacy(
+    receipt_path: &Path,
+    weir_port: u16,
+    legacy_port: Option<u16>,
+    backend: &dyn ProxyBackend,
+) -> Result<RestoreOutcome, String> {
     let Some(mut snap) = read_receipt(receipt_path) else {
-        return clear_orphaned_endpoint_with_backend(receipt_path, weir_port, false, backend);
+        return clear_orphaned_endpoint_with_backend_and_legacy(
+            receipt_path,
+            weir_port,
+            legacy_port,
+            false,
+            backend,
+        );
     };
     if !snap.owned {
         return Ok(RestoreOutcome {
@@ -433,11 +577,12 @@ fn restore_from_receipt_with_backend(
 
     let current = backend.read_raw()?;
     let owned_port = receipt_owned_port(&snap, weir_port);
-    let ownership = classify_system_proxy(
+    let ownership = classify_with_legacy_port(
         current.proxy_enable,
         current.proxy_server.as_deref(),
         current.auto_config_url.as_deref(),
         owned_port,
+        legacy_port,
     );
     if !ownership.owned_by_weir {
         snap.owned = false;
@@ -493,10 +638,30 @@ fn reconcile_startup_with_backend(
     mixed_port: u16,
     backend: &dyn ProxyBackend,
 ) -> Result<RestoreOutcome, String> {
+    reconcile_startup_with_backend_and_legacy(receipt_path, mixed_port, None, backend)
+}
+
+fn reconcile_startup_with_backend_and_legacy(
+    receipt_path: &Path,
+    mixed_port: u16,
+    legacy_port: Option<u16>,
+    backend: &dyn ProxyBackend,
+) -> Result<RestoreOutcome, String> {
     if read_receipt(receipt_path).is_some() {
-        return restore_from_receipt_with_backend(receipt_path, mixed_port, backend);
+        return restore_from_receipt_with_backend_and_legacy(
+            receipt_path,
+            mixed_port,
+            legacy_port,
+            backend,
+        );
     }
-    clear_orphaned_endpoint_with_backend(receipt_path, mixed_port, true, backend)
+    clear_orphaned_endpoint_with_backend_and_legacy(
+        receipt_path,
+        mixed_port,
+        legacy_port,
+        true,
+        backend,
+    )
 }
 
 /// Reconciles an orphaned or corrupt receipt at startup. When the registry is
@@ -505,18 +670,60 @@ pub fn reconcile_startup(receipt_path: &Path, mixed_port: u16) -> Result<Restore
     reconcile_startup_with_backend(receipt_path, mixed_port, &WindowsProxyBackend)
 }
 
+/// Startup reconciliation that also recognizes a legacy random high port
+/// captured before migrating to the stable 17890 default.
+pub fn reconcile_startup_for_migration(
+    receipt_path: &Path,
+    mixed_port: u16,
+    legacy_port: Option<u16>,
+) -> Result<RestoreOutcome, String> {
+    reconcile_startup_for_migration_with_backend(
+        receipt_path,
+        mixed_port,
+        legacy_port,
+        &WindowsProxyBackend,
+    )
+}
+
+fn reconcile_startup_for_migration_with_backend(
+    receipt_path: &Path,
+    mixed_port: u16,
+    legacy_port: Option<u16>,
+    backend: &dyn ProxyBackend,
+) -> Result<RestoreOutcome, String> {
+    reconcile_startup_with_backend_and_legacy(receipt_path, mixed_port, legacy_port, backend)
+}
+
+#[cfg(test)]
 fn clear_orphaned_endpoint_with_backend(
     receipt_path: &Path,
     port: u16,
     receipt_missing: bool,
     backend: &dyn ProxyBackend,
 ) -> Result<RestoreOutcome, String> {
+    clear_orphaned_endpoint_with_backend_and_legacy(
+        receipt_path,
+        port,
+        None,
+        receipt_missing,
+        backend,
+    )
+}
+
+fn clear_orphaned_endpoint_with_backend_and_legacy(
+    receipt_path: &Path,
+    port: u16,
+    legacy_port: Option<u16>,
+    receipt_missing: bool,
+    backend: &dyn ProxyBackend,
+) -> Result<RestoreOutcome, String> {
     let raw = backend.read_raw()?;
-    let ownership = classify_system_proxy(
+    let ownership = classify_with_legacy_port(
         raw.proxy_enable,
         raw.proxy_server.as_deref(),
         raw.auto_config_url.as_deref(),
         port,
+        legacy_port,
     );
     if !ownership.owned_by_weir {
         return Ok(RestoreOutcome {
@@ -640,6 +847,46 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("receipt.json");
         (dir, path)
+    }
+
+    #[test]
+    fn proxy_settings_policy_selects_machine_hive_only_when_per_user_disabled() {
+        assert_eq!(
+            proxy_registry_view_from_policy(Some(0)),
+            ProxyRegistryView::LocalMachine
+        );
+        assert_eq!(
+            proxy_registry_view_from_policy(Some(1)),
+            ProxyRegistryView::CurrentUser
+        );
+        assert_eq!(
+            proxy_registry_view_from_policy(None),
+            ProxyRegistryView::CurrentUser
+        );
+    }
+
+    #[test]
+    fn legacy_high_port_receipt_is_recognized_before_migrating_to_17890() {
+        let (dir, path) = temp_receipt("legacy-migration");
+        let backend = MemoryBackend::new(0, None);
+        enable_with_backend(&path, "127.0.0.1:47890", 47890, &backend).unwrap();
+        let mut receipt = read_receipt(&path).unwrap();
+        receipt.owned_endpoint = None;
+        write_receipt(&path, &receipt).unwrap();
+        backend.force_server(Some("127.0.0.1:47890"));
+        backend.set_proxy_enable(1);
+
+        let outcome =
+            reconcile_startup_for_migration_with_backend(&path, 17890, Some(47890), &backend)
+                .unwrap();
+        assert!(
+            outcome.restored,
+            "old random mixed_port must still match the owned receipt before migration"
+        );
+        assert_eq!(backend.snapshot_state().proxy_enable, 0);
+        assert!(backend.snapshot_state().proxy_server.is_none());
+        assert!(!read_receipt(&path).unwrap().owned);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

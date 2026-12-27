@@ -10,7 +10,7 @@ mod flow;
 mod network;
 
 use self::flow::{FlowValue, parse_flow_value, serialize_flow_value};
-use self::network::{normalize_provider_path, validate_provider_url};
+use self::network::{is_public_https_url, normalize_provider_path, validate_provider_url};
 use super::assets::invalid_asset;
 use crate::core::auth::ServiceError;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,20 +45,29 @@ const PROVIDER_PATH_INVALID: &str =
 const PROVIDER_FIELDS_MALFORMED: &str = "runtime configuration provider fields are malformed";
 const TOO_MANY_PROVIDERS: &str = "runtime configuration provider section has too many entries";
 const SERIALIZE_FAILED: &str = "runtime configuration could not be serialized";
+const PUBLIC_LAN_FORBIDDEN: &str =
+    "runtime configuration control-plane key disallows LAN exposure for non-administrator owners";
+const GEOX_URL_INVALID: &str =
+    "runtime configuration control-plane geox-url requires a public https URL";
+const MAX_GEOX_KEY_BYTES: usize = 64;
 
 fn reject(message: &'static str) -> ServiceError {
     invalid_asset(message)
 }
 
 /// Validates the bundle YAML and returns the server-sanitized document that
-/// may be written to the runtime generation.
-pub(super) fn sanitize_runtime_config(yaml: &str) -> Result<String, ServiceError> {
+/// may be written to the runtime generation. Non-administrator owners cannot
+/// publish LAN listeners through the privileged core.
+pub(super) fn sanitize_runtime_config(
+    yaml: &str,
+    owner_is_admin: bool,
+) -> Result<String, ServiceError> {
     let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
     validate_config_bounds(yaml)?;
-    if let Some(result) = sanitize_json_if_valid(yaml) {
+    if let Some(result) = sanitize_json_if_valid(yaml, owner_is_admin) {
         return result;
     }
-    sanitize_yaml(yaml)
+    sanitize_yaml(yaml, owner_is_admin)
 }
 
 fn validate_config_bounds(yaml: &str) -> Result<(), ServiceError> {
@@ -97,6 +106,244 @@ const HARD_REJECTED_KEYS: &[&str] = &[
     "tunnels",
 ];
 
+fn is_control_plane_nested_key(normalized: &str) -> bool {
+    is_forbidden_top_level(normalized)
+        || matches!(
+            normalized,
+            "external-controller" | "secret" | "allow-lan" | "bind-address"
+        )
+        || normalized.starts_with("external-controller-")
+}
+
+fn is_dns_forbidden_key(normalized: &str) -> bool {
+    normalized == "listen" || is_control_plane_nested_key(normalized)
+}
+
+fn is_tun_forbidden_key(normalized: &str) -> bool {
+    is_control_plane_nested_key(normalized)
+        || matches!(
+            normalized,
+            "listen"
+                | "script"
+                | "post-up"
+                | "pre-up"
+                | "pre-down"
+                | "post-down"
+                | "hook"
+                | "hooks"
+                | "command"
+                | "exec"
+                | "path"
+                | "file"
+        )
+}
+
+fn validate_geox_entry_url(raw: &str) -> Result<(), ServiceError> {
+    if is_public_https_url(raw) {
+        Ok(())
+    } else {
+        Err(reject(GEOX_URL_INVALID))
+    }
+}
+
+fn validate_geox_key(key: &str) -> Result<(), ServiceError> {
+    let normalized = normalize_key(key);
+    if normalized.is_empty()
+        || normalized == "<<"
+        || normalized.len() > MAX_GEOX_KEY_BYTES
+        || !normalized
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Err(reject(GEOX_URL_INVALID))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_nested_json(
+    value: &serde_json::Value,
+    forbidden: fn(&str) -> bool,
+) -> Result<(), ServiceError> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if forbidden(&normalize_key(key)) {
+                    return Err(reject(DISALLOWED_KEY));
+                }
+                validate_nested_json(child, forbidden)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_nested_json(item, forbidden)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_dns_json(value: &serde_json::Value) -> Result<(), ServiceError> {
+    let Some(map) = value.as_object() else {
+        return Err(reject(INVALID_CONTROL_VALUE));
+    };
+    for (key, child) in map {
+        if is_dns_forbidden_key(&normalize_key(key)) {
+            return Err(reject(DISALLOWED_KEY));
+        }
+        validate_nested_json(child, is_dns_forbidden_key)?;
+    }
+    Ok(())
+}
+
+fn validate_tun_json(value: &serde_json::Value) -> Result<(), ServiceError> {
+    let Some(map) = value.as_object() else {
+        return Err(reject(INVALID_CONTROL_VALUE));
+    };
+    for (key, child) in map {
+        if is_tun_forbidden_key(&normalize_key(key)) {
+            return Err(reject(DISALLOWED_KEY));
+        }
+        validate_nested_json(child, is_tun_forbidden_key)?;
+    }
+    Ok(())
+}
+
+fn validate_geox_json(value: &serde_json::Value) -> Result<(), ServiceError> {
+    let Some(map) = value.as_object() else {
+        return Err(reject(GEOX_URL_INVALID));
+    };
+    for (key, child) in map {
+        validate_geox_key(key)?;
+        let Some(url) = child.as_str() else {
+            return Err(reject(GEOX_URL_INVALID));
+        };
+        validate_geox_entry_url(url)?;
+    }
+    Ok(())
+}
+
+fn validate_nested_flow(
+    value: &FlowValue,
+    forbidden: fn(&str) -> bool,
+) -> Result<(), ServiceError> {
+    match value {
+        FlowValue::Map(map) => {
+            for (key, child) in map {
+                if forbidden(&normalize_key(key)) {
+                    return Err(reject(DISALLOWED_KEY));
+                }
+                validate_nested_flow(child, forbidden)?;
+            }
+        }
+        FlowValue::Seq(items) => {
+            for item in items {
+                validate_nested_flow(item, forbidden)?;
+            }
+        }
+        FlowValue::Plain(_) | FlowValue::Quoted(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_geox_flow(value: &FlowValue) -> Result<(), ServiceError> {
+    let FlowValue::Map(map) = value else {
+        return Err(reject(GEOX_URL_INVALID));
+    };
+    for (key, child) in map {
+        validate_geox_key(key)?;
+        match child {
+            FlowValue::Plain(url) | FlowValue::Quoted(url) => validate_geox_entry_url(url)?,
+            _ => return Err(reject(GEOX_URL_INVALID)),
+        }
+    }
+    Ok(())
+}
+
+fn validate_nested_yaml_block(
+    block: &[YamlLine<'_>],
+    forbidden: fn(&str) -> bool,
+) -> Result<(), ServiceError> {
+    for line in block {
+        if line.blank_or_comment {
+            continue;
+        }
+        let trimmed = &line.content[line.indent..];
+        let trimmed = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+        let Ok((key, rest_raw)) = parse_mapping_entry(trimmed) else {
+            continue;
+        };
+        if forbidden(&normalize_key(&key)) {
+            return Err(reject(DISALLOWED_KEY));
+        }
+        let rest = clean_inline_scalar(rest_raw);
+        if rest.starts_with('{') || rest.starts_with('[') {
+            let flow = parse_flow_value(rest)?;
+            validate_nested_flow(&flow, forbidden)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_structured_section_yaml(
+    section: &str,
+    inline: &str,
+    block: &[YamlLine<'_>],
+) -> Result<(), ServiceError> {
+    let has_block = has_meaningful_lines(block);
+    if section == "geox-url" {
+        if !inline.is_empty() {
+            if has_block {
+                return Err(reject(GEOX_URL_INVALID));
+            }
+            let flow = parse_flow_value(inline)?;
+            return validate_geox_flow(&flow);
+        }
+        if !has_block {
+            return Ok(());
+        }
+        let mut base: Option<usize> = None;
+        for line in block {
+            if line.blank_or_comment {
+                continue;
+            }
+            let expected = *base.get_or_insert(line.indent);
+            if line.indent != expected {
+                return Err(reject(GEOX_URL_INVALID));
+            }
+            let (key, rest_raw) = parse_mapping_entry(&line.content[line.indent..])?;
+            validate_geox_key(&key)?;
+            let scalar = parse_scalar(clean_inline_scalar(rest_raw))?;
+            let url = scalar_as_string(&scalar).map_err(|_| reject(GEOX_URL_INVALID))?;
+            validate_geox_entry_url(&url)?;
+        }
+        return Ok(());
+    }
+    let forbidden: fn(&str) -> bool = if section == "dns" {
+        is_dns_forbidden_key
+    } else {
+        is_tun_forbidden_key
+    };
+    if !inline.is_empty() {
+        if !inline.starts_with('{') {
+            return Err(reject(INVALID_CONTROL_VALUE));
+        }
+        if has_block {
+            return Err(reject(INVALID_CONTROL_VALUE));
+        }
+        let flow = parse_flow_value(inline)?;
+        let FlowValue::Map(_) = flow else {
+            return Err(reject(INVALID_CONTROL_VALUE));
+        };
+        return validate_nested_flow(&flow, forbidden);
+    }
+    if !has_block {
+        return Ok(());
+    }
+    validate_nested_yaml_block(block, forbidden)
+}
+
 fn is_forbidden_top_level(key: &str) -> bool {
     let normalized = normalize_key(key);
     normalized == "<<"
@@ -128,12 +375,15 @@ fn controlled_key(key: &str) -> Option<&'static str> {
 // is also valid YAML).
 // ---------------------------------------------------------------------------
 
-fn sanitize_json_if_valid(yaml: &str) -> Option<Result<String, ServiceError>> {
+fn sanitize_json_if_valid(
+    yaml: &str,
+    owner_is_admin: bool,
+) -> Option<Result<String, ServiceError>> {
     let value = match serde_json::from_str::<serde_json::Value>(yaml) {
         Ok(value) => value,
         Err(_) => return None,
     };
-    Some(sanitize_json(value))
+    Some(sanitize_json(value, owner_is_admin))
 }
 
 fn check_json_depth(value: &serde_json::Value, depth: usize) -> Result<(), ServiceError> {
@@ -177,7 +427,7 @@ impl JsonControlled {
     }
 }
 
-fn sanitize_json(value: serde_json::Value) -> Result<String, ServiceError> {
+fn sanitize_json(value: serde_json::Value, owner_is_admin: bool) -> Result<String, ServiceError> {
     check_json_depth(&value, 0)?;
     let serde_json::Value::Object(mut root) = value else {
         return Err(reject(ROOT_NOT_MAPPING));
@@ -199,18 +449,36 @@ fn sanitize_json(value: serde_json::Value) -> Result<String, ServiceError> {
             controlled.insert(canonical, parsed);
             continue;
         }
-        if normalized == "rule-providers" || normalized == "proxy-providers" {
-            let section = if normalized == "rule-providers" {
-                "rule-providers"
-            } else {
-                "proxy-providers"
-            };
-            let mut section_value = root.remove(&key).unwrap_or(serde_json::Value::Null);
-            sanitize_provider_section_json(section, &mut section_value)?;
-            root.insert(section.to_owned(), section_value);
+        match normalized.as_str() {
+            "rule-providers" | "proxy-providers" => {
+                let section = if normalized == "rule-providers" {
+                    "rule-providers"
+                } else {
+                    "proxy-providers"
+                };
+                let mut section_value = root.remove(&key).unwrap_or(serde_json::Value::Null);
+                sanitize_provider_section_json(section, &mut section_value)?;
+                root.insert(section.to_owned(), section_value);
+            }
+            "dns" => {
+                if let Some(section) = root.get(&key) {
+                    validate_dns_json(section)?;
+                }
+            }
+            "tun" => {
+                if let Some(section) = root.get(&key) {
+                    validate_tun_json(section)?;
+                }
+            }
+            "geox-url" => {
+                if let Some(section) = root.get(&key) {
+                    validate_geox_json(section)?;
+                }
+            }
+            _ => {}
         }
     }
-    validate_network_pair_json(&controlled)?;
+    validate_network_pair_json(&controlled, owner_is_admin)?;
     for (key, value) in controlled {
         root.insert(key.to_owned(), value.into_json());
     }
@@ -265,6 +533,7 @@ fn validate_controlled_json(
 
 fn validate_network_pair_json(
     controlled: &BTreeMap<&'static str, JsonControlled>,
+    owner_is_admin: bool,
 ) -> Result<(), ServiceError> {
     let allow_lan = match controlled.get("allow-lan") {
         Some(JsonControlled::Bool(flag)) => Some(*flag),
@@ -274,6 +543,9 @@ fn validate_network_pair_json(
         Some(JsonControlled::BindAddress(value)) => Some(*value),
         _ => None,
     };
+    if !owner_is_admin && (allow_lan == Some(true) || bind_address == Some("*")) {
+        return Err(reject(PUBLIC_LAN_FORBIDDEN));
+    }
     validate_network_pair(allow_lan, bind_address)
 }
 
@@ -642,7 +914,7 @@ fn validate_top_level_value(inline: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
-fn sanitize_yaml(yaml: &str) -> Result<String, ServiceError> {
+fn sanitize_yaml(yaml: &str, owner_is_admin: bool) -> Result<String, ServiceError> {
     let lines = prepare_yaml_lines(yaml)?;
     let mut seen = BTreeSet::new();
     let mut output: Vec<String> = Vec::new();
@@ -691,6 +963,14 @@ fn sanitize_yaml(yaml: &str) -> Result<String, ServiceError> {
                 sanitize_provider_section_yaml(section, inline, block, &key)?;
             output.extend(section_lines);
             changed |= section_changed;
+        } else if matches!(normalized.as_str(), "dns" | "tun" | "geox-url") {
+            let inline = clean_inline_scalar(rest_raw);
+            validate_structured_section_yaml(&normalized, inline, block)?;
+            output.extend(
+                lines[index..block_end]
+                    .iter()
+                    .map(|entry| entry.content.to_owned()),
+            );
         } else {
             let inline = clean_inline_scalar(rest_raw);
             validate_top_level_value(inline)?;
@@ -705,7 +985,7 @@ fn sanitize_yaml(yaml: &str) -> Result<String, ServiceError> {
     if !saw_top_level {
         return Err(reject(ROOT_NOT_MAPPING));
     }
-    validate_network_pair_yaml(&controlled)?;
+    validate_network_pair_yaml(&controlled, owner_is_admin)?;
     if !changed {
         return Ok(yaml.to_owned());
     }
@@ -761,6 +1041,7 @@ fn validate_controlled_yaml(
 
 fn validate_network_pair_yaml(
     controlled: &BTreeMap<&'static str, YamlControlled>,
+    owner_is_admin: bool,
 ) -> Result<(), ServiceError> {
     let allow_lan = match controlled.get("allow-lan") {
         Some(YamlControlled::Bool(flag)) => Some(*flag),
@@ -770,6 +1051,9 @@ fn validate_network_pair_yaml(
         Some(YamlControlled::BindAddress(value)) => Some(*value),
         _ => None,
     };
+    if !owner_is_admin && (allow_lan == Some(true) || bind_address == Some("*")) {
+        return Err(reject(PUBLIC_LAN_FORBIDDEN));
+    }
     validate_network_pair(allow_lan, bind_address)
 }
 

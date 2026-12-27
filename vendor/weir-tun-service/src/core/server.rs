@@ -907,6 +907,47 @@ fn create_ipc_router() -> Result<Router> {
             })
             .await
         })
+        .delete(IpcCommand::ReclaimClash.as_ref(), |ctx| async move {
+            trace!("Received ReclaimClash command");
+            let (_request, owner) = match authenticate_request::<AuthenticatedRequest<()>>(&ctx) {
+                ControlFlow::Continue(authenticated) => authenticated,
+                ControlFlow::Break(response) => return response,
+            };
+            run_owner_mutation(async move {
+                let handler_deadline = Instant::now() + IPC_HANDLER_TIMEOUT;
+                let active = match require_active_owner(&owner).await {
+                    Ok(active) => active,
+                    Err(error) => return service_error(error),
+                };
+                if let Err(error) = clear_proxy_with_direct_compensation().await {
+                    return service_error(error);
+                }
+                let kill_by = sigkill_deadline(handler_deadline, STOP_RESERVE);
+                if let Err(error) = CORE_MANAGER.lock().await.stop_core_by(kill_by).await {
+                    return service_unavailable(format!(
+                        "Failed to reclaim and stop core: {error}"
+                    ));
+                }
+                if let Err(error) = persist_owner_core_stopped(&owner).await {
+                    set_core_lifecycle_state(ServiceLifecycleState::Fatal);
+                    return service_unavailable(format!(
+                        "Failed to persist reclaimed owner stopped state: {error}"
+                    ));
+                }
+                if let Err(error) = clear_active_owner().await {
+                    set_core_lifecycle_state(ServiceLifecycleState::Fatal);
+                    return service_unavailable(format!(
+                        "Failed to clear reclaimed active owner: {error}"
+                    ));
+                }
+                info!(
+                    generation = active.generation,
+                    "Owner reclaimed the active core without a local session proof"
+                );
+                ok_empty("Core reclaimed and stopped successfully")
+            })
+            .await
+        })
         .put(IpcCommand::StageRuntime.as_ref(), |ctx| async move {
             trace!("Received StageRuntime command");
             let (request, owner) = match authenticate_request::<AuthenticatedSessionRequest<RuntimeBundle>>(&ctx) {
@@ -1234,6 +1275,18 @@ mod owner_lifecycle_tests {
     use crate::{OwnerIdentity, OwnerSessionProof, ProxyApplyOutcome};
     use serial_test::serial;
 
+    #[test]
+    fn reclaim_route_is_registered_for_explicit_owner_recovery() -> anyhow::Result<()> {
+        let router = super::create_ipc_router()?;
+        assert!(
+            router
+                .find_handler_and_params(&http::Method::DELETE, "/clash/reclaim")
+                .is_some(),
+            "explicit owner reclaim route must be available when tun-session.json is lost"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial]
     async fn invalid_protocol_is_rejected_before_waiting_for_mutation_admission()
@@ -1349,6 +1402,7 @@ mod owner_lifecycle_tests {
             key: uid.to_string(),
             identity: OwnerIdentity::Unix { uid, gid: 20 },
             app_data_root: std::env::temp_dir(),
+            is_admin: false,
         }
     }
 

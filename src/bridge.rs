@@ -16,6 +16,7 @@ const FAST_COMMAND_QUEUE: usize = 64;
 const SLOW_COMMAND_QUEUE: usize = 16;
 const SNAPSHOT_FAILURE_LIMIT: u32 = 4;
 const SLOW_FAILURE_LIMIT: u32 = 8;
+const HIDDEN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(2);
 const RESPAWN_BACKOFF: Duration = Duration::from_secs(2);
 const RESPAWN_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const UI_TOKEN_ENV: &str = "WEIR_UI_TOKEN";
@@ -382,6 +383,39 @@ impl BridgeCommand {
     }
 }
 
+fn command_op_and_report(command: &BridgeCommand) -> Option<(&'static str, bool)> {
+    match command {
+        BridgeCommand::SelectProxy { .. } => Some(("select_proxy", true)),
+        BridgeCommand::SubscriptionRefresh(_) => Some(("subscription_refresh", true)),
+        BridgeCommand::SubscriptionDelete(_) => Some(("subscription_delete", true)),
+        BridgeCommand::SubscriptionSetSchedule { .. } => Some(("subscription_set_auto", true)),
+        BridgeCommand::SubscriptionEdit { .. } => Some(("subscription_edit", true)),
+        BridgeCommand::SubscriptionSelect(_) => Some(("subscription_select", true)),
+        BridgeCommand::SubscriptionAdd { .. } => Some(("subscription_add", true)),
+        BridgeCommand::SubscriptionImportYaml { .. } => Some(("subscription_import_yaml", true)),
+        BridgeCommand::LocalNodesImport { .. } => Some(("local_nodes_import", true)),
+        BridgeCommand::SetMode(_) => Some(("set_mode", true)),
+        BridgeCommand::SetSystemProxy(_) => Some(("set_system_proxy", true)),
+        BridgeCommand::SetCoreEnabled(_) => Some(("set_core_enabled", true)),
+        BridgeCommand::SetTunEnabled(_) => Some(("set_tun_enabled", true)),
+        BridgeCommand::InstallTunService => Some(("install_tun_service", true)),
+        BridgeCommand::UninstallTunService => Some(("uninstall_tun_service", true)),
+        BridgeCommand::UpdateTunService => Some(("update_tun_service", true)),
+        BridgeCommand::SetPreferredMixedPort { .. } => Some(("set_preferred_mixed_port", true)),
+        BridgeCommand::SetAppWhitelist { .. } => Some(("set_app_whitelist", true)),
+        BridgeCommand::TestDelays(_) => Some(("test_delays", true)),
+        _ => None,
+    }
+}
+
+fn offline_action_message() -> String {
+    weir_contract::weir_text!(
+        "后台核心离线，操作未执行，请稍后重试",
+        "The background core is offline; the action was not applied. Please retry."
+    )
+    .to_string()
+}
+
 #[derive(Clone, Debug)]
 pub enum BridgeEvent {
     Snapshot(Box<SupervisorSnapshot>),
@@ -443,8 +477,9 @@ impl BridgeHandle {
         });
     }
 
-    /// Pauses/resumes the 5 Hz snapshot poller. While hidden the bridge thread parks
-    /// on a condvar so the UI process performs zero polling work (0 Hz).
+    /// Pauses the 5 Hz UI snapshot poller while hidden. The bridge still wakes
+    /// on a low-frequency timer to supervise the L1 daemon independently of
+    /// window visibility.
     pub fn set_visible(&self, visible: bool) {
         let (lock, cv) = &*self.visible;
         if let Ok(mut guard) = lock.lock() {
@@ -456,39 +491,33 @@ impl BridgeHandle {
     }
 }
 
-pub(crate) fn os_thread_id() -> u32 {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentThreadId() -> u32;
-        }
-        GetCurrentThreadId()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        0
-    }
-}
-
-fn wait_until_visible(visible: &Arc<(Mutex<bool>, Condvar)>) {
+fn wait_for_visibility(visible: &Arc<(Mutex<bool>, Condvar)>, hidden_wait: Duration) -> bool {
     let (lock, cv) = &**visible;
     let mut guard = match lock.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    if !*guard {
-        tracing::info!(
-            target: "weir::bridge",
-            tid = os_thread_id(),
-            "snapshot poller parked (window hidden, 0 Hz)"
-        );
+    if *guard {
+        return true;
     }
-    while !*guard {
-        guard = match cv.wait(guard) {
-            Ok(guard) => guard,
+    let deadline = Instant::now() + hidden_wait;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, timeout) = match cv.wait_timeout(guard, deadline.saturating_duration_since(now))
+        {
+            Ok(result) => result,
             Err(poisoned) => poisoned.into_inner(),
         };
+        guard = next;
+        if *guard {
+            return true;
+        }
+        if timeout.timed_out() {
+            return false;
+        }
     }
 }
 
@@ -621,7 +650,7 @@ fn run_bridge_command(
             "select_proxy",
             json!({ "group": group, "name": name }),
             4_000,
-            false,
+            true,
         ),
         BridgeCommand::TestDelays(names) => ("test_delays", json!({ "names": names }), 4_000, true),
         BridgeCommand::CloseConnection(id) => {
@@ -656,7 +685,7 @@ fn run_bridge_command(
             ("subscription_select", json!({ "id": id }), 30_000, true)
         }
         BridgeCommand::SubscriptionRefresh(id) => {
-            ("subscription_refresh", json!({ "id": id }), 4_000, false)
+            ("subscription_refresh", json!({ "id": id }), 4_000, true)
         }
         BridgeCommand::SubscriptionDelete(id) => {
             ("subscription_delete", json!({ "id": id }), 30_000, true)
@@ -665,13 +694,13 @@ fn run_bridge_command(
             "subscription_set_auto",
             json!({ "id": id, "auto_update": hours > 0, "auto_interval_hours": hours }),
             4_000,
-            false,
+            true,
         ),
         BridgeCommand::SubscriptionEdit { id, remark, url } => (
             "subscription_edit",
             json!({ "id": id, "remark": remark, "url": url }),
             8_000,
-            false,
+            true,
         ),
         BridgeCommand::SetAppWhitelist {
             enabled,
@@ -912,6 +941,13 @@ pub fn spawn_bridge() -> BridgeHandle {
                                 target: "weir::bridge",
                                 "dropping queued bridge command while supervisor is offline"
                             );
+                            if let Some((op, true)) = command_op_and_report(&command) {
+                                let _ = slow_event_tx.try_send(BridgeEvent::ActionResult {
+                                    op,
+                                    ok: false,
+                                    message: offline_action_message(),
+                                });
+                            }
                             continue;
                         };
                         let seq = slow_shared.next_seq();
@@ -949,9 +985,147 @@ pub fn spawn_bridge() -> BridgeHandle {
                 if handle_shell_quit(&paths) {
                     return;
                 }
-                wait_until_visible(&thread_visible);
+                let visible = wait_for_visibility(&thread_visible, HIDDEN_WATCHDOG_INTERVAL);
                 if handle_shell_quit(&paths) {
                     return;
+                }
+                if !visible {
+                    if control.is_none() {
+                        control = read_fresh_control(
+                            &paths,
+                            rejected_control.as_ref(),
+                            expected_exe.as_deref(),
+                        );
+                        if control.is_some() {
+                            rejected_control = None;
+                        }
+                    }
+                    if control.is_none()
+                        && !shell_quit_pending(&paths)
+                        && Instant::now() >= next_spawn
+                    {
+                        let known_port = trusted_control_port(&paths, expected_exe.as_deref())
+                            .filter(|port| control_port_accepts(*port));
+                        if known_port.is_some() {
+                            let _ = reload_ui_token(&paths, &mut ui_token);
+                            next_spawn = Instant::now() + respawn_backoff;
+                            respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
+                        } else {
+                            next_spawn = Instant::now() + respawn_backoff;
+                            respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
+                            if spawn_supervisor(&ui_token) {
+                                tracing::info!(
+                                    target: "weir::bridge",
+                                    "hidden watchdog spawned detached Weir supervisor"
+                                );
+                            }
+                        }
+                        control = read_fresh_control(
+                            &paths,
+                            rejected_control.as_ref(),
+                            expected_exe.as_deref(),
+                        );
+                        if control.is_some() {
+                            rejected_control = None;
+                        }
+                    }
+                    if let Some(info) = control.as_ref() {
+                        seq = seq.wrapping_add(1);
+                        let outcome = call_ui(
+                            info,
+                            &mut ui_token,
+                            &paths,
+                            expected_exe.as_deref(),
+                            seq,
+                            "status",
+                            json!({}),
+                            Duration::from_millis(450),
+                        );
+                        match outcome {
+                            Ok(response) if response.ok => {
+                                consecutive_failures = 0;
+                                slow_failures = 0;
+                                rejected_control = None;
+                                offline_announced = false;
+                                respawn_backoff = RESPAWN_BACKOFF;
+                                last_error.clear();
+                            }
+                            Ok(response) => {
+                                let code = response
+                                    .error
+                                    .as_ref()
+                                    .map(|error| error.code.clone())
+                                    .unwrap_or_default();
+                                if code == "UNAUTHORIZED" {
+                                    let _ = reload_ui_token(&paths, &mut ui_token);
+                                    control = None;
+                                    rejected_control = None;
+                                    consecutive_failures = 0;
+                                } else {
+                                    consecutive_failures += 1;
+                                    last_error = response
+                                        .error
+                                        .map(|error| error.message)
+                                        .unwrap_or_else(|| "status rejected".to_string());
+                                }
+                            }
+                            Err(err) if err.starts_with(CONTROL_VERIFY_ERROR_PREFIX) => {
+                                control = None;
+                                rejected_control = None;
+                                consecutive_failures = 0;
+                                last_error = err;
+                            }
+                            Err(err) => {
+                                consecutive_failures += 1;
+                                last_error = err;
+                            }
+                        }
+                    }
+                    if consecutive_failures >= SNAPSHOT_FAILURE_LIMIT {
+                        let action = loss_recovery_action(
+                            crate::runtime::shell_exit_requested(),
+                            quit_marker_present(&paths),
+                            SNAPSHOT_FAILURE_LIMIT,
+                            Instant::now() >= next_spawn,
+                        );
+                        consecutive_failures = 0;
+                        slow_failures = 0;
+                        rejected_control = control.take().map(|info| (info.port, info.token));
+                        match action {
+                            LossRecovery::QuitNow => {
+                                if handle_shell_quit(&paths) {
+                                    return;
+                                }
+                            }
+                            LossRecovery::RespawnNow => {
+                                next_spawn = Instant::now() + respawn_backoff;
+                                respawn_backoff = (respawn_backoff * 2).min(RESPAWN_BACKOFF_MAX);
+                                let live_port =
+                                    trusted_control_port(&paths, expected_exe.as_deref())
+                                        .filter(|port| control_port_accepts(*port));
+                                if live_port.is_some() {
+                                    let _ = reload_ui_token(&paths, &mut ui_token);
+                                } else if spawn_supervisor(&ui_token) {
+                                    tracing::info!(
+                                        target: "weir::bridge",
+                                        "hidden watchdog respawned detached Weir supervisor"
+                                    );
+                                }
+                                control = read_fresh_control(
+                                    &paths,
+                                    rejected_control.as_ref(),
+                                    expected_exe.as_deref(),
+                                );
+                                if control.is_some() {
+                                    rejected_control = None;
+                                }
+                            }
+                            LossRecovery::Wait | LossRecovery::WaitBackoff => {}
+                        }
+                    }
+                    shared.publish_control(control.as_ref());
+                    std::thread::sleep(BRIDGE_INTERVAL);
+                    continue;
                 }
                 // Commands are fire-and-forget from the UI thread; the next
                 // snapshot reflects the supervisor's authoritative state.
@@ -996,6 +1170,15 @@ pub fn spawn_bridge() -> BridgeHandle {
                             target: "weir::bridge",
                             "dropping command while supervisor is offline"
                         );
+                        if port_request_seq.is_none()
+                            && let Some((op, true)) = command_op_and_report(&command)
+                        {
+                            let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                                op,
+                                ok: false,
+                                message: offline_action_message(),
+                            });
+                        }
                         if let Some(request_seq) = port_request_seq {
                             let message = if handshake_blocked {
                                 weir_contract::weir_text!(
@@ -1069,7 +1252,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                             "select_proxy",
                             json!({ "group": group, "name": name }),
                             4_000,
-                            false,
+                            true,
                         ),
                         BridgeCommand::TestDelays(names) => (
                             "test_delays",
@@ -1129,7 +1312,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                             "subscription_refresh",
                             json!({ "id": id }),
                             4_000,
-                            false,
+                            true,
                         ),
                         BridgeCommand::SubscriptionDelete(id) => (
                             "subscription_delete",
@@ -1141,13 +1324,13 @@ pub fn spawn_bridge() -> BridgeHandle {
                             "subscription_set_auto",
                             json!({ "id": id, "auto_update": hours > 0, "auto_interval_hours": hours }),
                             4_000,
-                            false,
+                            true,
                         ),
                         BridgeCommand::SubscriptionEdit { id, remark, url } => (
                             "subscription_edit",
                             json!({ "id": id, "remark": remark, "url": url }),
                             8_000,
-                            false,
+                            true,
                         ),
                         BridgeCommand::SetAppWhitelist {
                             enabled,
@@ -1640,6 +1823,31 @@ mod tests {
     }
 
     #[test]
+    fn subscription_and_proxy_actions_report_failures() {
+        for command in [
+            BridgeCommand::SelectProxy {
+                group: "Proxy".into(),
+                name: "node".into(),
+            },
+            BridgeCommand::SubscriptionRefresh("sub-1".into()),
+            BridgeCommand::SubscriptionDelete("sub-1".into()),
+            BridgeCommand::SubscriptionSetSchedule {
+                id: "sub-1".into(),
+                hours: 24,
+            },
+            BridgeCommand::SubscriptionEdit {
+                id: "sub-1".into(),
+                remark: Some("remark".into()),
+                url: None,
+            },
+        ] {
+            let (_, report) = command_op_and_report(&command)
+                .unwrap_or_else(|| panic!("{command:?} must report failures"));
+            assert!(report, "{command:?} must deliver a failure receipt");
+        }
+    }
+
+    #[test]
     fn intentional_quit_wins_over_unexpected_loss_respawn() {
         // Pipe signal and/or marker always mean quit, even at max failures.
         assert_eq!(
@@ -1666,31 +1874,32 @@ mod tests {
     }
 
     #[test]
-    fn visibility_gate_parks_the_bridge_until_the_window_is_visible() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn hidden_bridge_wakes_for_low_frequency_watchdog_and_visible_wakes_immediately() {
         let visible = Arc::new((Mutex::new(false), Condvar::new()));
-        let resumed = Arc::new(AtomicBool::new(false));
-        let thread_visible = visible.clone();
-        let thread_resumed = resumed.clone();
-        let handle = std::thread::spawn(move || {
-            wait_until_visible(&thread_visible);
-            thread_resumed.store(true, Ordering::SeqCst);
-        });
-        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
         assert!(
-            !resumed.load(Ordering::SeqCst),
-            "bridge thread must stay parked while hidden"
+            !wait_for_visibility(&visible, Duration::from_millis(40)),
+            "hidden bridge must wake on the watchdog cadence instead of parking forever"
         );
+        assert!(
+            started.elapsed() >= Duration::from_millis(25),
+            "hidden watchdog wait must stay low-frequency"
+        );
+
+        let thread_visible = visible.clone();
+        let resumed = std::thread::spawn(move || {
+            wait_for_visibility(&thread_visible, Duration::from_secs(5))
+        });
+        std::thread::sleep(Duration::from_millis(20));
         {
             let (lock, cv) = &*visible;
             let mut guard = lock.lock().unwrap();
             *guard = true;
             cv.notify_all();
         }
-        handle.join().expect("bridge visibility thread");
         assert!(
-            resumed.load(Ordering::SeqCst),
-            "bridge thread must resume immediately when visible"
+            resumed.join().expect("bridge visibility thread"),
+            "visible transition must wake the watchdog wait immediately"
         );
     }
 

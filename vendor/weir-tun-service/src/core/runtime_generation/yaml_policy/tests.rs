@@ -1,8 +1,18 @@
 use super::*;
 use crate::ServiceErrorCode;
 
-fn assert_rejected(yaml: &str) -> String {
-    match sanitize_runtime_config(yaml) {
+fn assert_accepted_as(yaml: &str, owner_is_admin: bool) -> String {
+    match sanitize_runtime_config(yaml, owner_is_admin) {
+        Ok(sanitized) => sanitized,
+        Err(error) => panic!(
+            "valid runtime configuration must be accepted by the config safety gate ({:?})",
+            error.code
+        ),
+    }
+}
+
+fn assert_rejected_as(yaml: &str, owner_is_admin: bool) -> String {
+    match sanitize_runtime_config(yaml, owner_is_admin) {
         Ok(_) => panic!("unsafe runtime configuration must be rejected"),
         Err(error) => {
             assert_eq!(
@@ -16,13 +26,11 @@ fn assert_rejected(yaml: &str) -> String {
 }
 
 fn assert_accepted(yaml: &str) -> String {
-    match sanitize_runtime_config(yaml) {
-        Ok(sanitized) => sanitized,
-        Err(error) => panic!(
-            "valid runtime configuration must be accepted by the config safety gate ({:?})",
-            error.code
-        ),
-    }
+    assert_accepted_as(yaml, false)
+}
+
+fn assert_rejected(yaml: &str) -> String {
+    assert_rejected_as(yaml, false)
 }
 
 fn single_provider_config(section: &str, provider: serde_json::Value) -> String {
@@ -151,18 +159,97 @@ fn valid_json_tun_style_config_is_accepted() {
 }
 
 #[test]
-fn valid_allow_lan_opt_in_pair_is_accepted() {
+fn valid_allow_lan_opt_in_pair_is_accepted_for_administrator_owner_only() {
     let yaml =
         "mode: rule\nallow-lan: true\nbind-address: \"*\"\nexternal-controller: 127.0.0.1:9090\n";
-    let sanitized = assert_accepted(yaml);
+    let sanitized = assert_accepted_as(yaml, true);
     assert!(
         sanitized.contains("allow-lan: true"),
-        "explicit client allow-lan opt-in with wildcard bind stays consistent"
+        "explicit administrator allow-lan opt-in with wildcard bind stays consistent"
     );
     assert!(
         sanitized.contains("bind-address: \"*\""),
         "wildcard bind must be re-emitted as a quoted scalar"
     );
+    for rejected in [
+        "mode: rule\nallow-lan: true\nbind-address: \"*\"\n",
+        "mode: rule\nallow-lan: true\n",
+        "mode: rule\nbind-address: \"*\"\n",
+    ] {
+        let message = assert_rejected_as(rejected, false);
+        assert!(
+            message.contains("control-plane"),
+            "non-administrator owner must reject LAN exposure: {message}"
+        );
+    }
+}
+
+#[test]
+fn dns_listen_is_rejected_recursively_for_json_and_yaml() {
+    for fixture in [
+        "mode: rule\ndns:\n  enable: true\n  listen: 0.0.0.0:53\n",
+        "mode: rule\ndns: {enable: true, listen: 127.0.0.1:53}\n",
+        "mode: rule\ndns:\n  nested:\n    Listen: 0.0.0.0:53\n",
+        "{\"mode\":\"rule\",\"dns\":{\"enable\":true,\"listen\":\"0.0.0.0:53\"}}",
+        "{\"mode\":\"rule\",\"dns\":{\"nested\":{\"LISTEN\":\"127.0.0.1:53\"}}}",
+    ] {
+        let message = assert_rejected(fixture);
+        assert!(
+            message.contains("control-plane"),
+            "dns.listen must use the sanitized control-plane error: {message}"
+        );
+    }
+}
+
+#[test]
+fn geox_url_requires_public_https_urls() {
+    for url in [
+        "http://cdn.example.test/geoip.dat",
+        "https://127.0.0.1/geoip.dat",
+        "https://10.0.0.1/geoip.dat",
+        "https://192.168.1.10/geoip.dat",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://[::1]/geoip.dat",
+        "https://[fe80::1]/geoip.dat",
+        "file:///C:/geoip.dat",
+        "not-a-url",
+    ] {
+        for fixture in [
+            format!("mode: rule\ngeox-url:\n  geoip: \"{url}\"\n"),
+            format!("mode: rule\ngeox-url: {{geoip: \"{url}\"}}\n"),
+            serde_json::json!({"mode": "rule", "geox-url": {"geoip": url}}).to_string(),
+        ] {
+            let message = assert_rejected(&fixture);
+            assert!(
+                message.contains("geox-url") || message.contains("control-plane"),
+                "non-public HTTPS geox-url must be rejected: {message}"
+            );
+        }
+    }
+    let valid = assert_accepted(
+        "mode: rule\ngeox-url:\n  geoip: https://cdn.example.test/geoip.dat\n  geosite: https://cdn.example.test/geosite.dat\n",
+    );
+    assert!(valid.contains("cdn.example.test"));
+}
+
+#[test]
+fn dangerous_nested_tun_keys_are_rejected() {
+    for fixture in [
+        "mode: rule\ntun:\n  enable: true\n  script: /tmp/evil\n",
+        "mode: rule\ntun:\n  enable: true\n  hooks:\n    post-up: evil\n",
+        "mode: rule\ntun: {enable: true, external-controller: 0.0.0.0:9090}\n",
+        "{\"mode\":\"rule\",\"tun\":{\"enable\":true,\"exec\":\"evil\"}}",
+        "{\"mode\":\"rule\",\"tun\":{\"nested\":{\"tun-service-path\":\"evil\"}}}",
+    ] {
+        let message = assert_rejected(fixture);
+        assert!(
+            message.contains("control-plane"),
+            "dangerous nested tun key must use the sanitized control-plane error: {message}"
+        );
+    }
+    let valid =
+        assert_accepted("mode: rule\ntun:\n  enable: true\n  device: Weir\n  stack: system\n");
+    assert!(valid.contains("device: Weir"));
 }
 
 #[test]

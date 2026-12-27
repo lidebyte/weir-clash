@@ -288,9 +288,31 @@ fn fetch_status(port: u16, token: &str) -> Option<TrayStatus> {
     serde_json::from_value::<TrayStatus>(response.data).ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayLoopMode {
+    Full,
+    MessagePumpOnly,
+}
+
+fn tray_loop_mode(tray_available: bool) -> TrayLoopMode {
+    if tray_available {
+        TrayLoopMode::Full
+    } else {
+        TrayLoopMode::MessagePumpOnly
+    }
+}
+
 fn run_tray(port: u16, token: String) {
     let paths = RuntimePaths::new(resolve_home());
     let quit_marker = paths.run.join(SHELL_QUIT_MARKER);
+    #[cfg(target_os = "windows")]
+    let _session_window = {
+        let window = install_session_end_window();
+        if window.is_none() {
+            log_line("[tray] session-end hidden window unavailable\n");
+        }
+        window
+    };
     let menu = Menu::new();
     let open_item = MenuItem::with_id(OPEN_ID, weir_text!("打开 Weir", "Open Weir"), true, None);
     let sysproxy_item = CheckMenuItem::with_id(
@@ -333,21 +355,29 @@ fn run_tray(port: u16, token: String) {
                 "[tray] registered pid={} thread=weir-tray\n",
                 std::process::id()
             ));
-            tray
+            Some(tray)
         }
         Err(err) => {
             let line = format!("[tray] tray icon unavailable: {err}\n");
             log_line(&line);
-            return;
+            None
         }
     };
-    #[cfg(target_os = "windows")]
-    let _session_window = {
-        let window = install_session_end_window();
-        if window.is_none() {
-            log_line("[tray] session-end hidden window unavailable\n");
+    let Some(tray) = tray else {
+        if matches!(tray_loop_mode(false), TrayLoopMode::MessagePumpOnly) {
+            #[cfg(target_os = "windows")]
+            {
+                // The session-end window lives on this thread; keep pumping Win32
+                // messages even when the tray icon could not be created.
+                while !quit_marker.exists() {
+                    pump_messages(500);
+                    if quit_marker.exists() {
+                        break;
+                    }
+                }
+            }
         }
-        window
+        return;
     };
 
     let open_id = MenuId::new(OPEN_ID);
@@ -559,7 +589,9 @@ fn session_end_cleanup() {
             );
         },
         || {
-            if crate::tun::read_session(&paths).is_some() {
+            let service_active = crate::tun::query_service_status(&paths)
+                .is_ok_and(|status| status.is_active || status.core_pid.is_some());
+            if crate::tun::read_session(&paths).is_some() || service_active {
                 let _ = crate::tun::stop_clash_with_timeout(&paths, Duration::from_millis(900));
             }
         },
@@ -977,6 +1009,16 @@ mod tests {
             tun_enabled: tun,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tray_failure_keeps_session_end_message_pump_alive() {
+        assert_eq!(tray_loop_mode(true), TrayLoopMode::Full);
+        assert_eq!(
+            tray_loop_mode(false),
+            TrayLoopMode::MessagePumpOnly,
+            "session-end window must keep a message pump even without a tray icon"
+        );
     }
 
     #[test]

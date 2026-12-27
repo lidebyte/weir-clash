@@ -317,6 +317,7 @@ mod tests {
                 uid: unsafe { platform_lib::geteuid() }.wrapping_add(1),
                 gid: unsafe { platform_lib::getegid() },
             },
+            is_admin: false,
         };
         assert!(open_runtime_asset(&owner, Some(&root), source.to_str().unwrap()).is_ok());
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o604))?;
@@ -365,6 +366,7 @@ mod tests {
                 uid: unsafe { platform_lib::geteuid() },
                 gid: unsafe { platform_lib::getegid() },
             },
+            is_admin: false,
         };
         let validated = validate_source(&owner, None, source.to_str().unwrap())?;
         let mut opened = open_runtime_asset(&owner, None, source.to_str().unwrap())?;

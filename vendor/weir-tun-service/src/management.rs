@@ -204,6 +204,96 @@ fn validate_elevation_layout(installer: &Path, core_only: bool) -> Result<()> {
 }
 
 #[cfg(any(feature = "client", test))]
+fn validate_elevation_arguments(arguments: &[OsString]) -> Result<()> {
+    const ALLOWED_FLAGS: &[&str] = &[
+        "--install-service",
+        "--install-core",
+        "--sha256",
+        "--ensure-service",
+    ];
+    for argument in arguments {
+        let text = argument
+            .to_str()
+            .context("elevated installer argument is not valid Unicode")?;
+        anyhow::ensure!(
+            !text.is_empty()
+                && text.len() <= 4096
+                && !text
+                    .chars()
+                    .any(|ch| ch == '\0' || ch == '\n' || ch == '\r' || ch.is_control()),
+            "elevated installer argument contains unsupported characters"
+        );
+        if text.starts_with("--") {
+            anyhow::ensure!(
+                ALLOWED_FLAGS.contains(&text),
+                "elevated installer argument {text} is not allowlisted"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct LockedElevationFile {
+    _file: std::fs::File,
+    _digest: String,
+}
+
+#[cfg(windows)]
+impl LockedElevationFile {
+    fn open(installer: &Path, require_service: bool) -> Result<Self> {
+        use std::io::Read as _;
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        anyhow::ensure!(
+            installer.is_absolute(),
+            "installer executable path is not absolute: {installer:?}"
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(installer)
+            .with_context(|| format!("failed to lock installer executable {installer:?}"))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("failed to inspect locked installer {installer:?}"))?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "installer executable is not an ordinary file: {installer:?}"
+        );
+        if require_service {
+            let service = installer
+                .with_file_name(format!("weir-tun-service{}", std::env::consts::EXE_SUFFIX));
+            let service_metadata = std::fs::symlink_metadata(&service)
+                .with_context(|| format!("failed to inspect bundled service binary {service:?}"))?;
+            anyhow::ensure!(
+                service_metadata.file_type().is_file()
+                    && !service_metadata.file_type().is_symlink(),
+                "bundled service binary is not an ordinary file: {service:?}"
+            );
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("failed to read locked installer {installer:?}"))?;
+        anyhow::ensure!(
+            !bytes.is_empty(),
+            "locked installer executable is empty: {installer:?}"
+        );
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Self {
+            _file: file,
+            _digest: digest,
+        })
+    }
+}
+
+#[cfg(any(feature = "client", test))]
 impl PreparedCores {
     fn new(cores: &[CoreSource], core_only: bool) -> Result<Self> {
         let staging = Staging::new()?;
@@ -445,6 +535,11 @@ fn elevate(installer: &Path, arguments: &[OsString], _prompt: &str) -> Result<()
             WindowsAndMessaging::SW_HIDE,
         },
     };
+    validate_elevation_arguments(arguments)?;
+    let require_service = arguments
+        .iter()
+        .any(|argument| argument == "--install-service");
+    let locked = LockedElevationFile::open(installer, require_service)?;
     let wide = |value: &OsStr| value.encode_wide().chain([0]).collect::<Vec<_>>();
     let command_line = arguments
         .iter()
@@ -470,7 +565,9 @@ fn elevate(installer: &Path, arguments: &[OsString], _prompt: &str) -> Result<()
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         )
     };
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+    let launched = unsafe { ShellExecuteExW(&mut info) };
+    drop(locked);
+    if launched == 0 {
         return Err(std::io::Error::last_os_error())
             .context("failed to elevate the service installer");
     }
@@ -677,5 +774,67 @@ mod tests {
         ));
         assert!(validate_elevation_layout(&relative, true).is_err());
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_elevation_file_blocks_replacement_and_requires_services() -> Result<()> {
+        let staged = Staging::new()?;
+        let installer = staged.0.join(format!(
+            "weir-tun-service-install{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        let service = staged
+            .0
+            .join(format!("weir-tun-service{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&installer, b"locked-installer")?;
+        assert!(
+            LockedElevationFile::open(&installer, true).is_err(),
+            "a missing sibling service must be rejected while locking the installer"
+        );
+        std::fs::write(&service, b"service")?;
+        let locked = LockedElevationFile::open(&installer, true)?;
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&installer)
+                .is_err(),
+            "locked installer must reject write sharing"
+        );
+        assert!(
+            std::fs::rename(&installer, staged.0.join("renamed.exe")).is_err(),
+            "locked installer must reject rename/delete"
+        );
+        drop(locked);
+        assert!(
+            std::fs::rename(&installer, staged.0.join("renamed.exe")).is_ok(),
+            "dropping the locked installer must release the file"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn elevation_argument_whitelist_rejects_unknown_switches() {
+        let accepted = vec![
+            OsString::from("--install-service"),
+            OsString::from("--install-core"),
+            OsString::from("weir-mihomo.exe"),
+            OsString::from("--sha256"),
+            OsString::from("00".repeat(32)),
+        ];
+        assert!(validate_elevation_arguments(&accepted).is_ok());
+        for rejected in [
+            vec![
+                OsString::from("--install-service"),
+                OsString::from("--evil"),
+            ],
+            vec![OsString::from("--install-service\n")],
+            vec![OsString::from("--prepare-install")],
+        ] {
+            assert!(
+                validate_elevation_arguments(&rejected).is_err(),
+                "unexpected elevation argument must be rejected: {rejected:?}"
+            );
+        }
     }
 }

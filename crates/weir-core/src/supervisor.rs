@@ -29,7 +29,9 @@ use crate::config_pipeline::{
 use crate::data_plane::{DataPlaneCollector, DataPlaneQuery};
 use crate::delay_test::{DelayProbe, DelayTestRunner};
 use crate::mihomo_api;
-use crate::subscription::{CleanOutcome, FetchedSubscription, PendingJob, SubscriptionManager};
+use crate::subscription::{
+    CleanOutcome, DeletePlan, FetchedSubscription, PendingJob, SubscriptionManager,
+};
 use crate::sysproxy_guard;
 use crate::takeover::{PauseTakeoverMemory, TakeoverMode};
 use crate::tun::{self, TunError};
@@ -198,9 +200,11 @@ enum ProfileJob {
         id: String,
         yaml: String,
     },
-    DeleteFallback {
+    DeleteCommit {
         id: String,
         yaml: String,
+        plan: DeletePlan,
+        tun_was_enabled: bool,
     },
 }
 
@@ -219,7 +223,7 @@ enum TunJobKind {
 
 enum WorkerEvent {
     ProfilePrepared {
-        job: ProfileJob,
+        job: Box<ProfileJob>,
         result: Result<PreparedConfig, ConfigIssueSnapshot>,
     },
     ConfigPrepared {
@@ -785,6 +789,7 @@ struct MixedPortSelection {
     preferred: Option<u16>,
     fallback: bool,
     conflict: Option<u16>,
+    legacy_port: Option<u16>,
 }
 
 fn mixed_port_bindable(port: u16, api_port: u16) -> bool {
@@ -817,6 +822,7 @@ where
                 preferred: Some(port),
                 fallback: false,
                 conflict: None,
+                legacy_port: None,
             });
         }
         let fallback = match scan_mixed_port_fallback_with(api_port, &mut bindable) {
@@ -828,6 +834,7 @@ where
             preferred: Some(port),
             fallback: true,
             conflict: Some(port),
+            legacy_port: None,
         });
     }
     if bindable(DEFAULT_MIXED_PORT, api_port) {
@@ -836,6 +843,7 @@ where
             preferred: None,
             fallback: false,
             conflict: None,
+            legacy_port: None,
         });
     }
     let fallback = match scan_mixed_port_fallback_with(api_port, &mut bindable) {
@@ -847,6 +855,7 @@ where
         preferred: None,
         fallback: true,
         conflict: None,
+        legacy_port: None,
     })
 }
 
@@ -946,6 +955,10 @@ fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
+fn write_override_backup_file(path: &Path, raw: &str) -> std::io::Result<()> {
+    weir_contract::write_bytes_atomic(path, raw.as_bytes())
+}
+
 fn remove_control_file_if_owned(path: &Path, pid: u32, token: &str) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return false;
@@ -1005,6 +1018,7 @@ impl Supervisor {
         let scm = tun::scm_state();
         let tun_alignment = tun::probe_alignment(scm.installed, scm.running);
         let initial_mixed_port = port_selection.port;
+        let legacy_mixed_port = port_selection.legacy_port;
         let mut sup = Self {
             paths,
             runtime,
@@ -1096,9 +1110,10 @@ impl Supervisor {
 
         // Dead-man self-heal: a previous abnormal exit may have left the OS
         // pointing at a dead loopback port. Reconcile before touching anything.
-        match sysproxy_guard::reconcile_startup(
+        match sysproxy_guard::reconcile_startup_for_migration(
             &sup.paths.sysproxy_receipt,
             sup.effective_mixed_port(),
+            legacy_mixed_port,
         ) {
             Ok(outcome) if outcome.restored => {
                 sup.sysproxy_recovered = true;
@@ -1126,10 +1141,35 @@ impl Supervisor {
                 sanitize_text(&tun_alignment.detail)
             ));
         }
+        let session_present = tun::read_session(&sup.paths).is_some();
+        if scm.installed
+            && scm.running
+            && !session_present
+            && let Ok(status) = tun::query_service_status(&sup.paths)
+            && status.is_active
+        {
+            sup.log(
+                "TUN service core is active without local tun-session.json; attempting safe owner reclaim",
+            );
+            match tun::reclaim_clash_session(&sup.paths, Duration::from_secs(8)) {
+                Ok(()) => {
+                    sup.log("reclaimed orphan TUN core without local session proof");
+                    sup.flush_dns_cache_best_effort("orphan TUN reclaim");
+                }
+                Err(err) => sup.log(format!(
+                    "safe reclaim of orphan TUN core failed: {} ({})",
+                    sanitize_text(&err.message),
+                    err.code
+                )),
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            sup.clear_tun_runtime_state();
+        }
         let mut adopted_tun_core = false;
         if scm.installed
             && scm.running
             && adopt_tun_core
+            && session_present
             && let Ok(status) = tun::query_service_status(&sup.paths)
             && status.is_active
             && status.desired_core_should_be_running
@@ -1175,8 +1215,13 @@ impl Supervisor {
         // service-hosted TUN core, verify/write the effective config locally
         // without a redundant PUT /configs (the running core already has it).
         let _ = sup.revalidate_config_with_mode(true, !adopted_tun_core);
-        if sup.tun_enabled {
-            sup.sync_tun_runtime_best_effort();
+        if sup.tun_enabled
+            && let Err(err) = sup.sync_tun_runtime_result()
+        {
+            sup.log(format!(
+                "bootstrap TUN runtime sync failed: {}",
+                sanitize_text(&err.message)
+            ));
         }
         if !sup.paths.effective_config.exists() {
             let cfg = sup.pipeline_config(false);
@@ -1266,7 +1311,6 @@ impl Supervisor {
         }
 
         if sup.mode == "global" {
-            sup.sync_global_selector_for_stage("bootstrap");
             sup.persist_mode("global");
         }
 
@@ -1719,6 +1763,9 @@ impl Supervisor {
                 if !(self.core_running && self.healthy) {
                     return RpcResponse::err(id, "CORE_OFFLINE", "core is not healthy");
                 }
+                let previous_mode = self.mode.clone();
+                let previous_effective_bytes = fs::read(&self.paths.effective_config).ok();
+                let previous_last_good_bytes = fs::read(&self.paths.last_good_config).ok();
                 let mut global_target = None;
                 if mode == "global" {
                     match self.bind_global_selector() {
@@ -1732,6 +1779,37 @@ impl Supervisor {
                     &json!({ "mode": mode }),
                 ) {
                     Ok(()) => {
+                        if let Err(err) = self.sync_persisted_mode_file(mode) {
+                            let _ = mihomo_api::patch_configs(
+                                self.runtime.api_port,
+                                &self.runtime.secret,
+                                &json!({ "mode": previous_mode }),
+                            );
+                            return RpcResponse::err(
+                                id,
+                                "INTERNAL",
+                                format!("cannot persist mode to composed configs: {err}"),
+                            );
+                        }
+                        if self.tun_enabled
+                            && self.tun_active_owner
+                            && let Err(err) = self.sync_tun_runtime_result()
+                        {
+                            let _ = mihomo_api::patch_configs(
+                                self.runtime.api_port,
+                                &self.runtime.secret,
+                                &json!({ "mode": previous_mode }),
+                            );
+                            Self::restore_config_file(
+                                &self.paths.effective_config,
+                                previous_effective_bytes.as_deref(),
+                            );
+                            Self::restore_config_file(
+                                &self.paths.last_good_config,
+                                previous_last_good_bytes.as_deref(),
+                            );
+                            return RpcResponse::err(id, "CORE_API", sanitize_text(&err.message));
+                        }
                         self.mode = mode.to_string();
                         self.persist_mode(mode);
                         self.bump_revision();
@@ -2135,65 +2213,95 @@ impl Supervisor {
                         "another profile apply is running",
                     );
                 }
-                match self.subscriptions.delete(entry_id) {
-                    Ok(Some(yaml)) if !yaml.trim().is_empty() => {
-                        self.spawn_profile_worker(
-                            ProfileJob::DeleteFallback {
-                                id: entry_id.to_string(),
-                                yaml: yaml.clone(),
-                            },
-                            yaml,
-                        );
-                        self.log(format!(
-                            "subscription deleted id={entry_id}; fallback preflight started"
-                        ));
-                        RpcResponse::ok(
-                            id,
-                            json!({ "accepted": true, "pending": true, "revision": self.revision }),
-                        )
+                self.subscriptions.cancel_pending_for(entry_id);
+                let plan = match self.subscriptions.plan_delete(entry_id) {
+                    Ok(plan) => plan,
+                    Err(err) => return RpcResponse::err(id, "NOT_FOUND", sanitize_text(&err)),
+                };
+                if !plan.was_active() {
+                    match self.subscriptions.commit_delete(plan) {
+                        Ok(_) => {
+                            self.bump_revision();
+                            self.log(format!("subscription deleted id={entry_id}"));
+                            return RpcResponse::ok(id, self.snapshot_value());
+                        }
+                        Err(err) => {
+                            self.subscriptions.note_error(err.clone());
+                            return RpcResponse::err(id, "INTERNAL", sanitize_text(&err));
+                        }
                     }
-                    Ok(Some(_)) => {
-                        if self.tun_enabled {
-                            match self.set_tun_enabled(false) {
-                                Ok(()) => {
-                                    self.clear_tun_runtime_state();
-                                    self.bump_revision();
-                                    self.log(format!(
-                                        "subscription deleted id={entry_id}; TUN disabled before onboarding"
-                                    ));
-                                    return RpcResponse::ok(id, self.snapshot_value());
-                                }
-                                Err(err) => {
-                                    self.tun_last_error = err.message.clone();
-                                    self.log(format!(
-                                        "TUN disable after last subscription delete failed: {} ({})",
-                                        sanitize_text(&err.message),
-                                        err.code
-                                    ));
-                                    return RpcResponse::err(
-                                        id,
-                                        err.code,
-                                        sanitize_text(&err.message),
-                                    );
-                                }
-                            }
+                }
+                let tun_was_enabled = self.tun_enabled;
+                if tun_was_enabled {
+                    match self.set_tun_enabled(false) {
+                        Ok(()) => {
+                            self.log(format!(
+                                "subscription delete transaction disabled TUN id={entry_id}"
+                            ));
+                        }
+                        Err(err) => {
+                            self.tun_last_error = err.message.clone();
+                            self.log(format!(
+                                "TUN disable before subscription delete failed: {} ({})",
+                                sanitize_text(&err.message),
+                                err.code
+                            ));
+                            return RpcResponse::err(id, err.code, sanitize_text(&err.message));
+                        }
+                    }
+                }
+                if let Some(yaml) = plan.next_yaml().map(str::to_string) {
+                    if yaml.trim().is_empty() {
+                        self.subscriptions.note_error(
+                            "fallback profile is empty; subscription was kept".to_string(),
+                        );
+                        return RpcResponse::err(
+                            id,
+                            "CONFIG_REJECTED",
+                            "fallback profile is empty; subscription was kept",
+                        );
+                    }
+                    self.spawn_profile_worker(
+                        ProfileJob::DeleteCommit {
+                            id: entry_id.to_string(),
+                            yaml: yaml.clone(),
+                            plan,
+                            tun_was_enabled,
+                        },
+                        yaml,
+                    );
+                    self.log(format!(
+                        "subscription delete prepared id={entry_id}; fallback preflight started"
+                    ));
+                    return RpcResponse::ok(
+                        id,
+                        json!({ "accepted": true, "pending": true, "revision": self.revision }),
+                    );
+                }
+                match self.subscriptions.commit_delete(plan) {
+                    Ok(_) => {
+                        self.clear_tun_runtime_state();
+                        if !tun_was_enabled {
+                            self.config.verified = true;
+                            self.config.error = None;
                         }
                         self.bump_revision();
-                        self.log(format!(
-                            "subscription deleted id={entry_id}; reconciling config in background"
-                        ));
                         self.spawn_active_config_worker(ConfigJobKind::AfterDelete);
+                        self.log(format!(
+                            "subscription deleted id={entry_id}; TUN stopped before commit; reconciling config"
+                        ));
                         RpcResponse::ok(
                             id,
                             json!({ "accepted": true, "pending": true, "revision": self.revision }),
                         )
                     }
-                    Ok(None) => {
-                        self.bump_revision();
-                        self.log(format!("subscription deleted id={entry_id}"));
-                        RpcResponse::ok(id, self.snapshot_value())
+                    Err(err) => {
+                        self.subscriptions.note_error(err.clone());
+                        if tun_was_enabled {
+                            let _ = self.set_tun_enabled(true);
+                        }
+                        RpcResponse::err(id, "INTERNAL", sanitize_text(&err))
                     }
-                    Err(err) => RpcResponse::err(id, "NOT_FOUND", sanitize_text(&err)),
                 }
             }
             "subscription_set_auto" => {
@@ -3048,24 +3156,76 @@ impl Supervisor {
         // Rotate override.json.bak before the atomic replace so every applied
         // patch can be rolled back with `weir override rollback`.
         let backup_path = crate::override_store::backup_path(&self.paths);
-        let _ = weir_contract::write_bytes_atomic(&backup_path, current_raw.as_bytes());
+        if let Err(err) = write_override_backup_file(&backup_path, &current_raw) {
+            return RpcResponse::err(
+                id,
+                "INTERNAL",
+                format!("cannot back up override.json; patch aborted: {err}"),
+            );
+        }
+        let previous_effective_bytes = fs::read(&self.paths.effective_config).ok();
+        let previous_last_good_bytes = fs::read(&self.paths.last_good_config).ok();
         if let Err(err) =
             weir_contract::write_bytes_atomic(&self.paths.override_json, candidate_text.as_bytes())
         {
             return RpcResponse::err(id, "INTERNAL", format!("cannot replace override: {err}"));
         }
-        self.revalidate_config(true, true);
-        if !self.config.verified {
-            let failure = self.config.error.clone();
-            let _ = weir_contract::write_bytes_atomic(
-                &self.paths.override_json,
-                current_raw.as_bytes(),
+        let revalidate_result = self.revalidate_config_with_mode(true, true);
+        if revalidate_result.is_err() || !self.config.verified {
+            let failure = self
+                .config
+                .error
+                .clone()
+                .unwrap_or_else(|| ConfigIssueSnapshot {
+                    file: "override.json".to_string(),
+                    line: 1,
+                    column: 1,
+                    summary: format!(
+                        "override patch rejected: {}",
+                        revalidate_result
+                            .as_ref()
+                            .err()
+                            .map(|err| sanitize_text(&err.message))
+                            .unwrap_or_else(|| "hot reload rejected".to_string())
+                    ),
+                    detail:
+                        "override patch did not verify; previous override and config were restored"
+                            .to_string(),
+                });
+            if let Err(restore_err) =
+                weir_contract::write_bytes_atomic(&self.paths.override_json, current_raw.as_bytes())
+            {
+                self.log(format!(
+                    "override.json rollback failed: {}",
+                    sanitize_text(&restore_err.to_string())
+                ));
+                return RpcResponse::err(
+                    id,
+                    "INTERNAL",
+                    format!("cannot restore override.json after failed patch: {restore_err}"),
+                );
+            }
+            let rollback_result = self.revalidate_config_with_mode(true, true);
+            if let Err(err) = rollback_result {
+                self.log(format!(
+                    "rollback revalidation failed: {}",
+                    sanitize_text(&err.message)
+                ));
+            }
+            Self::restore_config_file(
+                &self.paths.effective_config,
+                previous_effective_bytes.as_deref(),
             );
-            self.revalidate_config(true, true);
-            let message = failure
-                .as_ref()
-                .map(|issue| sanitize_text(&issue.summary))
-                .unwrap_or_else(|| "hot reload rejected; previous override restored".to_string());
+            Self::restore_config_file(
+                &self.paths.last_good_config,
+                previous_last_good_bytes.as_deref(),
+            );
+            self.config.checked_at = now();
+            self.config.seq = self.config.seq.saturating_add(1);
+            self.config.verified = false;
+            self.config.error = Some(failure.clone());
+            self.bump_revision();
+            let message = sanitize_text(&failure.summary);
             return RpcResponse::err_data(
                 id,
                 "CONFIG_REJECTED",
@@ -3077,7 +3237,7 @@ impl Supervisor {
                     "applied": false,
                     "diff": diff,
                     "preflight": preflight,
-                    "issue": failure.as_ref().map(issue_json),
+                    "issue": Some(issue_json(&failure)),
                     "revision": self.revision,
                 }),
             );
@@ -3334,7 +3494,12 @@ impl Supervisor {
                             previous_effective,
                             sanitize_text(&err.message)
                         ));
-                        self.sync_tun_runtime_best_effort();
+                        if let Err(resync) = self.sync_tun_runtime_result() {
+                            self.log(format!(
+                                "TUN runtime resync after rollback failed: {}",
+                                sanitize_text(&resync.message)
+                            ));
+                        }
                         return Err(err);
                     }
                 } else if port_changed && was_running {
@@ -3344,8 +3509,24 @@ impl Supervisor {
                     ));
                     self.restart_normal_core();
                 }
-                if self.tun_enabled && self.tun_active_owner && !port_changed {
-                    self.sync_tun_runtime_best_effort();
+                if self.tun_enabled
+                    && self.tun_active_owner
+                    && !port_changed
+                    && let Err(err) = self.sync_tun_runtime_result()
+                {
+                    Self::restore_config_file(
+                        &self.paths.effective_config,
+                        previous_effective_bytes.as_deref(),
+                    );
+                    Self::restore_config_file(
+                        &self.paths.last_good_config,
+                        previous_last_good_bytes.as_deref(),
+                    );
+                    self.log(format!(
+                        "TUN runtime sync failed after config reload; restored effective config: {}",
+                        sanitize_text(&err.message)
+                    ));
+                    return Err(err);
                 }
                 self.bump_revision();
                 if self.delay_runner.cancel_active() {
@@ -3355,6 +3536,7 @@ impl Supervisor {
                     "config verified in {} ms (hot_reloaded={})",
                     self.config.duration_ms, hot_reloaded
                 ));
+                self.sync_global_selector_for_stage("config reload");
                 Ok(())
             }
         }
@@ -3396,10 +3578,42 @@ impl Supervisor {
         }
     }
 
+    fn mark_tun_sync_failure(&mut self, err: &TunError) {
+        self.tun_last_error = err.message.clone();
+        self.config.checked_at = now();
+        self.config.duration_ms = 1;
+        self.config.seq = self.config.seq.saturating_add(1);
+        self.config.verified = false;
+        let detail = sanitize_text(&err.message);
+        let summary = format!(
+            weir_text!(
+                "TUN 运行时配置同步失败：{}",
+                "TUN runtime configuration sync failed: {}"
+            ),
+            detail
+        );
+        self.config.error = Some(ConfigIssueSnapshot {
+            file: "effective_config".to_string(),
+            line: 1,
+            column: 1,
+            summary,
+            detail,
+        });
+        self.bump_revision();
+    }
+
     /// Re-stages the effective config into weir_tun_service and loads the
     /// resulting generation into the live service-hosted core. Returns an
     /// error when staging or the core config reload fails.
     fn sync_tun_runtime_result(&mut self) -> Result<(), TunError> {
+        let result = self.sync_tun_runtime_inner();
+        if let Err(err) = &result {
+            self.mark_tun_sync_failure(err);
+        }
+        result
+    }
+
+    fn sync_tun_runtime_inner(&mut self) -> Result<(), TunError> {
         let yaml = fs::read_to_string(&self.paths.effective_config).map_err(|err| {
             let message = format!("cannot read effective config for TUN staging: {err}");
             self.tun_last_error = message.clone();
@@ -3454,9 +3668,15 @@ impl Supervisor {
         }
     }
 
-    fn sync_tun_runtime_best_effort(&mut self) {
-        if let Err(err) = self.sync_tun_runtime_result() {
-            self.log(format!("TUN runtime staging failed: {}", err.message));
+    fn restore_config_file(path: &Path, bytes: Option<&[u8]>) {
+        match bytes {
+            Some(bytes) => {
+                let _ = weir_contract::write_bytes_atomic(path, bytes);
+                let _ = crate::tun::protect_private_file(path);
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 
@@ -3625,8 +3845,31 @@ impl Supervisor {
         }
     }
 
+    fn sync_persisted_mode_file(&self, mode: &str) -> Result<(), String> {
+        if !self.paths.effective_config.exists() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(&self.paths.effective_config)
+            .map_err(|err| format!("cannot read effective config: {err}"))?;
+        let mut value: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("effective config is not valid JSON: {err}"))?;
+        let Some(object) = value.as_object_mut() else {
+            return Err("effective config root is not an object".to_string());
+        };
+        object.insert("mode".to_string(), Value::String(mode.to_string()));
+        let text = serde_json::to_string_pretty(&value)
+            .map_err(|err| format!("cannot serialize effective config: {err}"))?;
+        write_private_bytes_atomic(&self.paths.effective_config, text.as_bytes())
+            .map_err(|err| format!("cannot write effective config: {err}"))?;
+        write_private_bytes_atomic(&self.paths.last_good_config, text.as_bytes())
+            .map_err(|err| format!("cannot write last-good config: {err}"))?;
+        let _ = crate::tun::protect_private_file(&self.paths.effective_config);
+        let _ = crate::tun::protect_private_file(&self.paths.last_good_config);
+        Ok(())
+    }
+
     fn sync_global_selector_for_stage(&mut self, stage: &str) {
-        if self.mode != "global" {
+        if self.mode != "global" || !(self.core_running && self.healthy) {
             return;
         }
         match self.bind_global_selector() {
@@ -3659,9 +3902,6 @@ impl Supervisor {
                     "normal core resumed slot={} probe_ms={}",
                     slot, info.probe_ms
                 ));
-                if self.mode == "global" {
-                    self.sync_global_selector_for_stage("normal core resume");
-                }
             }
             Err(failure) => {
                 self.log(format!(
@@ -3778,7 +4018,9 @@ impl Supervisor {
             Ok(outcome) => self.log(format!("session end system proxy: {}", outcome.detail)),
             Err(err) => self.log(format!("session end system proxy restore failed: {err}")),
         }
-        if self.tun_enabled || tun::read_session(&self.paths).is_some() {
+        let service_active = tun::query_service_status(&self.paths)
+            .is_ok_and(|status| status.is_active || status.core_pid.is_some());
+        if self.tun_enabled || tun::read_session(&self.paths).is_some() || service_active {
             match tun::stop_clash_with_timeout(&self.paths, Duration::from_millis(850)) {
                 Ok(()) => self.log("session end TUN stopped and desired state cleared"),
                 Err(err) => self.log(format!(
@@ -4187,9 +4429,6 @@ impl Supervisor {
                     "tun enabled via weir_tun_service version={} probe_ms={}",
                     info.version, info.probe_ms
                 ));
-                if self.mode == "global" {
-                    self.sync_global_selector_for_stage("TUN core start");
-                }
                 Ok(())
             }
             Err(failure) => {
@@ -4589,6 +4828,7 @@ impl Supervisor {
         self.core_restart_attempts = 0;
         self.next_core_restart_at = None;
         self.core_watchdog_failed = false;
+        self.sync_global_selector_for_stage("core healthy");
     }
 
     fn update_manifest_slot(&mut self, slot: &str, healthy: bool, info: &ProbeInfo) {
@@ -4763,7 +5003,7 @@ impl Supervisor {
             match self.worker_rx.try_recv() {
                 Ok(WorkerEvent::ProfilePrepared { job, result }) => {
                     self.profile_apply_inflight = false;
-                    self.finish_profile_job(job, result);
+                    self.finish_profile_job(*job, result);
                 }
                 Ok(WorkerEvent::ConfigPrepared { kind, result }) => {
                     self.config_apply_inflight = false;
@@ -4796,7 +5036,7 @@ impl Supervisor {
             .spawn(move || {
                 let result = prepare_profile_text_result(&paths, &slot_bin, &yaml, &cfg);
                 let _ = tx.send(WorkerEvent::ProfilePrepared {
-                    job: worker_job,
+                    job: Box::new(worker_job),
                     result,
                 });
             });
@@ -4864,12 +5104,24 @@ impl Supervisor {
                     sanitize_text(&err)
                 ));
             }
-            ProfileJob::DeleteFallback { id, .. } => {
+            ProfileJob::DeleteCommit {
+                id,
+                plan,
+                tun_was_enabled,
+                ..
+            } => {
                 self.subscriptions.note_error(err.clone());
                 self.log(format!(
-                    "subscription delete fallback failed id={id}: {}",
+                    "subscription delete fallback failed id={id}: {}; store preserved",
                     sanitize_text(&err)
                 ));
+                if tun_was_enabled && let Err(restore) = self.set_tun_enabled(true) {
+                    self.log(format!(
+                        "TUN re-enable after failed subscription delete rollback failed: {}",
+                        sanitize_text(&restore.message)
+                    ));
+                }
+                let _ = plan;
             }
         }
     }
@@ -4939,12 +5191,11 @@ impl Supervisor {
             ProfileJob::LocalImport { cleaned, .. } | ProfileJob::LocalNodes { cleaned, .. } => {
                 cleaned.yaml.clone()
             }
-            ProfileJob::Select { yaml, .. } | ProfileJob::DeleteFallback { yaml, .. } => {
-                yaml.clone()
-            }
+            ProfileJob::Select { yaml, .. } | ProfileJob::DeleteCommit { yaml, .. } => yaml.clone(),
         };
         let profile_path = self.paths.profile_yaml.clone();
         let previous = fs::read(&profile_path).ok();
+        let previous_effective_bytes = fs::read(&self.paths.effective_config).ok();
         let previous_last_good = fs::read(&self.paths.last_good_config).ok();
         let stage_profile = |bytes: &[u8], message: &str| -> Result<(), String> {
             if let Err(err) = write_private_bytes_atomic(&profile_path, bytes) {
@@ -5028,6 +5279,38 @@ impl Supervisor {
                 self.config.verified = true;
                 self.config.error = None;
                 self.config.last_good_at = now();
+                if self.tun_enabled
+                    && self.tun_active_owner
+                    && let Err(err) = self.sync_tun_runtime_result()
+                {
+                    Self::restore_config_file(&profile_path, previous.as_deref());
+                    let _ = crate::tun::protect_private_file(&profile_path);
+                    Self::restore_config_file(
+                        &self.paths.effective_config,
+                        previous_effective_bytes.as_deref(),
+                    );
+                    Self::restore_config_file(
+                        &self.paths.last_good_config,
+                        previous_last_good.as_deref(),
+                    );
+                    let restored_profile_stamp = file_stamp(&profile_path);
+                    self.last_profile_hash =
+                        fs::read(&profile_path).ok().map(|bytes| hash_bytes(&bytes));
+                    self.last_profile_stamp = if self.last_profile_hash.is_some() {
+                        restored_profile_stamp
+                    } else {
+                        None
+                    };
+                    let message = format!(
+                        weir_text!(
+                            "TUN 运行时同步失败：{}；已恢复上一份可用配置",
+                            "TUN runtime sync failed: {}; the previous profile was restored"
+                        ),
+                        sanitize_text(&err.message)
+                    );
+                    self.fail_profile_job(job, message);
+                    return;
+                }
                 self.bump_revision();
                 if self.delay_runner.cancel_active() {
                     self.log("active delay test cancelled after config reload");
@@ -5036,9 +5319,7 @@ impl Supervisor {
                     "config verified in {} ms (hot_reloaded={})",
                     self.config.duration_ms, outcome.hot_reloaded
                 ));
-                if self.tun_enabled && self.tun_active_owner {
-                    self.sync_tun_runtime_best_effort();
-                }
+                self.sync_global_selector_for_stage("config reload");
                 self.complete_profile_job(job);
                 if empty_before && !self.core_paused && !self.tun_enabled && !self.core_running {
                     self.standby_core_pending_at =
@@ -5170,9 +5451,20 @@ impl Supervisor {
                 self.bump_revision();
                 self.log(format!("subscription switched id={id}"));
             }
-            ProfileJob::DeleteFallback { id, .. } => {
+            ProfileJob::DeleteCommit { id, plan, .. } => {
+                if let Err(err) = self.subscriptions.commit_delete(plan) {
+                    self.subscriptions
+                        .note_error(format!("cannot persist subscription delete: {err}"));
+                    self.log(format!(
+                        "subscription delete commit failed id={id} error={}",
+                        sanitize_text(&err)
+                    ));
+                    return;
+                }
                 self.bump_revision();
-                self.log(format!("subscription deleted id={id}"));
+                self.log(format!(
+                    "subscription deleted id={id} after fallback commit"
+                ));
             }
         }
     }
@@ -5226,6 +5518,8 @@ impl Supervisor {
                 self.config.error = Some(issue);
             }
             Ok(prepared) => {
+                let previous_effective_bytes = fs::read(&self.paths.effective_config).ok();
+                let previous_last_good_bytes = fs::read(&self.paths.last_good_config).ok();
                 let cfg = self.pipeline_config(self.core_running && self.healthy);
                 let outcome = commit_composed_config(&self.paths, &prepared.text, &cfg);
                 self.config.checked_at = now();
@@ -5263,9 +5557,25 @@ impl Supervisor {
                             "{label}: {} ms (hot_reloaded={})",
                             self.config.duration_ms, outcome.hot_reloaded
                         ));
-                        if self.tun_enabled && self.tun_active_owner {
-                            self.sync_tun_runtime_best_effort();
+                        if self.tun_enabled
+                            && self.tun_active_owner
+                            && let Err(err) = self.sync_tun_runtime_result()
+                        {
+                            Self::restore_config_file(
+                                &self.paths.effective_config,
+                                previous_effective_bytes.as_deref(),
+                            );
+                            Self::restore_config_file(
+                                &self.paths.last_good_config,
+                                previous_last_good_bytes.as_deref(),
+                            );
+                            self.log(format!(
+                                "TUN runtime sync failed after background config reload; restored effective config: {}",
+                                sanitize_text(&err.message)
+                            ));
+                            return;
                         }
+                        self.sync_global_selector_for_stage("background config reload");
                     }
                 }
             }
@@ -5583,9 +5893,6 @@ impl Supervisor {
                 self.mark_healthy(&slot, &info);
                 self.update_manifest_slot(&slot, true, &info);
                 self.bump_revision();
-                if self.mode == "global" {
-                    self.sync_global_selector_for_stage("watchdog restart");
-                }
                 record_trajectory_event(
                     "watchdog_switch",
                     &format!("watchdog restart succeeded slot={slot}"),
@@ -5966,6 +6273,7 @@ fn load_or_create_runtime_with_selection(
                     preferred: requested,
                     fallback: conflict.is_some(),
                     conflict,
+                    legacy_port: None,
                 },
             ));
         }
@@ -5982,6 +6290,10 @@ fn load_or_create_runtime_with_selection(
         _ => pick_free_port()?,
     };
     let selection = select_mixed_port(requested, api_port)?;
+    let legacy_mixed_port = existing
+        .as_ref()
+        .map(|cfg| cfg.mixed_port)
+        .filter(|port| *port != selection.port);
     let secret = match existing.as_ref() {
         Some(cfg) => cfg.secret.clone(),
         None => random_secret_hex()?,
@@ -5992,7 +6304,13 @@ fn load_or_create_runtime_with_selection(
         secret,
     };
     save_runtime_config(paths, &cfg)?;
-    Ok((cfg, selection))
+    Ok((
+        cfg,
+        MixedPortSelection {
+            legacy_port: legacy_mixed_port,
+            ..selection
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -8108,6 +8426,20 @@ mod tests {
     }
 
     #[test]
+    fn override_backup_write_failure_returns_error_for_patch_abort() {
+        let home = unique_test_home("override-backup-fail");
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().unwrap();
+        let backup = crate::override_store::backup_path(&paths);
+        fs::create_dir_all(&backup).unwrap();
+        assert!(
+            write_override_backup_file(&backup, "{}").is_err(),
+            "a backup write failure must abort config_patch before replacing override.json"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn legacy_random_port_63990_migrates_to_default_17890_on_bootstrap() {
         let home = unique_test_home("legacy-port-migration");
         let paths = RuntimePaths::new(&home);
@@ -8128,9 +8460,122 @@ mod tests {
         assert_eq!(selection.preferred, None);
         assert!(!selection.fallback);
         assert_eq!(selection.conflict, None);
+        assert_eq!(
+            selection.legacy_port,
+            Some(63990),
+            "legacy mixed_port must stay available for owned sysproxy receipt matching"
+        );
         let persisted: RuntimeConfig =
             serde_json::from_slice(&fs::read(&paths.runtime_file).unwrap()).unwrap();
         assert_eq!(persisted.mixed_port, 17890);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tun_active_profile_apply_rolls_back_when_staging_fails() {
+        let (api_port, stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("tun-profile-stage-failure");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        sup.tun_enabled = true;
+        sup.tun_active_owner = true;
+        let previous_profile = b"proxies:\n  - { name: safe, type: trojan, server: safe.example.test, port: 443, password: p }\n";
+        let previous_effective = b"{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"]}";
+        let previous_last_good =
+            b"{\"mixed-port\":53670,\"rules\":[\"MATCH,DIRECT\"],\"last_good\":true}";
+        fs::write(&sup.paths.profile_yaml, previous_profile).unwrap();
+        fs::write(&sup.paths.effective_config, previous_effective).unwrap();
+        fs::write(&sup.paths.last_good_config, previous_last_good).unwrap();
+        sup.tun_runtime_hook = Some(Box::new(|_path, _yaml, _port| {
+            Err("simulated TUN staged reload failure".to_string())
+        }));
+        let raw = "proxies:\n  - { name: Tokyo-01, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned = crate::subscription::clean_local_import(raw).expect("clean candidate");
+        let composed = json!({
+            "mixed-port": sup.runtime.mixed_port,
+            "proxies": [{"name": "Tokyo-01", "type": "trojan", "server": "a.example.test", "port": 443}],
+            "proxy-groups": [{"name": "Proxy", "type": "Selector", "proxies": ["Tokyo-01"]}]
+        })
+        .to_string();
+        sup.finish_profile_job(
+            ProfileJob::LocalImport {
+                name: "reimport".to_string(),
+                raw_yaml: raw.to_string(),
+                cleaned,
+            },
+            Ok(PreparedConfig {
+                text: composed,
+                mixed_port: None,
+            }),
+        );
+        assert_eq!(stats.config_puts.load(Ordering::SeqCst), 0);
+        assert!(
+            !sup.config.verified,
+            "TUN staging failure must clear verified instead of reporting success"
+        );
+        let issue = sup
+            .config
+            .error
+            .as_ref()
+            .expect("TUN failure must write an error");
+        assert!(
+            issue
+                .summary
+                .contains("simulated TUN staged reload failure"),
+            "{}",
+            issue.summary
+        );
+        assert_eq!(fs::read(&sup.paths.profile_yaml).unwrap(), previous_profile);
+        assert_eq!(
+            fs::read(&sup.paths.effective_config).unwrap(),
+            previous_effective
+        );
+        assert_eq!(
+            fs::read(&sup.paths.last_good_config).unwrap(),
+            previous_last_good
+        );
+        assert!(
+            sup.snapshot().subscriptions.last_notice_error,
+            "TUN staging rollback must surface a failure receipt"
+        );
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn set_mode_recomposes_effective_and_last_good_mode() {
+        let (api_port, _stats, stop_api, api_thread) = spawn_fake_mihomo_api(0);
+        let home = unique_test_home("set-mode-persist");
+        let mut sup = build_stress_supervisor(&home, api_port, 1);
+        let effective = json!({
+            "mixed-port": sup.runtime.mixed_port,
+            "mode": "rule",
+            "rules": ["MATCH,DIRECT"]
+        })
+        .to_string();
+        fs::write(&sup.paths.effective_config, &effective).unwrap();
+        fs::write(&sup.paths.last_good_config, &effective).unwrap();
+        let response = sup.execute_request(RpcRequest {
+            v: CONTRACT_VERSION,
+            id: 1,
+            auth: "stress-token".to_string(),
+            op: "set_mode".to_string(),
+            params: json!({ "mode": "direct" }),
+            source: "ui".to_string(),
+        });
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(sup.mode, "direct");
+        for path in [&sup.paths.effective_config, &sup.paths.last_good_config] {
+            let value: Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).expect("JSON config");
+            assert_eq!(value["mode"], json!("direct"), "{path:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(sup.paths.run.join(MODE_STATE_FILE)).unwrap(),
+            "direct"
+        );
+        stop_api.store(true, Ordering::Release);
+        api_thread.join().expect("join fake api");
         let _ = fs::remove_dir_all(&home);
     }
 
