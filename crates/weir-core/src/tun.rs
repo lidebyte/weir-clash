@@ -35,7 +35,9 @@ const BUILT_UNINSTALLER_SHA256: Option<&str> = option_env!("WEIR_TUN_UNINSTALLER
 const BUILT_MIHOMO_SHA256: Option<&str> = option_env!("WEIR_MIHOMO_SHA256");
 const TUN_PIPE_MAX_RESPONSE: usize = 4 * 1024 * 1024;
 const WINDOWS_ENV: &str = "PROGRAMDATA";
+const SERVICE_ERROR_PROTOCOL_MISMATCH: u16 = 1007;
 const SERVICE_ERROR_APP_DATA_ROOT_NOT_OWNED: u16 = 1012;
+const LEGACY_COPIED_ASSET_ERROR: &str = "declared both as a copied asset and as a remote provider";
 
 #[derive(Debug, Clone)]
 pub struct TunError {
@@ -50,6 +52,32 @@ impl TunError {
             message: message.into(),
         }
     }
+}
+
+pub fn service_upgrade_required_message() -> String {
+    weir_text!(
+        "检测到旧版 TUN 服务，请点击“更新服务”完成同步后再开启",
+        "Outdated TUN service detected; click \"Update service\" to sync before enabling"
+    )
+    .to_string()
+}
+
+pub fn service_upgrade_required_error() -> TunError {
+    TunError::new(
+        "TUN_SERVICE_UNAVAILABLE",
+        service_upgrade_required_message(),
+    )
+}
+
+pub fn is_service_upgrade_required_error(err: &TunError) -> bool {
+    err.code == "TUN_SERVICE_UNAVAILABLE" && err.message == service_upgrade_required_message()
+}
+
+fn legacy_service_error_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains(LEGACY_COPIED_ASSET_ERROR)
+        || (lower.contains("copied asset") && lower.contains("remote provider"))
+        || lower.contains("service protocol version does not match")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +172,12 @@ pub struct ServiceStatus {
     pub service_state: Value,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ServiceCapabilities {
+    #[serde(default)]
+    seed_and_remote_provider: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct ProtocolInfo {
     #[serde(default)]
@@ -151,6 +185,10 @@ struct ProtocolInfo {
     protocol: ProtocolVersion,
     #[serde(default)]
     min_client_revision: u16,
+    #[serde(default)]
+    binary_sha256: String,
+    #[serde(default)]
+    capabilities: ServiceCapabilities,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -160,12 +198,27 @@ struct ProtocolVersion {
 }
 
 /// Public protocol summary returned by the TUN service `/version` route.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ServiceProtocolInfo {
     pub build_version: String,
     pub epoch: u16,
     pub revision: u16,
     pub min_client_revision: u16,
+    pub binary_sha256: String,
+    pub seed_and_remote_provider: bool,
+}
+
+impl From<ProtocolInfo> for ServiceProtocolInfo {
+    fn from(info: ProtocolInfo) -> Self {
+        Self {
+            build_version: info.build_version,
+            epoch: info.protocol.epoch,
+            revision: info.protocol.revision,
+            min_client_revision: info.min_client_revision,
+            binary_sha256: info.binary_sha256,
+            seed_and_remote_provider: info.capabilities.seed_and_remote_provider,
+        }
+    }
 }
 
 /// Result of comparing the installed service with the bundled `bin/` service.
@@ -1330,6 +1383,11 @@ fn parse_envelope<T: DeserializeOwned>(response: &PipeHttpResponse) -> Result<T,
             ),
         ));
     }
+    if envelope.code == SERVICE_ERROR_PROTOCOL_MISMATCH
+        || legacy_service_error_message(&envelope.message)
+    {
+        return Err(service_upgrade_required_error());
+    }
     let message = if envelope.message.is_empty() {
         format!("HTTP {}", response.status)
     } else {
@@ -1341,28 +1399,47 @@ fn parse_envelope<T: DeserializeOwned>(response: &PipeHttpResponse) -> Result<T,
 pub fn service_version_info() -> Result<ServiceProtocolInfo, TunError> {
     let response = http_pipe_call("GET", "/version", &[], None, Duration::from_secs(2))?;
     let info: ProtocolInfo = parse_envelope(&response)?;
-    Ok(ServiceProtocolInfo {
-        build_version: info.build_version,
-        epoch: info.protocol.epoch,
-        revision: info.protocol.revision,
-        min_client_revision: info.min_client_revision,
-    })
+    Ok(info.into())
+}
+
+pub fn ensure_service_compatible(
+    probe: &ServiceProtocolInfo,
+    bundled_sha256: Option<&str>,
+) -> Result<(), TunError> {
+    let alignment = evaluate_alignment(
+        true,
+        true,
+        Some(probe),
+        None,
+        bundled_sha256,
+        BUNDLED_TUN_SERVICE_VERSION,
+    );
+    if alignment.upgrade_required {
+        Err(service_upgrade_required_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_running_service_compatible_for_tun() -> Result<ServiceProtocolInfo, TunError> {
+    let info = service_version_info()?;
+    let bundled_sha = bundled_service_binary().as_deref().and_then(file_sha256);
+    ensure_service_compatible(&info, bundled_sha.as_deref())?;
+    Ok(info)
+}
+
+fn map_tun_operation_error(err: TunError) -> TunError {
+    if is_service_upgrade_required_error(&err) {
+        err
+    } else {
+        TunError::new("TUN_START_FAILED", err.message)
+    }
 }
 
 pub fn service_protocol() -> Result<String, TunError> {
     let info = service_version_info()?;
-    if info.epoch != PROTOCOL_EPOCH
-        || info.revision < MIN_SERVICE_REVISION
-        || info.min_client_revision > 6
-    {
-        return Err(TunError::new(
-            "TUN_SERVICE_UNAVAILABLE",
-            weir_text!(
-                "Weir TUN 服务协议版本不匹配，请重新安装服务",
-                "Weir TUN service protocol version mismatch; reinstall the service"
-            ),
-        ));
-    }
+    let bundled_sha = bundled_service_binary().as_deref().and_then(file_sha256);
+    ensure_service_compatible(&info, bundled_sha.as_deref())?;
     Ok(info.build_version)
 }
 
@@ -1427,17 +1504,34 @@ pub fn evaluate_alignment(
     let protocol_mismatch = probe.epoch != PROTOCOL_EPOCH
         || probe.revision < MIN_SERVICE_REVISION
         || probe.min_client_revision > 6;
-    let upgrade_required = protocol_mismatch || version_mismatch || hash_mismatch;
+    let capability_mismatch = !probe.seed_and_remote_provider;
+    let probe_fingerprint = probe.binary_sha256.trim();
+    let bundled_fingerprint = bundled_sha256
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let fingerprint_mismatch = probe_fingerprint.is_empty()
+        || bundled_fingerprint
+            .is_some_and(|bundled| !probe_fingerprint.eq_ignore_ascii_case(bundled));
+    let upgrade_required = protocol_mismatch
+        || capability_mismatch
+        || version_mismatch
+        || fingerprint_mismatch
+        || hash_mismatch;
     let detail = if protocol_mismatch {
         format!(
             "protocol epoch/revision mismatch (epoch {}, revision {}, needs epoch {} rev >= {})",
             probe.epoch, probe.revision, PROTOCOL_EPOCH, MIN_SERVICE_REVISION
         )
+    } else if capability_mismatch {
+        "service is missing the seed_and_remote_provider capability".to_string()
     } else if version_mismatch {
         format!(
             "version mismatch (installed {}, bundled {})",
             probe.build_version, bundled_version
         )
+    } else if fingerprint_mismatch {
+        "installed service binary fingerprint differs from bundled bin/weir-tun-service.exe"
+            .to_string()
     } else if hash_mismatch {
         "installed service binary differs from bundled bin/weir-tun-service.exe".to_string()
     } else {
@@ -1798,6 +1892,7 @@ pub fn start_clash(
     yaml: &str,
     core_path: &str,
 ) -> Result<StartedSession, TunError> {
+    ensure_running_service_compatible_for_tun()?;
     let creds = credentials_for(paths)?;
     let proposed_token = random_hex32()?;
     let request = StartClashRequest {
@@ -1818,8 +1913,7 @@ pub fn start_clash(
         Duration::from_secs(40),
     )
     .map_err(|err| TunError::new("TUN_START_FAILED", err.message))?;
-    let result: StartClashResult =
-        parse_envelope(&response).map_err(|err| TunError::new("TUN_START_FAILED", err.message))?;
+    let result: StartClashResult = parse_envelope(&response).map_err(map_tun_operation_error)?;
     let session = TunSessionFile {
         generation: result.session.generation,
         token: proposed_token,
@@ -1964,6 +2058,7 @@ pub fn stage_runtime(
     yaml: &str,
     core_path: &str,
 ) -> Result<RuntimeStagingOutcome, TunError> {
+    ensure_running_service_compatible_for_tun()?;
     let Some(session) = read_session(paths) else {
         return Err(TunError::new(
             "TUN_START_FAILED",
@@ -1988,8 +2083,7 @@ pub fn stage_runtime(
         Duration::from_secs(40),
     )
     .map_err(|err| TunError::new("TUN_START_FAILED", err.message))?;
-    let data: Value =
-        parse_envelope(&response).map_err(|err| TunError::new("TUN_START_FAILED", err.message))?;
+    let data: Value = parse_envelope(&response).map_err(map_tun_operation_error)?;
     match data.get("outcome").and_then(Value::as_str) {
         Some("staged") => {
             let config_path = data
@@ -2689,6 +2783,8 @@ mod tests {
             epoch,
             revision,
             min_client_revision: 2,
+            binary_sha256: "aa".to_string(),
+            seed_and_remote_provider: true,
         }
     }
 
@@ -2820,6 +2916,126 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn legacy_copied_asset_service_error_maps_to_bilingual_upgrade_guidance() {
+        let response = PipeHttpResponse {
+            status: 422,
+            body: br#"{"code":1004,"message":"runtime destination \"rules/ipcidr.yaml\" is declared both as a copied asset and as a remote provider"}"#
+                .to_vec(),
+        };
+        let err = parse_envelope::<Value>(&response).unwrap_err();
+        let expected = weir_text!(
+            "检测到旧版 TUN 服务，请点击“更新服务”完成同步后再开启",
+            "Outdated TUN service detected; click \"Update service\" to sync before enabling"
+        );
+        assert_eq!(err.code, "TUN_SERVICE_UNAVAILABLE");
+        assert_eq!(err.message, expected);
+        assert!(!err.message.contains("copied asset"), "{}", err.message);
+        assert!(!err.message.contains("remote provider"), "{}", err.message);
+        assert!(!err.message.contains("declared both"), "{}", err.message);
+    }
+
+    #[test]
+    fn legacy_protocol_mismatch_error_maps_to_bilingual_upgrade_guidance() {
+        let response = PipeHttpResponse {
+            status: 422,
+            body: br#"{"code":1007,"message":"service protocol version does not match"}"#.to_vec(),
+        };
+        let err = parse_envelope::<Value>(&response).unwrap_err();
+        assert_eq!(err.code, "TUN_SERVICE_UNAVAILABLE");
+        assert_eq!(
+            err.message,
+            weir_text!(
+                "检测到旧版 TUN 服务，请点击“更新服务”完成同步后再开启",
+                "Outdated TUN service detected; click \"Update service\" to sync before enabling"
+            )
+        );
+        assert!(!err.message.contains("protocol version does not match"));
+    }
+
+    #[test]
+    fn legacy_service_probe_without_capability_is_rejected_even_without_disk_hash() {
+        let legacy = ServiceProtocolInfo {
+            build_version: BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            epoch: PROTOCOL_EPOCH,
+            revision: 6,
+            min_client_revision: 2,
+            binary_sha256: String::new(),
+            seed_and_remote_provider: false,
+        };
+        let alignment = evaluate_alignment(
+            true,
+            true,
+            Some(&legacy),
+            None,
+            Some("bundled-sha"),
+            BUNDLED_TUN_SERVICE_VERSION,
+        );
+        assert!(alignment.upgrade_required, "{}", alignment.detail);
+        assert!(
+            alignment.detail.contains("capability")
+                || alignment.detail.contains("fingerprint")
+                || alignment.detail.contains("differs"),
+            "{}",
+            alignment.detail
+        );
+        let error = ensure_service_compatible(&legacy, Some("bundled-sha"))
+            .expect_err("legacy service must be blocked without disk access");
+        assert_eq!(error.code, "TUN_SERVICE_UNAVAILABLE");
+        assert_eq!(error.message, service_upgrade_required_message());
+        assert!(!error.message.contains("copied asset"));
+    }
+
+    #[test]
+    fn capable_service_probe_with_matching_fingerprint_passes_without_disk_hash() {
+        let current = ServiceProtocolInfo {
+            build_version: BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            epoch: PROTOCOL_EPOCH,
+            revision: 6,
+            min_client_revision: 2,
+            binary_sha256: "bundled-sha".to_string(),
+            seed_and_remote_provider: true,
+        };
+        let alignment = evaluate_alignment(
+            true,
+            true,
+            Some(&current),
+            None,
+            Some("bundled-sha"),
+            BUNDLED_TUN_SERVICE_VERSION,
+        );
+        assert!(!alignment.upgrade_required, "{}", alignment.detail);
+        ensure_service_compatible(&current, Some("bundled-sha"))
+            .expect("capable service with matching fingerprint must pass");
+
+        let mismatched = ServiceProtocolInfo {
+            binary_sha256: "other-sha".to_string(),
+            ..current.clone()
+        };
+        let error = ensure_service_compatible(&mismatched, Some("bundled-sha"))
+            .expect_err("fingerprint mismatch must be blocked");
+        assert_eq!(error.message, service_upgrade_required_message());
+    }
+
+    #[test]
+    fn protocol_info_parses_legacy_missing_capabilities_and_new_capability_fields() {
+        let legacy: ProtocolInfo = serde_json::from_str(
+            r#"{"build_version":"2.8.2","protocol":{"epoch":2,"revision":6},"min_client_revision":5}"#,
+        )
+        .expect("legacy protocol info");
+        let legacy: ServiceProtocolInfo = legacy.into();
+        assert!(!legacy.seed_and_remote_provider);
+        assert!(legacy.binary_sha256.is_empty());
+
+        let current: ProtocolInfo = serde_json::from_str(
+            r#"{"build_version":"2.8.2","protocol":{"epoch":2,"revision":6},"min_client_revision":5,"binary_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","capabilities":{"seed_and_remote_provider":true}}"#,
+        )
+        .expect("current protocol info");
+        let current: ServiceProtocolInfo = current.into();
+        assert!(current.seed_and_remote_provider);
+        assert_eq!(current.binary_sha256.len(), 64);
     }
 
     #[test]

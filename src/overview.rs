@@ -16,6 +16,79 @@ use crate::widgets::{
 };
 
 pub(crate) const OVERVIEW_RING_MAX_DIAMETER: f32 = 244.;
+const OVERVIEW_TOP_CARD_HEIGHT_STANDARD: f32 = 94.;
+const OVERVIEW_TOP_CARD_HEIGHT_COMPACT: f32 = 82.;
+const OVERVIEW_NODE_CARD_HEIGHT_STANDARD: f32 = 74.;
+const OVERVIEW_NODE_CARD_HEIGHT_COMPACT: f32 = 62.;
+const OVERVIEW_GAP_STANDARD: f32 = 12.;
+const OVERVIEW_GAP_COMPACT: f32 = 10.;
+const OVERVIEW_PAD_TOP_STANDARD: f32 = 20.;
+const OVERVIEW_PAD_TOP_COMPACT: f32 = 12.;
+const OVERVIEW_PAD_BOTTOM_STANDARD: f32 = 12.;
+const OVERVIEW_PAD_BOTTOM_COMPACT: f32 = 8.;
+const OVERVIEW_STAGE_MIN_STANDARD: f32 = 230.;
+const OVERVIEW_STAGE_MIN_COMPACT: f32 = 200.;
+const OVERVIEW_STAGE_MIN_COMPACT_CAPSULE_DUAL: f32 = 152.;
+const OVERVIEW_RING_COMPACT_CAPSULE_DUAL: f32 = 120.;
+
+pub(crate) fn overview_bottom_padding(compact: bool, capsule_visible: bool) -> f32 {
+    let base = if compact {
+        OVERVIEW_PAD_BOTTOM_COMPACT
+    } else {
+        OVERVIEW_PAD_BOTTOM_STANDARD
+    };
+    base + crate::update_ui::bottom_capsule_safe_padding(capsule_visible)
+}
+
+#[cfg(test)]
+pub(crate) fn overview_cards_height(compact: bool, stacked_dual: bool) -> f32 {
+    let gap = if compact {
+        OVERVIEW_GAP_COMPACT
+    } else {
+        OVERVIEW_GAP_STANDARD
+    };
+    let top = if compact {
+        if stacked_dual {
+            OVERVIEW_TOP_CARD_HEIGHT_COMPACT * 2. + OVERVIEW_GAP_COMPACT
+        } else {
+            OVERVIEW_TOP_CARD_HEIGHT_COMPACT
+        }
+    } else {
+        OVERVIEW_TOP_CARD_HEIGHT_STANDARD
+    };
+    let node = if compact {
+        OVERVIEW_NODE_CARD_HEIGHT_COMPACT
+    } else {
+        OVERVIEW_NODE_CARD_HEIGHT_STANDARD
+    };
+    top + gap + node
+}
+
+pub(crate) fn overview_stage_min_height(
+    compact: bool,
+    capsule_visible: bool,
+    stacked_dual: bool,
+) -> f32 {
+    if compact {
+        if capsule_visible && stacked_dual {
+            OVERVIEW_STAGE_MIN_COMPACT_CAPSULE_DUAL
+        } else {
+            OVERVIEW_STAGE_MIN_COMPACT
+        }
+    } else {
+        OVERVIEW_STAGE_MIN_STANDARD
+    }
+}
+
+fn overview_ring_size(compact: bool, capsule_visible: bool, stacked_dual: bool) -> f32 {
+    match (compact, capsule_visible, stacked_dual) {
+        (true, true, true) => OVERVIEW_RING_COMPACT_CAPSULE_DUAL,
+        (true, true, false) => 180.,
+        (true, false, _) => 196.,
+        (false, true, _) => 216.,
+        (false, false, _) => OVERVIEW_RING_MAX_DIAMETER,
+    }
+}
 
 impl WeirApp {
     fn overview_header(&self, p: Palette, compact: bool) -> impl IntoElement {
@@ -50,15 +123,12 @@ impl WeirApp {
             .map(|node| short_node_name(&node.name))
             .unwrap_or_else(|| weir_text!("暂无节点", "No node yet").to_string());
         let capsule_reserve = self.bottom_capsule_visible();
-        let ring_size = match (compact, capsule_reserve) {
-            (true, false) => 196.,
-            (true, true) => 180.,
-            (false, false) => OVERVIEW_RING_MAX_DIAMETER,
-            (false, true) => 216.,
-        };
         let tun_enabled = self.tun_enabled();
         let system_proxy_on = self.config.system_proxy_on;
         let remembered = self.takeover_memory();
+        let card_state = takeover_card_state(system_proxy_on, tun_enabled, remembered);
+        let stacked_dual = compact && matches!(card_state, TakeoverCardState::Dual);
+        let ring_size = overview_ring_size(compact, capsule_reserve, stacked_dual);
         let pill_text = master_pill_text(
             self.testing_active,
             self.proxy_on,
@@ -184,7 +254,11 @@ impl WeirApp {
             .relative()
             .w_full()
             .flex_1()
-            .min_h(px(if compact { 200. } else { 230. }))
+            .min_h(px(overview_stage_min_height(
+                compact,
+                capsule_reserve,
+                stacked_dual,
+            )))
             .child(ring_stack)
             .child(metric)
             .child(secondary)
@@ -201,9 +275,23 @@ impl WeirApp {
             .map(|node| node.latency_state(self.snapshot.jitter as i32, self.test_shift()))
             .unwrap_or((None, false));
         let latency_str = latency_text(latency, tested);
-        let card_h = if compact { 82. } else { 94. };
+        let card_h = if compact {
+            OVERVIEW_TOP_CARD_HEIGHT_COMPACT
+        } else {
+            OVERVIEW_TOP_CARD_HEIGHT_STANDARD
+        };
         let card_px = if compact { 13. } else { 16. };
         let card_py = if compact { 10. } else { 12. };
+        let gap = if compact {
+            OVERVIEW_GAP_COMPACT
+        } else {
+            OVERVIEW_GAP_STANDARD
+        };
+        let node_card_h = if compact {
+            OVERVIEW_NODE_CARD_HEIGHT_COMPACT
+        } else {
+            OVERVIEW_NODE_CARD_HEIGHT_STANDARD
+        };
 
         let weak_mode = cx.weak_entity();
         let mode_options = ProxyMode::ALL
@@ -266,6 +354,7 @@ impl WeirApp {
         let paused_memory = self.takeover_memory();
         let pending = self.tun_pending || self.core_pending;
         let card_state = takeover_card_state(system_proxy_on, tun_enabled, paused_memory);
+        let stacked_dual = compact && matches!(card_state, TakeoverCardState::Dual);
         let paused_card = |label: &'static str,
                            switch_id: &'static str,
                            cx: &mut Context<Self>|
@@ -709,7 +798,7 @@ impl WeirApp {
                     );
                 flat_card(p)
                     .w_full()
-                    .h(px(if compact { 62. } else { 74. }))
+                    .h(px(node_card_h))
                     .px(px(card_px))
                     .child(
                         h_flex()
@@ -751,7 +840,7 @@ impl WeirApp {
             }
             None => flat_card(p)
                 .w_full()
-                .h(px(if compact { 62. } else { 74. }))
+                .h(px(node_card_h))
                 .px(px(card_px))
                 .child(
                     h_flex()
@@ -784,19 +873,19 @@ impl WeirApp {
                 .into_any_element(),
         };
 
-        let top_cards: AnyElement = if compact && matches!(card_state, TakeoverCardState::Dual) {
+        let top_cards: AnyElement = if stacked_dual {
             // Narrow English windows: stack the two cards so both takeover
             // entries get the full 744 px row and never wrap or overlap.
             v_flex()
                 .w_full()
-                .gap(px(10.))
+                .gap(px(OVERVIEW_GAP_COMPACT))
                 .child(mode_card)
                 .child(takeover_card)
                 .into_any_element()
         } else {
             h_flex()
                 .w_full()
-                .gap(px(if compact { 10. } else { 12. }))
+                .gap(px(gap))
                 .child(mode_card)
                 .child(takeover_card)
                 .into_any_element()
@@ -804,7 +893,7 @@ impl WeirApp {
 
         v_flex()
             .w_full()
-            .gap(px(if compact { 10. } else { 12. }))
+            .gap(px(gap))
             .child(top_cards)
             .child(node_card)
     }
@@ -820,6 +909,17 @@ impl WeirApp {
             return self.render_subscription_onboarding(p, compact, cx);
         }
         let pad_x = crate::page_layout::page_pad_x(compact);
+        let gap = if compact {
+            OVERVIEW_GAP_COMPACT
+        } else {
+            OVERVIEW_GAP_STANDARD
+        };
+        let pad_top = if compact {
+            OVERVIEW_PAD_TOP_COMPACT
+        } else {
+            OVERVIEW_PAD_TOP_STANDARD
+        };
+        let pad_bottom = overview_bottom_padding(compact, self.bottom_capsule_visible());
 
         v_flex()
             .size_full()
@@ -832,9 +932,9 @@ impl WeirApp {
                     .flex_1()
                     .min_h_0()
                     .px(px(pad_x))
-                    .pt(px(if compact { 12. } else { 20. }))
-                    .pb(px(if compact { 8. } else { 12. }))
-                    .gap(px(if compact { 10. } else { 12. }))
+                    .pt(px(pad_top))
+                    .pb(px(pad_bottom))
+                    .gap(px(gap))
                     .child(self.overview_header(p, compact))
                     .child(self.overview_stage(p, compact, cx))
                     .child(self.overview_cards(p, compact, cx)),
@@ -892,8 +992,16 @@ pub(crate) fn takeover_card_state(
 
 #[cfg(test)]
 mod tests {
-    use super::{TakeoverCardState, takeover_card_state};
+    use super::{
+        TakeoverCardState, overview_bottom_padding, overview_cards_height,
+        overview_stage_min_height, takeover_card_state,
+    };
     use crate::app::TakeoverMemory;
+    use crate::theme::TITLEBAR_H;
+    use crate::update_ui::{
+        BOTTOM_CAPSULE_MIN_HEIGHT, BOTTOM_CAPSULE_TEXT_LINE_HEIGHT, BOTTOM_CAPSULE_TEXT_MAX_HEIGHT,
+        bottom_nav_height,
+    };
 
     #[test]
     fn takeover_card_is_dual_only_when_both_modes_are_off_and_no_memory() {
@@ -952,5 +1060,80 @@ mod tests {
             takeover_card_state(false, true, Some(TakeoverMemory::SystemProxy)),
             TakeoverCardState::Tun
         );
+    }
+
+    #[test]
+    fn overview_bottom_capsule_never_overlaps_node_card_in_standard_and_compact_viewports() {
+        for (label, viewport_height, compact) in
+            [("standard", 740.0_f32, false), ("compact", 640.0_f32, true)]
+        {
+            let stacked_states: &[bool] = if compact { &[false, true] } else { &[false] };
+            for &stacked_dual in stacked_states {
+                for capsule_lines in [0usize, 1, 2] {
+                    let capsule_visible = capsule_lines > 0;
+                    let nav_height = bottom_nav_height(compact);
+                    let content_height = viewport_height - TITLEBAR_H - nav_height;
+                    let top_padding = if compact { 12.0 } else { 20.0 };
+                    let gap = if compact { 10.0 } else { 12.0 };
+                    let header_bound = 46.0;
+                    let bottom_padding = overview_bottom_padding(compact, capsule_visible);
+                    let cards_height = overview_cards_height(compact, stacked_dual);
+                    let stage_min =
+                        overview_stage_min_height(compact, capsule_visible, stacked_dual);
+                    let required = top_padding
+                        + header_bound
+                        + gap * 2.0
+                        + stage_min
+                        + cards_height
+                        + bottom_padding;
+                    assert!(
+                        required <= content_height + 0.01,
+                        "{label} stacked_dual={stacked_dual} lines={capsule_lines}: \
+                         overview requires {required}px but content region has {content_height}px"
+                    );
+
+                    let node_height = if compact { 62.0 } else { 74.0 };
+                    let node_bottom = viewport_height - nav_height - bottom_padding;
+                    let node_top = node_bottom - node_height;
+                    let title_line_height = (if compact { 13.0 } else { 14.0 }) * 1.35;
+                    let subtitle_line_height = 11.0 * 1.35;
+                    let text_height = title_line_height + 2.0 + subtitle_line_height;
+                    let text_top = node_top + (node_height - text_height) * 0.5;
+                    let subtitle_bottom = text_top + text_height;
+                    assert!(
+                        subtitle_bottom <= node_bottom + 0.01,
+                        "{label} stacked_dual={stacked_dual}: node subtitle must stay inside its card"
+                    );
+
+                    if capsule_lines == 0 {
+                        assert!(!capsule_visible);
+                        continue;
+                    }
+                    let capsule_text_height = if capsule_lines == 1 {
+                        BOTTOM_CAPSULE_TEXT_LINE_HEIGHT
+                    } else {
+                        BOTTOM_CAPSULE_TEXT_MAX_HEIGHT
+                    };
+                    let capsule_height = BOTTOM_CAPSULE_MIN_HEIGHT.max(14.0 + capsule_text_height);
+                    let capsule_bottom = viewport_height - (nav_height + 4.0);
+                    let capsule_top = capsule_bottom - capsule_height;
+                    assert!(
+                        node_bottom < capsule_top,
+                        "{label} stacked_dual={stacked_dual} lines={capsule_lines}: \
+                         node card bottom {node_bottom} overlaps capsule top {capsule_top}"
+                    );
+                    assert!(
+                        subtitle_bottom < capsule_top,
+                        "{label} stacked_dual={stacked_dual} lines={capsule_lines}: \
+                         node subtitle bottom {subtitle_bottom} overlaps capsule top {capsule_top}"
+                    );
+                    assert!(
+                        capsule_top - subtitle_bottom >= 8.0,
+                        "{label} stacked_dual={stacked_dual} lines={capsule_lines}: \
+                         insufficient clearance between node card and capsule"
+                    );
+                }
+            }
+        }
     }
 }

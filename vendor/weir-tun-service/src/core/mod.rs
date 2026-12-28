@@ -8,8 +8,9 @@ pub use structure::{
     OwnerCredentials, OwnerIdentity, OwnerSessionHandle, OwnerSessionProof, ProtocolInfo,
     ProtocolVersion, ProxyApplyOutcome, RemoteProvider, RuntimeAsset, RuntimeBundle,
     RuntimeFileOutcome, RuntimeFileRequest, SERVICE_PROTOCOL_HEADER, SESSION_TOKEN_HEX_LEN,
-    ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot, StageRejection,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig, owner_key,
+    ServiceCapabilities, ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot,
+    StageRejection, StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
+    owner_key,
 };
 
 pub mod paths;

@@ -173,6 +173,14 @@ pub(crate) fn bottom_capsule_safe_padding(capsule_visible: bool) -> f32 {
     }
 }
 
+pub(crate) fn tun_service_upgrade_action_visible(
+    snapshot_upgrade_required: bool,
+    message: Option<&str>,
+) -> bool {
+    snapshot_upgrade_required
+        || message.is_some_and(|text| text.contains("更新服务") || text.contains("Update service"))
+}
+
 pub(crate) fn capsule_tooltip_text(raw: &str) -> String {
     weir_diagnostics::redact_text(raw).trim().to_string()
 }

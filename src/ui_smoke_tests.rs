@@ -1872,4 +1872,128 @@ mod tests {
         assert!(port.is_none());
         assert!(include_str!("app/mod.rs").contains("reset_capsule_fingerprints"));
     }
+
+    #[test]
+    fn smoke_35_overview_capsule_safe_padding_and_update_service_capsule_action() {
+        use crate::update_ui::tun_service_upgrade_action_visible;
+
+        let overview = include_str!("overview.rs");
+        assert!(
+            overview.contains("bottom_capsule_safe_padding"),
+            "overview must reserve bottom capsule safe padding"
+        );
+        let view = include_str!("app/view.rs");
+        assert!(
+            view.contains("tun-capsule-update-service"),
+            "TUN upgrade capsule must offer a direct update-service action"
+        );
+        assert!(
+            view.contains("TunServiceAction::Upgrade"),
+            "capsule action must open the TUN service upgrade flow"
+        );
+
+        assert!(!tun_service_upgrade_action_visible(false, None));
+        assert!(!tun_service_upgrade_action_visible(
+            false,
+            Some("Network timeout")
+        ));
+        assert!(tun_service_upgrade_action_visible(true, None));
+        let upgrade_message = weir_text!(
+            "检测到旧版 TUN 服务，请点击“更新服务”完成同步后再开启",
+            "Outdated TUN service detected; click \"Update service\" to sync before enabling"
+        );
+        assert!(tun_service_upgrade_action_visible(
+            false,
+            Some(upgrade_message)
+        ));
+    }
+
+    #[test]
+    fn smoke_36_window_close_minimizes_to_tray_instead_of_quitting() {
+        use crate::app::{WindowCloseAction, window_close_action};
+
+        assert_eq!(
+            window_close_action(false, true),
+            WindowCloseAction::HideToTray,
+            "normal window close must hide to tray when the tray is ready"
+        );
+        assert_eq!(
+            window_close_action(false, false),
+            WindowCloseAction::DeferUntilTrayReady,
+            "normal window close before tray registration must not quit or hide"
+        );
+        assert_eq!(
+            window_close_action(true, true),
+            WindowCloseAction::AllowClose,
+            "explicit quit must always allow the window to close"
+        );
+        assert_eq!(
+            window_close_action(true, false),
+            WindowCloseAction::AllowClose,
+            "explicit quit does not depend on tray readiness"
+        );
+
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains("on_window_should_close"),
+            "main window must intercept close requests"
+        );
+        assert!(
+            main.contains("hide_to_tray"),
+            "close interception must route to hide-to-tray"
+        );
+        assert!(
+            main.contains("full_exit_requested"),
+            "explicit quit must bypass hide-to-tray"
+        );
+        let app = include_str!("app/mod.rs");
+        assert!(
+            app.contains("fn hide_to_tray"),
+            "app must expose the hide-to-tray state transition"
+        );
+        assert!(
+            app.contains("hide_main_window"),
+            "hide-to-tray must hide the native window"
+        );
+        assert!(
+            app.contains("show_main_window"),
+            "summon must restore the hidden native window"
+        );
+        let runtime = include_str!("runtime.rs");
+        assert!(
+            runtime.contains("pub fn hide_main_window"),
+            "runtime must provide native hide helper"
+        );
+        assert!(
+            runtime.contains("pub fn show_main_window"),
+            "runtime must provide native show helper"
+        );
+    }
+
+    #[test]
+    fn smoke_37_supervisor_snapshot_exposes_tray_ready() {
+        let mut snapshot = weir_contract::SupervisorSnapshot::default();
+        assert!(!snapshot.tray_ready);
+        snapshot.tray_ready = true;
+        let value = serde_json::to_value(&snapshot).expect("snapshot JSON");
+        assert_eq!(value["tray_ready"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn smoke_38_ctrl_k_keybinding_is_registered_for_command_palette() {
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains("KeyBinding::new(\"ctrl-k\", OpenCommandPalette, None)"),
+            "Ctrl+K must invoke the command palette"
+        );
+        assert!(
+            main.contains("KeyBinding::new(\"ctrl-shift-p\", OpenCommandPalette, None)"),
+            "Ctrl+Shift+P fallback binding must stay available"
+        );
+        let command = include_str!("command.rs");
+        assert!(
+            command.contains("command_palette_open_allowed"),
+            "command palette must respect dialogs and console state"
+        );
+    }
 }

@@ -270,7 +270,14 @@ impl WeirApp {
             (notice, false)
         };
         let tooltip = crate::update_ui::capsule_tooltip_text(&text);
+        let show_update_service = crate::update_ui::tun_service_upgrade_action_visible(
+            self.supervisor
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.tun.service_upgrade_required),
+            self.tun_error.as_deref(),
+        );
         let weak_close = cx.weak_entity();
+        let weak_update = cx.weak_entity();
         Some(
             h_flex()
                 .id("tun-capsule")
@@ -314,6 +321,26 @@ impl WeirApp {
                         .tooltip(crate::widgets::tip(tooltip))
                         .child(text),
                 )
+                .when(show_update_service && !self.tun_pending, |this| {
+                    this.child(
+                        Button::new("tun-capsule-update-service")
+                            .small()
+                            .outline()
+                            .h(px(26.))
+                            .px(px(9.))
+                            .rounded(px(8.))
+                            .label(weir_text!("更新服务", "Update service"))
+                            .on_click(move |_, window, cx| {
+                                let _ = weak_update.update(cx, |app, cx| {
+                                    app.open_tun_confirm_dialog(
+                                        crate::settings::TunServiceAction::Upgrade,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .id("tun-capsule-close")

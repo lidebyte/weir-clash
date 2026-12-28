@@ -32,6 +32,7 @@ pub async fn service_status_snapshot(owner: &AuthenticatedOwner) -> Result<Servi
         core_pid,
     );
     ensure_owner_read_fence(active_owner.as_ref()).await?;
+    let protocol = crate::ProtocolInfo::current();
 
     Ok(ServiceStatusSnapshot {
         is_active,
@@ -48,6 +49,9 @@ pub async fn service_status_snapshot(owner: &AuthenticatedOwner) -> Result<Servi
         desired_generation: desired.generation,
         desired_updated_at: desired.updated_at,
         desired_persistence_error: desired.persistence_error,
+        build_version: protocol.build_version,
+        binary_sha256: protocol.binary_sha256,
+        capabilities: protocol.capabilities,
     })
 }
 
@@ -145,6 +149,9 @@ mod tests {
         assert_eq!(status.last_core_exit_reason, None);
         assert_eq!(status.restart_count, 0);
         assert_eq!(status.last_recovery_at, None);
+        assert_eq!(status.build_version, crate::VERSION);
+        assert_eq!(status.binary_sha256, crate::binary_sha256());
+        assert!(status.capabilities.seed_and_remote_provider);
         assert_eq!(
             service_status_snapshot(&active).await?.active_generation,
             Some(active_session.generation)

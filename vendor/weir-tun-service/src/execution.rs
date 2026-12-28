@@ -758,7 +758,7 @@ pub async fn check_sidecar_available() -> Result<()> {
                 status.protocol.supports_client(
                     crate::ProtocolVersion::current(),
                     crate::MIN_REQUIRED_SERVICE_REVISION
-                ),
+                ) && status.protocol.supports_seed_and_remote_provider(),
                 "service upgrade is required before Sidecar handoff"
             );
             anyhow::ensure!(

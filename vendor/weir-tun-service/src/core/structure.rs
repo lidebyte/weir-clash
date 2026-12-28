@@ -34,11 +34,29 @@ impl ProtocolVersion {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ServiceCapabilities {
+    #[serde(default)]
+    pub seed_and_remote_provider: bool,
+}
+
+impl ServiceCapabilities {
+    pub const fn current() -> Self {
+        Self {
+            seed_and_remote_provider: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolInfo {
     pub build_version: String,
     pub protocol: ProtocolVersion,
     pub min_client_revision: u16,
+    #[serde(default)]
+    pub binary_sha256: String,
+    #[serde(default)]
+    pub capabilities: ServiceCapabilities,
 }
 
 impl ProtocolInfo {
@@ -47,6 +65,8 @@ impl ProtocolInfo {
             build_version: crate::VERSION.to_owned(),
             protocol: ProtocolVersion::current(),
             min_client_revision: crate::MIN_SUPPORTED_CLIENT_REVISION,
+            binary_sha256: crate::binary_sha256().to_owned(),
+            capabilities: ServiceCapabilities::current(),
         }
     }
 
@@ -58,6 +78,10 @@ impl ProtocolInfo {
         self.protocol.epoch == client.epoch
             && self.protocol.revision >= min_service_revision
             && client.revision >= self.min_client_revision
+    }
+
+    pub const fn supports_seed_and_remote_provider(&self) -> bool {
+        self.capabilities.seed_and_remote_provider
     }
 
     /// Whether this service supports in-place runtime staging.
@@ -311,6 +335,12 @@ pub struct ServiceStatusSnapshot {
     pub desired_updated_at: u64,
     #[serde(default)]
     pub desired_persistence_error: Option<String>,
+    #[serde(default)]
+    pub build_version: String,
+    #[serde(default)]
+    pub binary_sha256: String,
+    #[serde(default)]
+    pub capabilities: ServiceCapabilities,
 }
 
 #[cfg(feature = "response")]
@@ -469,6 +499,33 @@ mod tests {
     }
 
     #[test]
+    fn legacy_protocol_info_defaults_missing_capability_and_fingerprint() {
+        let legacy: ProtocolInfo = serde_json::from_value(serde_json::json!({
+            "build_version": "2.8.2",
+            "protocol": { "epoch": 2, "revision": 6 },
+            "min_client_revision": 5
+        }))
+        .expect("legacy protocol info must deserialize");
+        assert!(!legacy.supports_seed_and_remote_provider());
+        assert!(legacy.binary_sha256.is_empty());
+    }
+
+    #[test]
+    fn current_protocol_reports_capability_and_binary_fingerprint() {
+        let info = ProtocolInfo::current();
+        let value = serde_json::to_value(&info).expect("serialize protocol info");
+        assert_eq!(value["capabilities"]["seed_and_remote_provider"], true);
+        let fingerprint = value["binary_sha256"].as_str().expect("binary fingerprint");
+        assert_eq!(fingerprint.len(), 64, "{fingerprint:?}");
+        assert!(
+            fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "{fingerprint:?}"
+        );
+    }
+
+    #[test]
     fn windows_owner_key_is_stable_and_does_not_embed_sid() {
         let identity = OwnerIdentity::Windows {
             sid: "S-1-5-21-1-2-3-1001".to_string(),
@@ -526,6 +583,7 @@ impl InstallationStatus {
                 ProtocolVersion::current(),
                 crate::MIN_REQUIRED_SERVICE_REVISION,
             )
+            && self.protocol.supports_seed_and_remote_provider()
             && !requirements.is_empty()
             && requirements.iter().all(|required| {
                 self.cores.iter().any(|core| {

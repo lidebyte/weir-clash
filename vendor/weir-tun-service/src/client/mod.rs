@@ -253,6 +253,7 @@ pub async fn is_reinstall_service_needed() -> bool {
         && match get_version().await {
             Ok(resp) => resp.data.is_none_or(|info| {
                 !info.supports_client(ProtocolVersion::current(), MIN_REQUIRED_SERVICE_REVISION)
+                    || !info.supports_seed_and_remote_provider()
             }),
             Err(_) => true,
         }

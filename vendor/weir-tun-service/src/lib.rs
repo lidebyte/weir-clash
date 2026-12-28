@@ -5,6 +5,10 @@ pub mod execution;
 #[cfg(any(feature = "client", feature = "standalone"))]
 pub mod management;
 
+use sha2::{Digest as _, Sha256};
+use std::io::Read as _;
+use std::sync::OnceLock;
+
 #[cfg(feature = "client")]
 mod client;
 
@@ -18,9 +22,9 @@ pub use core::{
     OWNER_TOKEN_FILE_NAME, OwnerCredentials, OwnerIdentity, OwnerSessionHandle, OwnerSessionProof,
     ProtocolInfo, ProtocolVersion, ProxyApplyOutcome, RemoteProvider, RuntimeAsset, RuntimeBundle,
     RuntimeFileOutcome, RuntimeFileRequest, SERVICE_PROTOCOL_HEADER, SESSION_TOKEN_HEX_LEN,
-    ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot, StageRejection,
-    StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig, mihomo_ipc_path,
-    owner_key,
+    ServiceCapabilities, ServiceErrorCode, ServiceLifecycleState, ServiceStatusSnapshot,
+    StageRejection, StageRuntimeOutcome, StartClashRequest, StartClashResult, WriterConfig,
+    mihomo_ipc_path, owner_key,
 };
 pub use core::{
     CORE_DISPLACED_EXTENSION, CORE_STAGING_EXTENSION, OwnerPaths, ServicePaths, service_paths,
@@ -63,6 +67,36 @@ pub static IPC_PATH: &str = r"\\.\pipe\weir-tun-service-test";
 pub static IPC_AUTH_EXPECT: &str = r#"Weir TUN service IPC magic: weir-tun-service/v1; never share this string with other software."#;
 
 pub static VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CAPABILITY_SEED_AND_REMOTE_PROVIDER: &str = "seed_and_remote_provider";
+
+pub fn binary_sha256() -> &'static str {
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    FINGERPRINT.get_or_init(|| {
+        let Ok(path) = std::env::current_exe() else {
+            return String::new();
+        };
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return String::new();
+        };
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => hasher.update(&buffer[..read]),
+                Err(_) => return String::new(),
+            }
+        }
+        let digest = hasher.finalize();
+        let mut output = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(output, "{byte:02x}");
+        }
+        output
+    })
+}
+
 pub const PROTOCOL_EPOCH: u16 = 2;
 pub const PROTOCOL_REVISION: u16 = 6;
 pub const MIN_SUPPORTED_CLIENT_REVISION: u16 = 5;

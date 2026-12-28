@@ -196,6 +196,103 @@ pub fn clear_stale_quit_marker() {
     let _ = std::fs::remove_file(paths.run.join(SHELL_QUIT_MARKER));
 }
 
+fn quit_marker_present(paths: &RuntimePaths) -> bool {
+    paths.run.join(SHELL_QUIT_MARKER).is_file()
+}
+
+/// True when the shell is in the explicit full-quit flow (tray quit marker or
+/// `/quit` pipe request) rather than an ordinary window close.
+pub fn full_exit_requested() -> bool {
+    shell_exit_requested() || quit_marker_present(&RuntimePaths::new(resolve_home()))
+}
+
+#[cfg(target_os = "windows")]
+fn find_main_window_for_current_process() -> *mut core::ffi::c_void {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: *mut c_void, buffer: *mut u16, len: i32) -> i32;
+    }
+    static FOUND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    static TARGET_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    FOUND.store(0, std::sync::atomic::Ordering::SeqCst);
+    TARGET_PID.store(std::process::id(), std::sync::atomic::Ordering::SeqCst);
+    extern "system" fn callback(hwnd: *mut c_void, _lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != TARGET_PID.load(std::sync::atomic::Ordering::SeqCst) {
+            return 1;
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class[..len as usize]);
+            if name == "Zed::Window" {
+                FOUND.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
+                return 0;
+            }
+        }
+        1
+    }
+    unsafe {
+        EnumWindows(callback, 0);
+    }
+    FOUND.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void
+}
+
+/// Hides the main GPUI window without destroying it so the shell stays alive
+/// while the L1 tray keeps owning the data plane.
+#[cfg(target_os = "windows")]
+pub fn hide_main_window() {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    let hwnd = find_main_window_for_current_process();
+    if !hwnd.is_null() {
+        unsafe {
+            ShowWindowAsync(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_main_window() {}
+
+/// Restores visibility for a hidden or minimized main window on summon.
+#[cfg(target_os = "windows")]
+pub fn show_main_window() {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+    }
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    let hwnd = find_main_window_for_current_process();
+    if !hwnd.is_null() {
+        let cmd = if unsafe { IsIconic(hwnd) } != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        unsafe {
+            ShowWindowAsync(hwnd, cmd);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_main_window() {}
+
 fn read_ui_session_token(paths: &RuntimePaths) -> Option<String> {
     let raw = std::fs::read_to_string(paths.run.join("ui.token")).ok()?;
     let token = raw.trim();
@@ -805,6 +902,16 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn quit_marker_presence_is_tracked_for_explicit_exit_gating() {
+        let paths = RuntimePaths::new(temp_dir("quit-marker-gate"));
+        paths.ensure_dirs().unwrap();
+        assert!(!quit_marker_present(&paths));
+        std::fs::write(paths.run.join(SHELL_QUIT_MARKER), b"quit\n").unwrap();
+        assert!(quit_marker_present(&paths));
+        let _ = std::fs::remove_dir_all(&paths.home);
     }
 
     #[test]

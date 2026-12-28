@@ -477,6 +477,23 @@ pub(crate) fn is_compact(window: &Window) -> bool {
     viewport.width < px(960.) || viewport.height < px(700.)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowCloseAction {
+    AllowClose,
+    HideToTray,
+    DeferUntilTrayReady,
+}
+
+pub(crate) fn window_close_action(explicit_quit: bool, tray_ready: bool) -> WindowCloseAction {
+    if explicit_quit {
+        WindowCloseAction::AllowClose
+    } else if tray_ready {
+        WindowCloseAction::HideToTray
+    } else {
+        WindowCloseAction::DeferUntilTrayReady
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PresentationWindowAction {
     Present,
@@ -1409,6 +1426,21 @@ impl WeirApp {
         }
     }
 
+    pub(crate) fn tray_ready(&self) -> bool {
+        self.supervisor
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.tray_ready)
+    }
+
+    pub(crate) fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        crate::runtime::hide_main_window();
+        self.set_window_visible(false, cx);
+        tracing::info!(
+            target: "weir::shell",
+            "close button requested; window hidden to tray"
+        );
+    }
+
     fn present_existing_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
         let width = viewport.width.as_f32();
@@ -1434,6 +1466,7 @@ impl WeirApp {
                 "collapsed window size recovered on summon"
             );
         }
+        crate::runtime::show_main_window();
         self.main_window_gate.mark_presented();
         self.seen_visible = true;
         window.activate_window();

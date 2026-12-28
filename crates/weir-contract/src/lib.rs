@@ -930,6 +930,9 @@ pub struct SupervisorSnapshot {
     /// the shell/supervisor handshake. Older supervisors omit this field.
     #[serde(default)]
     pub supervisor_version: String,
+    /// True once the L1 tray icon thread has registered the system tray icon.
+    #[serde(default)]
+    pub tray_ready: bool,
     pub core_running: bool,
     pub healthy: bool,
     pub meta: bool,

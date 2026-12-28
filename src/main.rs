@@ -335,6 +335,28 @@ fn main() {
 
             let mut app_launch = Some(launch.clone());
             let entity = cx.new(|cx| WeirApp::new(window, cx, app_launch.take().expect("launch")));
+            let weak_close = entity.downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                let explicit_quit = crate::runtime::full_exit_requested();
+                let tray_ready = weak_close
+                    .upgrade()
+                    .map(|owner| owner.read(cx).tray_ready())
+                    .unwrap_or(false);
+                match crate::app::window_close_action(explicit_quit, tray_ready) {
+                    crate::app::WindowCloseAction::AllowClose => true,
+                    crate::app::WindowCloseAction::HideToTray => {
+                        let _ = weak_close.update(cx, |app, cx| app.hide_to_tray(cx));
+                        false
+                    }
+                    crate::app::WindowCloseAction::DeferUntilTrayReady => {
+                        tracing::warn!(
+                            target: "weir::shell",
+                            "window close deferred: tray icon not ready yet"
+                        );
+                        false
+                    }
+                }
+            });
             let summon_rx = runtime::take_shell_summon_receiver();
             let summon_entity = entity.downgrade();
             window

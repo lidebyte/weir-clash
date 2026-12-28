@@ -965,7 +965,7 @@ fn wait_for_service_ready() -> Result<(), Error> {
                     info.supports_client(
                         weir_tun_service_ipc::ProtocolVersion::current(),
                         weir_tun_service_ipc::MIN_REQUIRED_SERVICE_REVISION,
-                    )
+                    ) && info.supports_seed_and_remote_provider()
                 })
             {
                 break Ok(());

@@ -4,6 +4,7 @@
 //! re-open the UI instantly. The tray icon reuses icon resource ordinal 1
 //! embedded by `build.rs`, so it matches the app/EXE icon exactly.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
@@ -22,6 +23,11 @@ const QUIT_ID: &str = "weir-tray-quit";
 const SESSION_END_WINDOW_TITLE: &str = "WeirSessionEndHook";
 const OPEN_DEBOUNCE_WINDOW: Duration = Duration::from_millis(600);
 const RESUME_DEBOUNCE_WINDOW: Duration = Duration::from_millis(2000);
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn is_ready() -> bool {
+    TRAY_READY.load(Ordering::SeqCst)
+}
 
 struct OpenDebounce {
     window: Duration,
@@ -351,6 +357,7 @@ fn run_tray(port: u16, token: String) {
     }
     let tray = match builder.build() {
         Ok(tray) => {
+            TRAY_READY.store(true, Ordering::SeqCst);
             log_line(&format!(
                 "[tray] registered pid={} thread=weir-tray\n",
                 std::process::id()
@@ -358,6 +365,7 @@ fn run_tray(port: u16, token: String) {
             Some(tray)
         }
         Err(err) => {
+            TRAY_READY.store(false, Ordering::SeqCst);
             let line = format!("[tray] tray icon unavailable: {err}\n");
             log_line(&line);
             None
@@ -484,6 +492,7 @@ fn run_tray(port: u16, token: String) {
             }
         }
     }
+    TRAY_READY.store(false, Ordering::SeqCst);
 }
 
 fn tray_tooltip_text(status: &TrayStatus) -> String {

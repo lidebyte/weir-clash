@@ -438,13 +438,7 @@ fn tun_service_upgrade_error(alignment: &tun::ServiceAlignment) -> Option<TunErr
     if !alignment.upgrade_required {
         return None;
     }
-    Some(TunError::new(
-        "TUN_SERVICE_UNAVAILABLE",
-        weir_text!(
-            "Weir TUN 服务已过期或与随包版本不一致；请前往“设置 → 虚拟网卡（TUN）服务”点击“更新服务”后再开启",
-            "Weir TUN service is outdated or differs from the bundled release; open Settings → Virtual adapter (TUN) service and click Update service before enabling"
-        ),
-    ))
+    Some(tun::service_upgrade_required_error())
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -3579,6 +3573,9 @@ impl Supervisor {
     }
 
     fn mark_tun_sync_failure(&mut self, err: &TunError) {
+        if tun::is_service_upgrade_required_error(err) {
+            self.mark_tun_service_upgrade_required("service upgrade required");
+        }
         self.tun_last_error = err.message.clone();
         self.config.checked_at = now();
         self.config.duration_ms = 1;
@@ -4376,8 +4373,13 @@ impl Supervisor {
                 ),
             ));
         }
-        tun::service_protocol()
-            .map_err(|err| TunError::new("TUN_SERVICE_UNAVAILABLE", err.message))?;
+        if let Err(err) = tun::service_protocol() {
+            if tun::is_service_upgrade_required_error(&err) {
+                self.mark_tun_service_upgrade_required("service upgrade required");
+                return Err(err);
+            }
+            return Err(TunError::new("TUN_SERVICE_UNAVAILABLE", err.message));
+        }
         tun::ensure_owner_token(&self.paths)?;
         // Preflight + write the TUN-enabled effective config before touching the live core.
         self.apply_composed_config(true)?;
@@ -4405,14 +4407,21 @@ impl Supervisor {
         self.stop_core();
         let core_path_text = core_path.to_string_lossy().to_string();
         if let Err(err) = tun::start_clash(&self.paths, &yaml, &core_path_text) {
+            let upgrade_required = tun::is_service_upgrade_required_error(&err);
             self.log(format!(
                 "tun start via service failed: {} ({})",
                 err.message, err.code
             ));
             self.tun_last_error = err.message.clone();
+            if upgrade_required {
+                self.mark_tun_service_upgrade_required("service upgrade required");
+            }
             let _ = self.apply_composed_config(false);
             self.restart_normal_core();
             self.flush_dns_cache_best_effort("TUN start failure");
+            if upgrade_required {
+                return Err(err);
+            }
             return Err(TunError::new("TUN_START_FAILED", err.message));
         }
         match self.probe_existing_core() {
@@ -4946,7 +4955,7 @@ impl Supervisor {
     }
 
     fn apply_tun_alignment(&mut self, alignment: &tun::ServiceAlignment) {
-        self.tun_service_version = if self.tun_installed {
+        let next_version = if self.tun_installed {
             if alignment.installed_version.is_empty() {
                 format!("weir-tun-service-ipc v{}", tun::BUNDLED_TUN_SERVICE_VERSION)
             } else {
@@ -4955,14 +4964,35 @@ impl Supervisor {
         } else {
             String::new()
         };
+        let changed = self.tun_service_version != next_version
+            || self.tun_service_epoch != alignment.epoch
+            || self.tun_service_upgrade_required != alignment.upgrade_required
+            || self.tun_service_alignment != alignment.detail;
+        self.tun_service_version = next_version;
         self.tun_service_epoch = alignment.epoch;
         self.tun_service_upgrade_required = alignment.upgrade_required;
         self.tun_service_alignment = alignment.detail.clone();
+        if changed {
+            self.bump_revision();
+        }
         if alignment.upgrade_required {
             self.log(format!(
                 "tun service upgrade required: {}",
                 sanitize_text(&alignment.detail)
             ));
+        }
+    }
+
+    fn mark_tun_service_upgrade_required(&mut self, detail: &str) {
+        let next_detail = if detail.trim().is_empty() {
+            self.tun_service_alignment.clone()
+        } else {
+            detail.to_string()
+        };
+        if !self.tun_service_upgrade_required || self.tun_service_alignment != next_detail {
+            self.tun_service_upgrade_required = true;
+            self.tun_service_alignment = next_detail;
+            self.bump_revision();
         }
     }
 
@@ -6046,6 +6076,7 @@ impl Supervisor {
             revision: self.revision,
             supervisor_pid: std::process::id(),
             supervisor_version: weir_contract::build_info::DISPLAY_VERSION.to_string(),
+            tray_ready: crate::tray::is_ready(),
             core_running: self.core_running,
             healthy: self.healthy,
             meta: self.meta,
@@ -8922,6 +8953,8 @@ mod tests {
             epoch: tun::PROTOCOL_EPOCH,
             revision: tun::MIN_SERVICE_REVISION,
             min_client_revision: 2,
+            binary_sha256: "same".to_string(),
+            seed_and_remote_provider: true,
         };
         let stale = tun::evaluate_alignment(
             true,
@@ -8936,6 +8969,7 @@ mod tests {
         assert!(!tun_core_adoption_allowed(&stale));
         let error = tun_service_upgrade_error(&stale).expect("stale service must be rejected");
         assert_eq!(error.code, "TUN_SERVICE_UNAVAILABLE");
+        assert_eq!(error.message, tun::service_upgrade_required_message());
         assert!(
             error.message.contains("更新服务") || error.message.contains("Update service"),
             "{}",
@@ -8974,6 +9008,75 @@ mod tests {
         sup.guard_tun_service_for_enable(scm, &aligned)
             .expect("aligned service passes enable guard");
         assert!(!sup.tun_service_upgrade_required);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn legacy_tun_service_without_capability_blocks_enable_with_bilingual_guidance() {
+        let home = unique_test_home("tun-legacy-capability");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        sup.core_running = true;
+        sup.healthy = true;
+        sup.tun_enabled = false;
+        let scm = tun::ScmState {
+            installed: true,
+            running: true,
+            pid: None,
+        };
+        let legacy = tun::ServiceProtocolInfo {
+            build_version: tun::BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            epoch: tun::PROTOCOL_EPOCH,
+            revision: 6,
+            min_client_revision: 2,
+            binary_sha256: String::new(),
+            seed_and_remote_provider: false,
+        };
+        let stale = tun::evaluate_alignment(
+            true,
+            true,
+            Some(&legacy),
+            None,
+            Some("bundled-sha"),
+            tun::BUNDLED_TUN_SERVICE_VERSION,
+        );
+        assert!(stale.upgrade_required, "{}", stale.detail);
+        let err = sup
+            .guard_tun_service_for_enable(scm, &stale)
+            .expect_err("legacy service must block enable without disk hash access");
+        assert_eq!(err.code, "TUN_SERVICE_UNAVAILABLE");
+        assert_eq!(err.message, tun::service_upgrade_required_message());
+        assert!(sup.tun_service_upgrade_required);
+        assert!(!sup.tun_enabled, "rejected enable must not mark TUN active");
+
+        let current = tun::ServiceProtocolInfo {
+            build_version: tun::BUNDLED_TUN_SERVICE_VERSION.to_string(),
+            epoch: tun::PROTOCOL_EPOCH,
+            revision: 6,
+            min_client_revision: 2,
+            binary_sha256: "bundled-sha".to_string(),
+            seed_and_remote_provider: true,
+        };
+        let aligned = tun::evaluate_alignment(
+            true,
+            true,
+            Some(&current),
+            None,
+            Some("bundled-sha"),
+            tun::BUNDLED_TUN_SERVICE_VERSION,
+        );
+        assert!(!aligned.upgrade_required, "{}", aligned.detail);
+        sup.guard_tun_service_for_enable(scm, &aligned)
+            .expect("capable service must pass enable guard");
+        assert!(!sup.tun_service_upgrade_required);
+
+        let legacy_error = tun::service_upgrade_required_error();
+        sup.mark_tun_sync_failure(&legacy_error);
+        assert!(sup.tun_service_upgrade_required);
+        assert_eq!(sup.tun_last_error, tun::service_upgrade_required_message());
+        assert!(
+            !sup.tun_last_error.contains("copied asset")
+                && !sup.tun_last_error.contains("remote provider")
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
