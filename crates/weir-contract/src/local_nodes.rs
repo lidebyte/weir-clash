@@ -458,9 +458,12 @@ pub fn looks_like_clash_yaml(text: &str) -> bool {
         };
         if !value.is_empty() {
             let inline_ok = if key == "rules" {
-                value.starts_with('[')
+                value.starts_with('[') || value.starts_with('&') || value.starts_with('*')
             } else {
-                value.starts_with('[') || value.starts_with('{') || value.starts_with('&')
+                value.starts_with('[')
+                    || value.starts_with('{')
+                    || value.starts_with('&')
+                    || value.starts_with('*')
             };
             if inline_ok {
                 return true;
@@ -1584,6 +1587,27 @@ mod tests {
                 .unwrap_or("")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn clash_yaml_classifier_accepts_anchor_alias_and_merge_forms() {
+        for raw in [
+            "proxies: *nodes\n",
+            "proxy-groups: *groups\n",
+            "rule-providers: *providers\n",
+            "rules: *rules\n",
+            "rules: &rules\n  - MATCH,DIRECT\n",
+            "proxies:\n  - <<: *base\n    name: A\n  - *base\n",
+        ] {
+            assert!(
+                looks_like_clash_yaml(raw),
+                "anchored Clash YAML must classify: {raw}"
+            );
+            match detect_import(raw).expect("anchored YAML import classification") {
+                ImportInput::Yaml(text) => assert!(!text.is_empty()),
+                other => panic!("expected YAML for {raw}: {other:?}"),
+            }
+        }
     }
 
     #[test]

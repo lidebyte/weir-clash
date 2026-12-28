@@ -495,6 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn anchored_yaml_preview_is_classified_as_local_yaml() {
+        let raw = "node_defaults: &base\n  type: trojan\n  server: a.example.test\n  port: 443\n  password: p\nproxies:\n  - <<: *base\n    name: Anchored\n";
+        let pending = pending_from_text(raw).expect("anchored YAML recognized");
+        assert!(matches!(pending, PendingImport::Yaml { .. }));
+        assert!(!pending.summary().contains("a.example.test"));
+        assert!(!pending.detail().contains("password"));
+        let alias_section = "nodes: &nodes\n  - { name: A, type: trojan, server: a.example.test, port: 443, password: p }\nproxies: *nodes\n";
+        assert!(matches!(
+            pending_from_text(alias_section).expect("aliased section recognized"),
+            PendingImport::Yaml { .. }
+        ));
+    }
+
+    #[test]
     fn remote_preview_never_includes_url_userinfo_path_or_query() {
         let pending = pending_from_text("https://user:pass@sub.example.test/path?k=v")
             .expect("remote preview");

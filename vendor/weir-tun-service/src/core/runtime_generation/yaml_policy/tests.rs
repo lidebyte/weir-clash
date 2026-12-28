@@ -108,6 +108,58 @@ proxy-providers:
 }
 
 #[test]
+fn flattened_anchor_subscription_yaml_is_accepted() {
+    let yaml = r#"mode: rule
+mixed-port: 7890
+bind-address: 127.0.0.1
+allow-lan: false
+external-controller: 127.0.0.1:9090
+secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+proxies:
+  - name: "Anchor Node"
+    type: trojan
+    server: a.example.test
+    port: 443
+    password: p
+  - name: "Multi Merge Node"
+    type: trojan
+    server: a.example.test
+    port: 443
+    password: p2
+    sni: edge.example.test
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: ["Anchor Node", "Multi Merge Node", DIRECT]
+rules:
+  - "DOMAIN-SUFFIX,example.test,PROXY"
+  - "MATCH,PROXY"
+rule-providers:
+  ads:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://rules.example.test/ads.yaml
+    path: ./ruleset/ads.yaml
+    interval: 86400
+  merged:
+    type: http
+    behavior: domain
+    format: yaml
+    url: https://rules.example.test/ads.yaml
+    path: ./ruleset/merged.yaml
+    interval: 86400
+"#;
+    let sanitized = assert_accepted(yaml);
+    assert!(
+        sanitized.contains("Anchor Node"),
+        "cleaned proxies must survive"
+    );
+    assert!(sanitized.contains("path: \"ruleset/merged.yaml\""));
+    assert!(!sanitized.contains("<<"));
+}
+
+#[test]
 fn valid_tun_style_yaml_with_crlf_is_accepted() {
     let yaml = "mode: rule\r\nmixed-port: 7890\r\nbind-address: 127.0.0.1\r\nallow-lan: false\r\nexternal-controller: 127.0.0.1:9090\r\nrule-providers:\r\n  reject:\r\n    type: http\r\n    url: https://rules.example.test/reject.yaml\r\n    path: ./ruleset/reject.yaml\r\n";
     let sanitized = assert_accepted(yaml);

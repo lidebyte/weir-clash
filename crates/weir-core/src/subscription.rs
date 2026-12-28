@@ -2,16 +2,23 @@
 //! `Subscription-Userinfo` parsing, tolerant cleaning before `mihomo -t`,
 //! multi-subscription storage and last-good retention.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
+use serde::Deserializer as SerdeDeserializer;
+use serde::de::{
+    DeserializeSeed, EnumAccess, Error as DeError, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use serde_yaml::Value as YamlValue;
+use serde_yaml::value::{Tag, TaggedValue};
 use sha2::{Digest, Sha256};
 use weir_contract::local_nodes::{
     ImportError as LocalImportError, TextDecodeError, decode_text_bytes, looks_like_clash_yaml,
@@ -1658,14 +1665,6 @@ fn decode_subscription_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn is_yaml_mapping_text(raw: &str) -> bool {
-    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    matches!(
-        serde_yaml::from_str::<YamlValue>(stripped),
-        Ok(YamlValue::Mapping(_))
-    )
-}
-
 fn singbox_subscription_error() -> String {
     weir_text!(
         "订阅内容是 Sing-box JSON 配置，暂不支持；请转换为 Clash/mihomo YAML 后再导入；已保留上一份可用配置",
@@ -1700,10 +1699,18 @@ fn clean_remote_subscription(raw: &str) -> Result<CleanOutcome, String> {
     if looks_like_clash_yaml(stripped) {
         return clean_subscription(stripped);
     }
-    // Only parse generic YAML mappings after the bounded alias/quote precheck
-    // so malformed input cannot trigger an unchecked YAML parser pass.
-    if yaml_precheck(stripped).is_ok() && is_yaml_mapping_text(stripped) {
-        return clean_subscription(stripped);
+    // Only probe generic YAML mappings after the bounded structure precheck
+    // and with the bounded anchor-aware parser, so malformed or explosive
+    // input cannot trigger an unchecked YAML parser pass.
+    if yaml_precheck(stripped).is_ok() {
+        match parse_bounded_yaml_value(stripped, YAML_BUDGET_LIMITS) {
+            Ok(YamlValue::Mapping(_)) => return clean_subscription(stripped),
+            Ok(_) => {}
+            Err(err @ (BoundedYamlError::Limit | BoundedYamlError::Depth)) => {
+                return Err(bounded_yaml_error_message(err));
+            }
+            Err(BoundedYamlError::Invalid | BoundedYamlError::Merge) => {}
+        }
     }
     let Some(decoded_bytes) = decode_subscription_base64(stripped) else {
         return Err(weir_text!(
@@ -1852,6 +1859,349 @@ const YAML_MAX_FLOW_DEPTH: usize = 32;
 const YAML_MAX_INDENT: usize = 128;
 const YAML_MAX_LINES: usize = 100_000;
 const YAML_MAX_NODES: usize = 200_000;
+const YAML_MAX_EXPANDED_BYTES: usize = SUBSCRIPTION_MAX_BYTES;
+
+const YAML_BUDGET_NODES: &str = "weir-yaml-budget:nodes";
+const YAML_BUDGET_BYTES: &str = "weir-yaml-budget:bytes";
+const YAML_BUDGET_DEPTH: &str = "weir-yaml-budget:depth";
+
+#[derive(Clone, Copy)]
+struct YamlBudgetLimits {
+    max_nodes: usize,
+    max_bytes: usize,
+    max_depth: usize,
+}
+
+const YAML_BUDGET_LIMITS: YamlBudgetLimits = YamlBudgetLimits {
+    max_nodes: YAML_MAX_NODES,
+    max_bytes: YAML_MAX_EXPANDED_BYTES,
+    max_depth: YAML_MAX_FLOW_DEPTH,
+};
+
+#[derive(Clone, Copy, Default)]
+struct YamlBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundedYamlError {
+    Invalid,
+    Limit,
+    Depth,
+    Merge,
+}
+
+fn yaml_expansion_limit_error() -> String {
+    weir_text!(
+        "订阅 YAML 锚点展开超过安全上限（节点数或展开体积）；已保留上一份可用配置",
+        "Subscription YAML anchor expansion exceeded the safety limit (node count or expanded size); the last-good profile was kept"
+    )
+    .to_string()
+}
+
+fn yaml_depth_limit_error() -> String {
+    weir_text!(
+        "订阅 YAML 嵌套过深或存在循环引用；已保留上一份可用配置",
+        "Subscription YAML nesting is too deep or contains a cyclic reference; the last-good profile was kept"
+    )
+    .to_string()
+}
+
+fn yaml_merge_error() -> String {
+    weir_text!(
+        "订阅 YAML 合并键（<<）格式无效；已保留上一份可用配置",
+        "Subscription YAML merge key (`<<`) is invalid; the last-good profile was kept"
+    )
+    .to_string()
+}
+
+fn yaml_output_limit_error() -> String {
+    weir_text!(
+        "清洗后的订阅 YAML 超过 4 MiB 上限；已保留上一份可用配置",
+        "Cleaned subscription YAML exceeded the 4 MiB limit; the last-good profile was kept"
+    )
+    .to_string()
+}
+
+fn bounded_yaml_error_message(err: BoundedYamlError) -> String {
+    match err {
+        BoundedYamlError::Limit => yaml_expansion_limit_error(),
+        BoundedYamlError::Depth => yaml_depth_limit_error(),
+        BoundedYamlError::Merge => yaml_merge_error(),
+        BoundedYamlError::Invalid => weir_text!(
+            "订阅内容不是有效的 YAML；已保留上一份可用配置",
+            "Subscription content is not valid YAML; the last-good profile was kept"
+        )
+        .to_string(),
+    }
+}
+
+fn classify_bounded_yaml_error(message: &str) -> BoundedYamlError {
+    if message.contains(YAML_BUDGET_DEPTH) {
+        BoundedYamlError::Depth
+    } else if message.contains(YAML_BUDGET_NODES)
+        || message.contains(YAML_BUDGET_BYTES)
+        || message.contains("repetition limit exceeded")
+    {
+        BoundedYamlError::Limit
+    } else if message.contains("recursion limit exceeded") {
+        BoundedYamlError::Depth
+    } else {
+        BoundedYamlError::Invalid
+    }
+}
+
+fn budget_error<E: DeError>(marker: &'static str) -> E {
+    E::custom(marker)
+}
+
+struct BoundedYamlSeed<'a> {
+    budget: &'a Cell<YamlBudget>,
+    limits: YamlBudgetLimits,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedYamlSeed<'_> {
+    type Value = YamlValue;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: SerdeDeserializer<'de>,
+    {
+        if self.depth > self.limits.max_depth {
+            return Err(budget_error(YAML_BUDGET_DEPTH));
+        }
+        let mut budget = self.budget.get();
+        budget.nodes = budget.nodes.saturating_add(1);
+        if budget.nodes > self.limits.max_nodes {
+            return Err(budget_error(YAML_BUDGET_NODES));
+        }
+        self.budget.set(budget);
+        deserializer.deserialize_any(BoundedYamlVisitor {
+            budget: self.budget,
+            limits: self.limits,
+            depth: self.depth,
+        })
+    }
+}
+
+struct BoundedYamlVisitor<'a> {
+    budget: &'a Cell<YamlBudget>,
+    limits: YamlBudgetLimits,
+    depth: usize,
+}
+
+impl BoundedYamlVisitor<'_> {
+    fn add_bytes<E: DeError>(&self, bytes: usize) -> Result<(), E> {
+        let mut budget = self.budget.get();
+        budget.bytes = budget.bytes.saturating_add(bytes);
+        if budget.bytes > self.limits.max_bytes {
+            return Err(budget_error(YAML_BUDGET_BYTES));
+        }
+        self.budget.set(budget);
+        Ok(())
+    }
+
+    fn child_seed(&self) -> BoundedYamlSeed<'_> {
+        BoundedYamlSeed {
+            budget: self.budget,
+            limits: self.limits,
+            depth: self.depth + 1,
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedYamlVisitor<'_> {
+    type Value = YamlValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: DeError>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(YamlValue::Bool(value))
+    }
+
+    fn visit_i64<E: DeError>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(YamlValue::Number(value.into()))
+    }
+
+    fn visit_u64<E: DeError>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(YamlValue::Number(value.into()))
+    }
+
+    fn visit_f64<E: DeError>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(YamlValue::Number(value.into()))
+    }
+
+    fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+        self.add_bytes(value.len())?;
+        Ok(YamlValue::String(value.to_owned()))
+    }
+
+    fn visit_string<E: DeError>(self, value: String) -> Result<Self::Value, E> {
+        self.add_bytes(value.len())?;
+        Ok(YamlValue::String(value))
+    }
+
+    fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
+        Ok(YamlValue::Null)
+    }
+
+    fn visit_none<E: DeError>(self) -> Result<Self::Value, E> {
+        Ok(YamlValue::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: SerdeDeserializer<'de>,
+    {
+        self.child_seed().deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = sequence.next_element_seed(self.child_seed())? {
+            items.push(item);
+        }
+        Ok(YamlValue::Sequence(items))
+    }
+
+    fn visit_map<A>(self, mut mapping: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut out = serde_yaml::Mapping::new();
+        while let Some(key) = mapping.next_key_seed(self.child_seed())? {
+            let value = mapping.next_value_seed(self.child_seed())?;
+            if out.insert(key, value).is_some() {
+                return Err(<A::Error as DeError>::custom("duplicate entry"));
+            }
+        }
+        Ok(YamlValue::Mapping(out))
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: EnumAccess<'de>,
+    {
+        let (tag, variant) = data.variant_seed(BoundedTagSeed {
+            budget: self.budget,
+            limits: self.limits,
+        })?;
+        let value = variant.newtype_variant_seed(self.child_seed())?;
+        Ok(YamlValue::Tagged(Box::new(TaggedValue { tag, value })))
+    }
+}
+
+struct BoundedTagSeed<'a> {
+    budget: &'a Cell<YamlBudget>,
+    limits: YamlBudgetLimits,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedTagSeed<'_> {
+    type Value = Tag;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: SerdeDeserializer<'de>,
+    {
+        deserializer.deserialize_string(BoundedTagVisitor {
+            budget: self.budget,
+            limits: self.limits,
+        })
+    }
+}
+
+struct BoundedTagVisitor<'a> {
+    budget: &'a Cell<YamlBudget>,
+    limits: YamlBudgetLimits,
+}
+
+impl BoundedTagVisitor<'_> {
+    fn add_bytes<E: DeError>(&self, bytes: usize) -> Result<(), E> {
+        let mut budget = self.budget.get();
+        budget.bytes = budget.bytes.saturating_add(bytes);
+        if budget.bytes > self.limits.max_bytes {
+            return Err(budget_error(YAML_BUDGET_BYTES));
+        }
+        self.budget.set(budget);
+        Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedTagVisitor<'_> {
+    type Value = Tag;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a YAML tag string")
+    }
+
+    fn visit_str<E: DeError>(self, value: &str) -> Result<Self::Value, E> {
+        self.visit_string(value.to_owned())
+    }
+
+    fn visit_string<E: DeError>(self, value: String) -> Result<Self::Value, E> {
+        if value.is_empty() {
+            return Err(E::custom("empty YAML tag is not allowed"));
+        }
+        self.add_bytes(value.len())?;
+        Ok(Tag::new(value))
+    }
+}
+
+fn parse_bounded_yaml_value(
+    raw: &str,
+    limits: YamlBudgetLimits,
+) -> Result<YamlValue, BoundedYamlError> {
+    let budget = Cell::new(YamlBudget::default());
+    let deserializer = serde_yaml::Deserializer::from_str(raw);
+    let seed = BoundedYamlSeed {
+        budget: &budget,
+        limits,
+        depth: 0,
+    };
+    match seed.deserialize(deserializer) {
+        Ok(value) => Ok(value),
+        Err(err) => Err(classify_bounded_yaml_error(&err.to_string())),
+    }
+}
+
+const YAML_MAX_MERGE_ROUNDS: usize = YAML_MAX_FLOW_DEPTH;
+
+fn yaml_contains_merge_key(value: &YamlValue) -> bool {
+    match value {
+        YamlValue::Mapping(map) => map.iter().any(|(key, value)| {
+            key.as_str() == Some("<<")
+                || yaml_contains_merge_key(key)
+                || yaml_contains_merge_key(value)
+        }),
+        YamlValue::Sequence(items) => items.iter().any(yaml_contains_merge_key),
+        YamlValue::Tagged(tagged) => yaml_contains_merge_key(&tagged.value),
+        _ => false,
+    }
+}
+
+fn parse_bounded_yaml_document(
+    raw: &str,
+    limits: YamlBudgetLimits,
+) -> Result<YamlValue, BoundedYamlError> {
+    let mut doc = parse_bounded_yaml_value(raw, limits)?;
+    for _ in 0..YAML_MAX_MERGE_ROUNDS {
+        if !yaml_contains_merge_key(&doc) {
+            return Ok(doc);
+        }
+        doc.apply_merge().map_err(|_| BoundedYamlError::Merge)?;
+    }
+    if yaml_contains_merge_key(&doc) {
+        return Err(BoundedYamlError::Merge);
+    }
+    Ok(doc)
+}
 
 fn yaml_precheck(raw: &str) -> Result<(), String> {
     if raw.len() > SUBSCRIPTION_MAX_BYTES {
@@ -1976,25 +2326,6 @@ fn yaml_precheck(raw: &str) -> Result<(), String> {
             }
             ' ' | '\t' | '\r' => {
                 prev_was_space = true;
-            }
-            '&' | '*' => {
-                let at_token_start = prev_nonspace.is_none()
-                    || (prev_was_space
-                        && prev_nonspace
-                            .is_some_and(|prev| matches!(prev, ':' | '-' | ',' | '[' | '{' | '?')));
-                if at_token_start
-                    && chars.peek().is_some_and(|next| {
-                        !next.is_whitespace() && !matches!(next, '[' | ']' | '{' | '}' | ',')
-                    })
-                {
-                    return Err(weir_text!(
-                        "订阅 YAML 不允许锚点或别名（& / *）",
-                        "Subscription YAML anchors and aliases (& / *) are not allowed"
-                    )
-                    .to_string());
-                }
-                prev_nonspace = Some(ch);
-                prev_was_space = false;
             }
             _ => {
                 prev_nonspace = Some(ch);
@@ -2366,13 +2697,8 @@ fn group_has_provider_use(map: &serde_yaml::Mapping, proxy_providers: &BTreeSet<
 fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, String> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     yaml_precheck(raw)?;
-    let mut doc: YamlValue = serde_yaml::from_str(raw).map_err(|_| {
-        weir_text!(
-            "订阅内容不是有效的 YAML；已保留上一份可用配置",
-            "Subscription content is not valid YAML; the last-good profile was kept"
-        )
-        .to_string()
-    })?;
+    let mut doc =
+        parse_bounded_yaml_document(raw, YAML_BUDGET_LIMITS).map_err(bounded_yaml_error_message)?;
     let mut node_count = 0usize;
     if !yaml_node_count(&doc, 0, &mut node_count) {
         return Err(weir_text!(
@@ -2642,6 +2968,9 @@ fn clean_subscription_with(raw: &str, mode: CleanMode) -> Result<CleanOutcome, S
         });
     }
     let yaml = serde_yaml::to_string(&doc).map_err(|e| e.to_string())?;
+    if yaml.len() > SUBSCRIPTION_MAX_BYTES {
+        return Err(yaml_output_limit_error());
+    }
     Ok(CleanOutcome {
         yaml,
         total_proxies,
@@ -2678,6 +3007,25 @@ mod tests {
     const MOCK_LISTENER_POLL_INTERVAL: Duration = Duration::from_millis(5);
     const MAX_MOCK_HEADER_BYTES: usize = 64 * 1024;
     const MAX_MOCK_BODY_BYTES: usize = 1024 * 1024;
+
+    fn assert_no_yaml_merge_keys(value: &YamlValue) {
+        match value {
+            YamlValue::Sequence(items) => {
+                for item in items {
+                    assert_no_yaml_merge_keys(item);
+                }
+            }
+            YamlValue::Mapping(map) => {
+                for (key, value) in map {
+                    assert_ne!(key.as_str(), Some("<<"));
+                    assert_no_yaml_merge_keys(key);
+                    assert_no_yaml_merge_keys(value);
+                }
+            }
+            YamlValue::Tagged(tagged) => assert_no_yaml_merge_keys(&tagged.value),
+            _ => {}
+        }
+    }
 
     struct MockServerHandle {
         stop: Arc<AtomicBool>,
@@ -3460,12 +3808,13 @@ rules:
     }
 
     #[test]
-    fn rejects_yaml_anchors_aliases_and_deep_flow_nesting() {
+    fn accepts_yaml_anchors_and_rejects_unknown_alias_and_deep_flow_nesting() {
         let anchored = r#"
 proxies: &nodes
   - { name: "ok", type: trojan, server: a.test, port: 443, password: p }
 "#;
-        assert!(clean_subscription(anchored).is_err());
+        let cleaned = clean_subscription(anchored).expect("anchored sequence must clean");
+        assert_eq!(cleaned.total_proxies, 1);
         let aliased = r#"
 proxies:
   - *nodes
@@ -4886,7 +5235,7 @@ rules:
     }
 
     #[test]
-    fn dirty_corpus_yaml_anchors_and_merge_keys_are_rejected() {
+    fn dirty_corpus_yaml_anchor_merge_forms_are_safely_flattened() {
         let anchored = r#"
 base: &base
   type: trojan
@@ -4897,19 +5246,522 @@ proxies:
   - <<: *base
     name: merged
 "#;
-        assert!(
-            clean_subscription(anchored).is_err(),
-            "YAML anchors/merge keys must be rejected before parsing"
-        );
+        let cleaned = clean_subscription(anchored).expect("merge key must clean");
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        assert_no_yaml_merge_keys(&doc);
+        let proxy = doc
+            .as_mapping()
+            .unwrap()
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .and_then(|items| items.first())
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(map_str(proxy, "name"), Some("merged"));
+        assert_eq!(map_str(proxy, "server"), Some("a.example.test"));
         let aliased = r#"
 anchors:
   name: &node_name alias
 proxies:
   - { name: *node_name, type: trojan, server: a.example.test, port: 443, password: p }
 "#;
+        let cleaned = clean_subscription(aliased).expect("scalar alias must clean");
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        assert_no_yaml_merge_keys(&doc);
+        let proxy = doc
+            .as_mapping()
+            .unwrap()
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .and_then(|items| items.first())
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(map_str(proxy, "name"), Some("alias"));
+    }
+
+    #[test]
+    fn yaml_anchors_aliases_and_merge_keys_clean_into_flat_profile() {
+        let raw = r#"
+provider_url: &provider_url "https://rules.example.test/ads.yaml"
+proxy_defaults: &proxy_defaults
+  type: trojan
+  server: a.example.test
+  port: 443
+  password: p
+edge_defaults: &edge_defaults
+  sni: edge.example.test
+node_name: &node_name "Anchor Node"
+node_two_name: &node_two_name "Multi Merge Node"
+group_defaults: &group_defaults
+  type: select
+  proxies: [*node_name, *node_two_name, DIRECT]
+provider_defaults: &provider_defaults
+  type: http
+  behavior: domain
+  format: yaml
+  url: *provider_url
+  interval: 86400
+path_defaults: &path_defaults
+  path: ./ruleset/merged.yaml
+rule_defaults: &rule_defaults
+  - "DOMAIN-SUFFIX,example.test,PROXY"
+  - "MATCH,PROXY"
+proxies:
+  - <<: *proxy_defaults
+    name: *node_name
+  - <<: [*proxy_defaults, *edge_defaults]
+    name: *node_two_name
+    password: p2
+proxy-groups:
+  - <<: *group_defaults
+    name: PROXY
+rule-providers:
+  ads:
+    <<: *provider_defaults
+    path: ./ruleset/ads.yaml
+  merged:
+    <<: [*provider_defaults, *path_defaults]
+rules: *rule_defaults
+"#;
+        let cleaned = clean_subscription(raw).expect("anchored subscription must clean");
+        assert_eq!(cleaned.total_proxies, 2);
+        assert_eq!(cleaned.skipped_count(), 0);
+        assert_no_yaml_merge_keys(&(serde_yaml::from_str::<YamlValue>(&cleaned.yaml).unwrap()));
+        for marker in ["&proxy_defaults", "*proxy_defaults", "*node_name", "<<:"] {
+            assert!(
+                !cleaned.yaml.contains(marker),
+                "flattened output must not retain {marker}"
+            );
+        }
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        for stripped in [
+            "proxy_defaults",
+            "edge_defaults",
+            "group_defaults",
+            "rule_defaults",
+        ] {
+            assert!(!root.contains_key(yaml_key(stripped)));
+        }
+        let proxies = root
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        let first = proxies[0].as_mapping().unwrap();
+        assert_eq!(map_str(first, "name"), Some("Anchor Node"));
+        assert_eq!(map_str(first, "type"), Some("trojan"));
+        assert_eq!(map_str(first, "server"), Some("a.example.test"));
+        assert_eq!(proxy_port(first), Some(443));
+        assert_eq!(map_str(first, "password"), Some("p"));
+        let second = proxies[1].as_mapping().unwrap();
+        assert_eq!(map_str(second, "name"), Some("Multi Merge Node"));
+        assert_eq!(map_str(second, "server"), Some("a.example.test"));
+        assert_eq!(proxy_port(second), Some(443));
+        assert_eq!(map_str(second, "sni"), Some("edge.example.test"));
+        assert_eq!(map_str(second, "password"), Some("p2"));
+        let groups = root
+            .get(yaml_key("proxy-groups"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        let group = groups[0].as_mapping().unwrap();
+        assert_eq!(map_str(group, "name"), Some("PROXY"));
+        let members: Vec<&str> = group
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap()
+            .iter()
+            .filter_map(YamlValue::as_str)
+            .collect();
+        assert_eq!(members, vec!["Anchor Node", "Multi Merge Node", "DIRECT"]);
+        let providers = root
+            .get(yaml_key("rule-providers"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        let ads = providers
+            .get(yaml_key("ads"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(map_str(ads, "type"), Some("http"));
+        assert_eq!(map_str(ads, "path"), Some("ruleset/ads.yaml"));
+        let merged = providers
+            .get(yaml_key("merged"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(map_str(merged, "type"), Some("http"));
+        assert_eq!(
+            map_str(merged, "url"),
+            Some("https://rules.example.test/ads.yaml")
+        );
+        assert_eq!(map_str(merged, "path"), Some("ruleset/merged.yaml"));
+        let rules = root
+            .get(yaml_key("rules"))
+            .and_then(YamlValue::as_sequence)
+            .unwrap();
+        let rules: Vec<&str> = rules.iter().filter_map(YamlValue::as_str).collect();
+        assert_eq!(
+            rules,
+            vec!["DOMAIN-SUFFIX,example.test,PROXY", "MATCH,PROXY"]
+        );
+        let remote = clean_remote_subscription(raw).expect("remote anchored profile must clean");
+        assert_eq!(remote.total_proxies, 2);
+    }
+
+    #[test]
+    fn local_import_supports_anchor_templates_and_sanitized_overlays() {
+        let raw = r#"
+shared_dns: &shared_dns
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip
+node_defaults: &node_defaults
+  type: trojan
+  server: local.example.test
+  port: 443
+  password: p
+proxies:
+  - <<: *node_defaults
+    name: Local Anchor Node
+proxy-groups:
+  - &group_base
+    name: PROXY
+    type: select
+    proxies: ["Local Anchor Node", DIRECT]
+rules: &rule_list
+  - "MATCH,PROXY"
+dns: *shared_dns
+sniffer:
+  enable: true
+"#;
+        let cleaned = clean_local_import(raw).expect("anchored local YAML must clean");
+        assert_eq!(cleaned.total_proxies, 1);
+        assert_no_yaml_merge_keys(&(serde_yaml::from_str::<YamlValue>(&cleaned.yaml).unwrap()));
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        let root = doc.as_mapping().unwrap();
+        let dns = root
+            .get(yaml_key("dns"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(
+            dns.get(yaml_key("enable")).and_then(YamlValue::as_bool),
+            Some(true)
+        );
+        assert!(dns.get(yaml_key("listen")).is_none());
         assert!(
-            clean_subscription(aliased).is_err(),
-            "YAML aliases must be rejected before parsing"
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("dns.listen"))
+        );
+        let sniffer = root
+            .get(yaml_key("sniffer"))
+            .and_then(YamlValue::as_mapping)
+            .unwrap();
+        assert_eq!(
+            sniffer.get(yaml_key("enable")).and_then(YamlValue::as_bool),
+            Some(true)
+        );
+        assert!(root.get(yaml_key("shared_dns")).is_none());
+        assert!(root.get(yaml_key("node_defaults")).is_none());
+    }
+
+    #[test]
+    fn yaml_chained_merge_keys_expand_and_strip_hidden_top_level_fields() {
+        let raw = r#"
+base: &base
+  external-controller: 0.0.0.0:9090
+  external-ui: dashboard
+  geox-url: https://geo.example.test/mmdb
+  rules:
+    - "MATCH,PROXY"
+mid: &mid
+  <<: *base
+  secret: "hidden"
+<<: *mid
+proxy_base: &proxy_base
+  type: trojan
+  server: chain.example.test
+  port: 443
+  password: p
+proxy_mid: &proxy_mid
+  <<: *proxy_base
+  sni: edge.example.test
+proxies:
+  - <<: *proxy_mid
+    name: Chained Node
+"#;
+        let cleaned = clean_subscription(raw).expect("chained merge keys must clean");
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        assert_no_yaml_merge_keys(&doc);
+        let root = doc.as_mapping().unwrap();
+        for stripped in ["external-controller", "external-ui", "geox-url", "secret"] {
+            assert!(
+                root.get(yaml_key(stripped)).is_none(),
+                "hidden dangerous key `{stripped}` must be stripped"
+            );
+        }
+        let rules = root
+            .get(yaml_key("rules"))
+            .and_then(YamlValue::as_sequence)
+            .expect("chained merge must preserve allowed top-level rules");
+        let rule_values: Vec<&str> = rules.iter().filter_map(YamlValue::as_str).collect();
+        assert_eq!(rule_values, vec!["MATCH,PROXY"]);
+        let proxy = root
+            .get(yaml_key("proxies"))
+            .and_then(YamlValue::as_sequence)
+            .and_then(|items| items.first())
+            .and_then(YamlValue::as_mapping)
+            .expect("chained proxy must remain usable");
+        assert_eq!(map_str(proxy, "name"), Some("Chained Node"));
+        assert_eq!(map_str(proxy, "type"), Some("trojan"));
+        assert_eq!(map_str(proxy, "server"), Some("chain.example.test"));
+        assert_eq!(proxy_port(proxy), Some(443));
+        assert_eq!(map_str(proxy, "password"), Some("p"));
+        assert_eq!(map_str(proxy, "sni"), Some("edge.example.test"));
+        for expected_warning in ["external-controller", "external-ui", "geox-url"] {
+            assert!(
+                cleaned
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains(expected_warning)),
+                "hidden top-level key `{expected_warning}` must be recorded"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_chained_merge_keys_do_not_hide_dns_listen_or_provider_path() {
+        let raw = r#"
+dns_base: &dns_base
+  enable: true
+  listen: 0.0.0.0:53
+  enhanced-mode: fake-ip
+dns_mid: &dns_mid
+  <<: *dns_base
+  fallback:
+    - "https://dns.example.test/dns-query"
+dns:
+  <<: *dns_mid
+provider_base: &provider_base
+  path: ../../escape.yaml
+  interval: 86400
+provider_mid: &provider_mid
+  <<: *provider_base
+  behavior: domain
+rule-providers:
+  ads:
+    type: http
+    url: https://rules.example.test/ads.yaml
+    <<: *provider_mid
+proxies:
+  - { name: Local Node, type: trojan, server: local.example.test, port: 443, password: p }
+"#;
+        let cleaned = clean_local_import(raw).expect("chained local anchors must clean");
+        let doc: YamlValue = serde_yaml::from_str(&cleaned.yaml).unwrap();
+        assert_no_yaml_merge_keys(&doc);
+        let root = doc.as_mapping().unwrap();
+        let dns = root
+            .get(yaml_key("dns"))
+            .and_then(YamlValue::as_mapping)
+            .expect("dns mapping");
+        assert_eq!(
+            dns.get(yaml_key("enable")).and_then(YamlValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            dns.get(yaml_key("enhanced-mode"))
+                .and_then(YamlValue::as_str),
+            Some("fake-ip")
+        );
+        assert!(
+            dns.get(yaml_key("listen")).is_none(),
+            "nested merge must not hide dns.listen"
+        );
+        let fallback = dns
+            .get(yaml_key("fallback"))
+            .and_then(YamlValue::as_sequence)
+            .expect("fallback from chained merge");
+        assert_eq!(
+            fallback.first().and_then(YamlValue::as_str),
+            Some("https://dns.example.test/dns-query")
+        );
+        let providers = root
+            .get(yaml_key("rule-providers"))
+            .and_then(YamlValue::as_mapping)
+            .expect("rule providers");
+        let ads = providers
+            .get(yaml_key("ads"))
+            .and_then(YamlValue::as_mapping)
+            .expect("provider entry must survive");
+        assert_eq!(map_str(ads, "type"), Some("http"));
+        assert_eq!(
+            map_str(ads, "url"),
+            Some("https://rules.example.test/ads.yaml")
+        );
+        assert_eq!(map_str(ads, "behavior"), Some("domain"));
+        assert_eq!(
+            ads.get(yaml_key("interval")).and_then(YamlValue::as_u64),
+            Some(86400)
+        );
+        assert!(
+            ads.get(yaml_key("path")).is_none(),
+            "nested merge must not hide unsafe provider path"
+        );
+        assert!(
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("dns.listen"))
+        );
+        assert!(
+            cleaned
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("provider path"))
+        );
+    }
+
+    #[test]
+    fn yaml_serialized_output_exceeding_limit_is_rejected() {
+        let mut raw = String::from(
+            "proxies:\n  - name: size\n    type: trojan\n    server: a.example.test\n    port: 443\n    password: p\n    extra: ",
+        );
+        for _ in 0..24 {
+            raw.push('[');
+        }
+        for index in 0..90_000 {
+            if index > 0 {
+                raw.push(',');
+            }
+            raw.push_str("null");
+        }
+        for _ in 0..24 {
+            raw.push(']');
+        }
+        raw.push('\n');
+        assert!(
+            raw.len() < SUBSCRIPTION_MAX_BYTES,
+            "fixture input must stay within the 4 MiB request limit"
+        );
+        let expected = weir_text!(
+            "清洗后的订阅 YAML 超过 4 MiB 上限；已保留上一份可用配置",
+            "Cleaned subscription YAML exceeded the 4 MiB limit; the last-good profile was kept"
+        )
+        .to_string();
+        match clean_subscription(&raw) {
+            Ok(outcome) => panic!(
+                "serialized output of {} bytes must be rejected before persist",
+                outcome.yaml.len()
+            ),
+            Err(err) => assert_eq!(err, expected),
+        }
+        assert_eq!(clean_local_import(&raw).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn yaml_anchor_expansion_bombs_cycles_and_budget_limits_are_rejected() {
+        let expected_expansion = weir_text!(
+            "订阅 YAML 锚点展开超过安全上限（节点数或展开体积）；已保留上一份可用配置",
+            "Subscription YAML anchor expansion exceeded the safety limit (node count or expanded size); the last-good profile was kept"
+        )
+        .to_string();
+        let expected_depth = weir_text!(
+            "订阅 YAML 嵌套过深或存在循环引用；已保留上一份可用配置",
+            "Subscription YAML nesting is too deep or contains a cyclic reference; the last-good profile was kept"
+        )
+        .to_string();
+        let expected_merge = weir_text!(
+            "订阅 YAML 合并键（<<）格式无效；已保留上一份可用配置",
+            "Subscription YAML merge key (`<<`) is invalid; the last-good profile was kept"
+        )
+        .to_string();
+
+        let mut laughs = String::from("a: &a [lol, lol, lol, lol, lol, lol, lol, lol, lol]\n");
+        for level in 1..=8u8 {
+            let previous = (b'a' + level - 1) as char;
+            let current = (b'a' + level) as char;
+            laughs.push_str(&format!(
+                "{current}: &{current} [*{previous}, *{previous}, *{previous}, *{previous}, *{previous}, *{previous}, *{previous}, *{previous}, *{previous}]\n"
+            ));
+        }
+        laughs.push_str(
+            "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+        );
+        assert_eq!(clean_subscription(&laughs).unwrap_err(), expected_expansion);
+
+        let cyclic = "loop: &loop [*loop]\nproxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        assert_eq!(clean_subscription(cyclic).unwrap_err(), expected_depth);
+
+        let mut volume = String::from("blob: &blob \"");
+        volume.push_str(&"x".repeat(1024));
+        volume.push_str("\"\nitems:\n");
+        for _ in 0..5000 {
+            volume.push_str("  - *blob\n");
+        }
+        volume.push_str(
+            "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+        );
+        assert_eq!(clean_subscription(&volume).unwrap_err(), expected_expansion);
+
+        let mut nested = String::from("n0: &n0 { value: 1 }\n");
+        for level in 1..=36usize {
+            nested.push_str(&format!(
+                "n{level}: &n{level} {{ child: *n{} }}\n",
+                level - 1
+            ));
+        }
+        nested.push_str(
+            "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+        );
+        assert_eq!(clean_subscription(&nested).unwrap_err(), expected_depth);
+
+        let mut nodes = String::new();
+        for index in 0..1500 {
+            nodes.push_str(&format!("padding-{index}: value\n"));
+        }
+        nodes.push_str("n0: &n0 [leaf]\n");
+        for level in 1..=18usize {
+            let previous = level - 1;
+            nodes.push_str(&format!(
+                "n{level}: &n{level} [*n{previous}, *n{previous}]\n"
+            ));
+        }
+        nodes.push_str(
+            "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n",
+        );
+        assert_eq!(clean_subscription(&nodes).unwrap_err(), expected_expansion);
+
+        let bad_merge = "base: &base scalar\nproxies:\n  - <<: *base\n    name: broken\n";
+        assert_eq!(clean_subscription(bad_merge).unwrap_err(), expected_merge);
+    }
+
+    #[test]
+    fn bounded_yaml_parser_enforces_node_byte_and_depth_budgets() {
+        let limits = YamlBudgetLimits {
+            max_nodes: 4,
+            max_bytes: 1024,
+            max_depth: 8,
+        };
+        assert_eq!(
+            parse_bounded_yaml_value("a: [1, 2, 3, 4]\n", limits),
+            Err(BoundedYamlError::Limit)
+        );
+        let limits = YamlBudgetLimits {
+            max_nodes: 64,
+            max_bytes: 3,
+            max_depth: 8,
+        };
+        assert_eq!(
+            parse_bounded_yaml_value("a: \"abcdef\"\n", limits),
+            Err(BoundedYamlError::Limit)
+        );
+        let limits = YamlBudgetLimits {
+            max_nodes: 64,
+            max_bytes: 1024,
+            max_depth: 1,
+        };
+        assert_eq!(
+            parse_bounded_yaml_value("a: { b: { c: 1 } }\n", limits),
+            Err(BoundedYamlError::Depth)
         );
     }
 

@@ -1117,7 +1117,7 @@ fn geo_looks_cn(geo: &str) -> bool {
     probe::resolver_looks_local(geo, "", "")
 }
 
-fn dns_echo_identity_url(base: &str, role: &str, nonce: &str) -> String {
+fn dns_echo_identity_url(base: &str, role: &str, probe_tag: &str) -> String {
     // edns.ip-api.com redirects the base host to a per-resolver label and
     // rejects arbitrary subdomains with 404, so role isolation uses the query
     // string for every echo endpoint.
@@ -1126,7 +1126,7 @@ fn dns_echo_identity_url(base: &str, role: &str, nonce: &str) -> String {
         None => (base, None),
     };
     let separator = if prefix.contains('?') { '&' } else { '?' };
-    let mut url = format!("{prefix}{separator}weir_echo={role}-{nonce}");
+    let mut url = format!("{prefix}{separator}weir_echo={role}-{probe_tag}");
     if let Some(fragment) = fragment {
         url.push('#');
         url.push_str(fragment);
@@ -1138,19 +1138,20 @@ fn probe_dns_echo_pair(
     cfg: &AuditConfig,
     ctx: &RuntimeContext,
     audit_probe: &dyn AuditProbe,
-    nonce: &str,
+    probe_tag: &str,
 ) -> (Option<HttpProbeResult>, Option<HttpProbeResult>) {
-    let policy = probe::ProbePolicy::for_audit_takeover(ctx.takeover);
-    let direct_url = dns_echo_identity_url(&cfg.dns_echo_url, "direct", nonce);
-    let direct = Some(audit_probe.http(&direct_url, None, cfg.timeout_ms, 8 * 1024, policy));
+    let direct_policy = probe::ProbePolicy::for_audit_takeover(ctx.takeover);
+    let direct_url = dns_echo_identity_url(&cfg.dns_echo_url, "direct", probe_tag);
+    let direct = Some(audit_probe.http(&direct_url, None, cfg.timeout_ms, 8 * 1024, direct_policy));
     let proxy = ctx.proxy_url.as_deref().map(|proxy_url| {
-        let proxy_echo_url = dns_echo_identity_url(&cfg.dns_echo_url, "proxy", nonce);
+        let proxy_policy = probe::ProbePolicy::for_audit_dns_echo(ctx.takeover);
+        let proxy_echo_url = dns_echo_identity_url(&cfg.dns_echo_url, "proxy", probe_tag);
         audit_probe.http(
             &proxy_echo_url,
             Some(proxy_url),
             cfg.timeout_ms,
             8 * 1024,
-            policy,
+            proxy_policy,
         )
     });
     (direct, proxy)
@@ -1172,8 +1173,8 @@ fn check_dns_with_probe(
 ) -> (Value, Vec<String>) {
     let proxy = ctx.proxy_url.clone();
     let dns_servers = audit_probe.system_dns_servers();
-    let nonce = probe::random_hex(4);
-    let (direct_res, proxy_res) = probe_dns_echo_pair(cfg, ctx, audit_probe, &nonce);
+    let probe_tag = probe::random_hex(4);
+    let (direct_res, proxy_res) = probe_dns_echo_pair(cfg, ctx, audit_probe, &probe_tag);
     let direct_err = direct_res
         .as_ref()
         .and_then(|r| r.as_ref().err())
@@ -2311,6 +2312,7 @@ mod tests {
         url: String,
         proxy: Option<String>,
         allow_tun_fake_ip: bool,
+        skip_local_dns_on_proxy: bool,
     }
 
     struct RecordingProbe {
@@ -2341,6 +2343,7 @@ mod tests {
                 url: url.to_string(),
                 proxy: proxy.map(str::to_string),
                 allow_tun_fake_ip: policy.allows_tun_fake_ip(),
+                skip_local_dns_on_proxy: policy.skips_local_dns_on_proxy(),
             });
         }
 
@@ -2585,6 +2588,10 @@ mod tests {
         assert!(calls.iter().any(|call| call.url.contains("ipify.org")
             && call.proxy.is_some()
             && call.allow_tun_fake_ip));
+        assert!(
+            calls.iter().all(|call| !call.skip_local_dns_on_proxy),
+            "non-DNS-echo audit probes must keep default proxy DNS preflight"
+        );
 
         let mut progress = Progress::new(false, "audit.run");
         let (conn_report, _) = check_connectivity_with_probe(
@@ -2650,6 +2657,14 @@ mod tests {
                 .contains("edns.ip-api.com/json?weir_echo=proxy-")
         );
         assert!(dns_calls.iter().all(|call| call.allow_tun_fake_ip));
+        assert!(
+            !dns_calls[0].skip_local_dns_on_proxy,
+            "direct DNS echo call must keep normal policy"
+        );
+        assert!(
+            dns_calls[1].skip_local_dns_on_proxy,
+            "trusted DNS echo proxy call must skip local DNS preflight"
+        );
         let events: Vec<String> = mock
             .event_snapshot()
             .into_iter()

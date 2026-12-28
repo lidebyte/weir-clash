@@ -77,26 +77,39 @@ impl ProbeError {
 pub struct ProbePolicy {
     allow_loopback_test: bool,
     allow_tun_fake_ip: bool,
+    skip_local_dns_on_proxy: bool,
 }
 
 impl ProbePolicy {
     pub const STRICT: Self = Self {
         allow_loopback_test: false,
         allow_tun_fake_ip: false,
+        skip_local_dns_on_proxy: false,
     };
     #[cfg(test)]
     pub(crate) const LOOPBACK_TEST: Self = Self {
         allow_loopback_test: true,
         allow_tun_fake_ip: false,
+        skip_local_dns_on_proxy: false,
     };
     pub(crate) fn for_audit_takeover(takeover: &str) -> Self {
         Self {
             allow_loopback_test: false,
             allow_tun_fake_ip: takeover == "tun",
+            skip_local_dns_on_proxy: false,
+        }
+    }
+    pub(crate) fn for_audit_dns_echo(takeover: &str) -> Self {
+        Self {
+            skip_local_dns_on_proxy: true,
+            ..Self::for_audit_takeover(takeover)
         }
     }
     pub fn allows_tun_fake_ip(self) -> bool {
         self.allow_tun_fake_ip
+    }
+    pub(crate) fn skips_local_dns_on_proxy(self) -> bool {
+        self.skip_local_dns_on_proxy
     }
 }
 
@@ -573,6 +586,7 @@ fn validate_public_http_url(
     let policy = ProbePolicy {
         allow_loopback_test,
         allow_tun_fake_ip: false,
+        skip_local_dns_on_proxy: false,
     };
     validate_public_http_url_with_policy(url, policy, started)
 }
@@ -642,6 +656,7 @@ fn resolve_public_first(
     let policy = ProbePolicy {
         allow_loopback_test: allow_loopback,
         allow_tun_fake_ip: false,
+        skip_local_dns_on_proxy: false,
     };
     resolve_public_first_with_policy(host, port, deadline, policy, started)
 }
@@ -723,6 +738,34 @@ fn resolve_public_first_with_policy(
                 started.elapsed().as_millis() as u64,
             )
         })
+}
+
+fn validate_proxy_target_resolution(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    allow_loopback_test: bool,
+    started: Instant,
+) -> Result<(), ProbeError> {
+    let HostClass::Domain(domain) = classify_host(host) else {
+        return Ok(());
+    };
+    let resolved = resolve_target_addresses(&domain, port, deadline, started)?;
+    // The local mixed proxy may be reached through a TUN Fake-IP adapter, so a
+    // domain resolving into the Fake-IP range is allowed only on the proxy
+    // path; every other forbidden range stays blocked.
+    let blocked = resolved.iter().any(|addr| {
+        let ip = addr.ip();
+        ip_is_forbidden(ip) && !(allow_loopback_test && ip_is_loopback(ip)) && !ip_is_fake_ip(ip)
+    });
+    if blocked {
+        return Err(ProbeError::new(
+            ProbeErrorKind::Protocol,
+            "resolved address is not public",
+            started.elapsed().as_millis() as u64,
+        ));
+    }
+    Ok(())
 }
 
 fn connect_with_timeout(
@@ -1032,6 +1075,15 @@ fn http_hop_with(
     }
     let parsed = validate_public_http_url_with_policy(url, policy, started)?;
     let mut stream = if let Some(proxy_url) = proxy {
+        if !policy.skips_local_dns_on_proxy() {
+            validate_proxy_target_resolution(
+                &parsed.host,
+                parsed.port,
+                deadline,
+                policy.allow_loopback_test,
+                started,
+            )?;
+        }
         let proxy_stripped = proxy_url
             .strip_prefix("http://")
             .unwrap_or(proxy_url)
@@ -1213,8 +1265,20 @@ fn resolve_redirect_target(
     let next = absolute_redirect(current, location);
     check_redirect_transition(current, &next, started)?;
     let parsed = validate_public_http_url_with_policy(&next, policy, started)?;
-    if proxy.is_none() {
-        resolve_public_first_with_policy(&parsed.host, parsed.port, deadline, policy, started)?;
+    match proxy {
+        Some(_) if !policy.skips_local_dns_on_proxy() => {
+            validate_proxy_target_resolution(
+                &parsed.host,
+                parsed.port,
+                deadline,
+                policy.allow_loopback_test,
+                started,
+            )?;
+        }
+        Some(_) => {}
+        None => {
+            resolve_public_first_with_policy(&parsed.host, parsed.port, deadline, policy, started)?;
+        }
     }
     Ok(next)
 }
@@ -1287,6 +1351,7 @@ fn http_get_custom_policy(
     let policy = ProbePolicy {
         allow_loopback_test,
         allow_tun_fake_ip: false,
+        skip_local_dns_on_proxy: false,
     };
     let (raw, ttfb_ms, _started) = http_follow_redirects(
         url,
@@ -3507,13 +3572,37 @@ mod tests {
     }
 
     #[test]
-    fn proxy_probe_delegates_target_dns_without_local_preflight() {
-        let _private = test_dns::override_host(
-            "proxy-delegates.example.test",
-            &["10.20.30.40".parse().unwrap()],
+    fn proxy_probe_blocks_domain_resolving_to_private_or_loopback_by_default() {
+        for (host, address) in [
+            ("proxy-private.example.test", "10.20.30.40"),
+            ("proxy-loopback.example.test", "127.0.0.1"),
+        ] {
+            let _guard = test_dns::override_host(host, &[address.parse().unwrap()]);
+            let err = http_probe(
+                &format!("http://{host}/"),
+                Some("http://127.0.0.1:9"),
+                500,
+                1024,
+            )
+            .expect_err("proxy path must preflight DNS resolution by default");
+            assert_eq!(
+                err.kind,
+                ProbeErrorKind::Protocol,
+                "{host} must be blocked before proxy CONNECT: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("not public") || err.message.contains("blocked"),
+                "proxy preflight failure must come from public resolution policy: {}",
+                err.message
+            );
+        }
+        let _fake = test_dns::override_host(
+            "proxy-fakeip-domain.example.test",
+            &["198.18.0.42".parse().unwrap()],
         );
         let err = http_probe(
-            "http://proxy-delegates.example.test/",
+            "http://proxy-fakeip-domain.example.test/",
             Some("http://127.0.0.1:9"),
             500,
             1024,
@@ -3522,14 +3611,90 @@ mod tests {
         assert_eq!(
             err.kind,
             ProbeErrorKind::Proxy,
-            "proxy path must not locally pre-resolve target domains: {}",
+            "fake-ip domain resolution must stay allowed on proxy path: {}",
             err.message
         );
-        assert!(
-            !err.message.contains("not public") && !err.message.contains("fake-ip"),
-            "proxy failure must not come from local resolution policy: {}",
+    }
+
+    #[test]
+    fn proxy_redirect_target_blocks_domain_resolving_to_private_or_loopback_by_default() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        for (host, address) in [
+            ("proxy-redirect-private.example.test", "10.20.30.40"),
+            ("proxy-redirect-loopback.example.test", "127.0.0.1"),
+        ] {
+            let _guard = test_dns::override_host(host, &[address.parse().unwrap()]);
+            let location = format!("https://{host}/next");
+            let err = resolve_redirect_target(
+                "https://example.com/start",
+                &location,
+                Some("http://127.0.0.1:9"),
+                deadline,
+                ProbePolicy::STRICT,
+                started,
+            )
+            .expect_err("proxy redirect must preflight DNS resolution by default");
+            assert_eq!(
+                err.kind,
+                ProbeErrorKind::Protocol,
+                "{host} redirect must be blocked before proxy CONNECT: {}",
+                err.message
+            );
+        }
+        let _fake = test_dns::override_host(
+            "proxy-redirect-fakeip.example.test",
+            &["198.18.0.42".parse().unwrap()],
+        );
+        let next = resolve_redirect_target(
+            "https://example.com/start",
+            "https://proxy-redirect-fakeip.example.test/next",
+            Some("http://127.0.0.1:9"),
+            deadline,
+            ProbePolicy::STRICT,
+            started,
+        )
+        .expect("fake-ip domain resolution must stay allowed on proxy redirect");
+        assert!(next.contains("proxy-redirect-fakeip.example.test"));
+    }
+
+    #[test]
+    fn audit_dns_echo_policy_skips_proxy_target_dns_preflight() {
+        let _private = test_dns::override_host(
+            "audit-echo-proxy-private.example.test",
+            &["10.20.30.40".parse().unwrap()],
+        );
+        let policy = ProbePolicy::for_audit_dns_echo("none");
+        assert!(policy.skips_local_dns_on_proxy());
+        assert!(!ProbePolicy::STRICT.skips_local_dns_on_proxy());
+        assert!(!ProbePolicy::for_audit_takeover("none").skips_local_dns_on_proxy());
+        let err = http_probe_with_policy(
+            "http://audit-echo-proxy-private.example.test/json",
+            Some("http://127.0.0.1:9"),
+            500,
+            1024,
+            policy,
+        )
+        .expect_err("mock proxy is closed");
+        assert_eq!(
+            err.kind,
+            ProbeErrorKind::Proxy,
+            "audit echo policy must skip local DNS preflight: {}",
             err.message
         );
+        assert!(!err.message.contains("not public"));
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let next = resolve_redirect_target(
+            "https://example.com/start",
+            "https://audit-echo-proxy-private.example.test/next",
+            Some("http://127.0.0.1:9"),
+            deadline,
+            policy,
+            started,
+        )
+        .expect("audit echo redirect target must not pre-resolve locally");
+        assert!(next.contains("audit-echo-proxy-private.example.test"));
     }
 
     #[test]
