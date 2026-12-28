@@ -1738,7 +1738,7 @@ mod tests {
 
     #[test]
     fn spawn_update_download_uses_the_selected_track() {
-        let source = include_str!("update.rs");
+        let source = include_str!("update.rs").replace("\r\n", "\n");
         let start = source
             .find("pub fn spawn_update_download(")
             .expect("spawn_update_download definition");
