@@ -317,6 +317,17 @@ mod tests {
     }
 
     #[test]
+    fn stable_and_dev_release_versions_compare_in_both_directions() {
+        use super::version_differs;
+        assert!(version_is_newer("0.3.5", "0.3.5-dev-53"));
+        assert!(!version_is_newer("0.3.5-dev-53", "0.3.5"));
+        assert!(version_differs("0.3.5", "0.3.5-dev-53"));
+        assert!(version_differs("0.3.5-dev-53", "0.3.5"));
+        assert!(!version_differs("0.3.5", "0.3.5"));
+        assert!(!version_differs("0.3.5-dev-53", "0.3.5-dev-53"));
+    }
+
+    #[test]
     fn manifest_keeps_stable_and_preview_channels_isolated() {
         let asset = crate::model::UpdateAsset {
             url: "https://example.test/Weir-zh.exe".into(),

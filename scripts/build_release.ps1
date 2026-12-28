@@ -7,6 +7,8 @@ param(
     [string]$Task,
     [ValidateSet("zh", "en")]
     [string]$Lang = "zh",
+    [ValidateSet("stable", "dev")]
+    [string]$Channel = "dev",
     [string]$Version = "",
     [string]$Tag = "",
     [string]$DistDir = "dist",
@@ -40,13 +42,27 @@ $pinnedMihomoSha256 = ([string]$pins.mihomo.exe_sha256).ToLowerInvariant()
 if ($pinnedMihomoSha256 -notmatch '^[0-9a-f]{64}$') {
     throw "release-pins.json mihomo.exe_sha256 is invalid"
 }
-$releaseChannel = ([string]$pins.release_channel).Trim().ToLowerInvariant()
-if ($releaseChannel -ne "dev") {
-    throw "release-pins.json release_channel must be dev"
+$releaseChannels = @($pins.release_channels | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+if (($releaseChannels -join ",") -ne "stable,dev") {
+    throw "release-pins.json release_channels must contain stable and dev"
+}
+$selectedChannel = $Channel.Trim().ToLowerInvariant()
+if ($releaseChannels -notcontains $selectedChannel) {
+    throw "unsupported release channel: $Channel"
 }
 $rollingTag = ([string]$pins.rolling_tag).Trim()
-if ($rollingTag -notmatch '^[A-Za-z0-9._-]+$') {
-    throw "release-pins.json rolling_tag is invalid"
+if ($rollingTag -ne "dev") {
+    throw "release-pins.json rolling_tag must be dev"
+}
+$feedStableTemplate = ([string]$pins.feeds.stable).Trim()
+$feedDevTemplate = ([string]$pins.feeds.dev).Trim()
+$expectedStableTemplate = "https://github.com/$($pins.repo)/releases/latest/download/update-manifest-{lang}.json"
+$expectedDevTemplate = "https://github.com/$($pins.repo)/releases/download/$rollingTag/update-manifest-{lang}.json"
+if ($feedStableTemplate -ne $expectedStableTemplate) {
+    throw "release-pins.json feeds.stable must point to releases/latest/download/update-manifest-{lang}.json"
+}
+if ($feedDevTemplate -ne $expectedDevTemplate) {
+    throw "release-pins.json feeds.dev must point to releases/download/$rollingTag/update-manifest-{lang}.json"
 }
 if ($env:WEIR_MIHOMO_SHA256 -and $env:WEIR_MIHOMO_SHA256.ToLowerInvariant() -ne $pinnedMihomoSha256) {
     throw "WEIR_MIHOMO_SHA256 does not match release-pins.json"
@@ -106,15 +122,23 @@ Push-Location $root
 try {
     switch ($Task) {
         "workspace" {
-            $env:WEIR_BUILD_CHANNEL = $releaseChannel
+            $env:WEIR_BUILD_CHANNEL = $selectedChannel
             $feedLang = if ($Lang -eq "en") { "en" } else { "zh" }
-            $expectedFeed = "https://github.com/$($pins.repo)/releases/download/$rollingTag/update-manifest-$feedLang.json"
+            $expectedFeedStable = $feedStableTemplate.Replace("{lang}", $feedLang)
+            $expectedFeedDev = $feedDevTemplate.Replace("{lang}", $feedLang)
+            if ($env:WEIR_BUILD_FEED_STABLE) {
+                if ($env:WEIR_BUILD_FEED_STABLE.Trim() -ne $expectedFeedStable) {
+                    throw "WEIR_BUILD_FEED_STABLE must match the Stable feed in release-pins.json"
+                }
+            } else {
+                $env:WEIR_BUILD_FEED_STABLE = $expectedFeedStable
+            }
             if ($env:WEIR_BUILD_FEED_DEV) {
-                if ($env:WEIR_BUILD_FEED_DEV.Trim() -ne $expectedFeed) {
+                if ($env:WEIR_BUILD_FEED_DEV.Trim() -ne $expectedFeedDev) {
                     throw "WEIR_BUILD_FEED_DEV must match the rolling Dev feed in release-pins.json"
                 }
             } else {
-                $env:WEIR_BUILD_FEED_DEV = $expectedFeed
+                $env:WEIR_BUILD_FEED_DEV = $expectedFeedDev
             }
             $releaseDir = Join-Path $targetRoot "release"
             $anchorNames = @{
@@ -161,7 +185,7 @@ try {
             & python $manifestScript build `
                 --version $Version `
                 --tag $Tag `
-                --channel $releaseChannel `
+                --channel $selectedChannel `
                 --dist-dir $DistDir `
                 --base-url $effectiveBase `
                 --notes-root $NotesRoot `

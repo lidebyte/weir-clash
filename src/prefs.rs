@@ -9,23 +9,30 @@ use crate::config::runtime_home;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateChannel {
+    Stable,
     Dev,
 }
 
 impl UpdateChannel {
     pub fn as_str(self) -> &'static str {
-        "dev"
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
     }
 
-    #[cfg(test)]
-    pub fn parse(_value: &str) -> Self {
-        Self::Dev
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stable" => Self::Stable,
+            _ => Self::Dev,
+        }
     }
 
-    /// The product ships one rolling Dev track backed by the updater's Dev feed.
-    #[cfg(test)]
     pub fn as_track(self) -> UpdateTrack {
-        UpdateTrack::Dev
+        match self {
+            Self::Stable => UpdateTrack::Stable,
+            Self::Dev => UpdateTrack::Dev,
+        }
     }
 }
 
@@ -38,15 +45,19 @@ fn default_update_mode() -> String {
 }
 
 fn default_update_track() -> String {
-    "dev".to_string()
+    default_update_channel()
 }
 
 fn default_autostart_mode() -> String {
     "off".to_string()
 }
 
-pub(crate) fn default_update_channel_for(_build_channel: &str) -> &'static str {
-    "dev"
+pub(crate) fn default_update_channel_for(build_channel: &str) -> &'static str {
+    if build_channel.trim().eq_ignore_ascii_case("stable") {
+        "stable"
+    } else {
+        "dev"
+    }
 }
 
 fn default_update_channel() -> String {
@@ -54,8 +65,8 @@ fn default_update_channel() -> String {
 }
 
 /// Every field is optional (`#[serde(default)]`) and unknown keys are kept on
-/// disk, so v0.2.0 and preview builds can move back and forth without losing
-/// configuration. UI-owned fields only: advanced keys written by CLI/console
+/// disk, so older builds can move back and forth without losing configuration.
+/// UI-owned fields only: advanced keys written by CLI/console
 /// (`preferred_mixed_port`, `speed_test_*`, `log_level`, ...) are intentionally
 /// not mirrored here so an unrelated UI save never overwrites them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,18 +83,18 @@ pub struct StoredPrefs {
     pub start_minimized: bool,
     #[serde(default = "default_update_mode")]
     pub update_mode: String,
-    /// Legacy mirror of `update_channel == "preview"` kept for v0.2.0 readers.
+    /// Legacy mirror of `update_channel` kept for v0.2.0 readers.
     #[serde(default = "default_update_track")]
     pub update_track: String,
     /// `off` | `user` (no-UAC Run key) | `elevated` (UAC-registered fast task).
     #[serde(default = "default_autostart_mode")]
     pub autostart_mode: String,
-    /// `stable` (default) | `preview` (explicit opt-in to prerelease builds).
+    /// `stable` | `dev`; retired `preview`/`nightly` values migrate to `dev`.
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
     /// True only when the user explicitly selected an update channel. Legacy
-    /// or auto-written defaults leave it false so preview builds can migrate
-    /// the old auto-written `stable` default to `preview`.
+    /// or auto-written defaults leave it false so builds follow their compiled
+    /// channel default until the user makes an explicit choice.
     #[serde(default)]
     pub update_channel_explicit: bool,
     #[serde(default)]
@@ -175,8 +186,45 @@ impl StoredPrefs {
                 default_autostart_mode()
             };
         }
-        let _ = build_channel;
-        prefs.update_channel_explicit = false;
+        let explicit = value
+            .get("update_channel_explicit")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let raw_channel = value
+            .get("update_channel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(str::to_ascii_lowercase);
+        let raw_track = value
+            .get("update_track")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(str::to_ascii_lowercase);
+        let build_default = UpdateChannel::parse(default_update_channel_for(build_channel));
+        let channel = if let Some(raw) = raw_channel.as_deref() {
+            if matches!(raw, "preview" | "nightly") {
+                UpdateChannel::Dev
+            } else if explicit {
+                UpdateChannel::parse(raw)
+            } else {
+                build_default
+            }
+        } else if let Some(track) = raw_track.as_deref() {
+            if matches!(track, "preview" | "nightly") {
+                UpdateChannel::Dev
+            } else if explicit {
+                UpdateChannel::parse(track)
+            } else {
+                build_default
+            }
+        } else {
+            build_default
+        };
+        prefs.update_channel = channel.as_str().to_string();
+        prefs.update_track = channel.as_str().to_string();
+        prefs.update_channel_explicit = explicit;
         prefs.normalize();
         Some(prefs)
     }
@@ -185,19 +233,18 @@ impl StoredPrefs {
         AutostartMode::parse(&self.autostart_mode)
     }
 
-    #[cfg(test)]
     pub fn effective_update_channel(&self) -> UpdateChannel {
         UpdateChannel::parse(&self.update_channel)
     }
 
-    /// Writes canonical enum strings and keeps the single rolling Dev track and
-    /// legacy mirror fields in sync.
+    /// Writes canonical enum strings and keeps the channel and legacy mirror
+    /// fields in sync while preserving the explicit-selection marker.
     pub fn normalize(&mut self) {
         self.autostart_mode = self.effective_autostart_mode().as_str().to_string();
-        self.update_channel = UpdateChannel::Dev.as_str().to_string();
-        self.update_channel_explicit = false;
+        let channel = UpdateChannel::parse(&self.update_channel);
+        self.update_channel = channel.as_str().to_string();
         self.launch_at_login = self.effective_autostart_mode() != AutostartMode::Off;
-        self.update_track = UpdateTrack::Dev.as_str().to_string();
+        self.update_track = channel.as_str().to_string();
     }
 
     pub fn save(&self) {
@@ -267,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_without_theme_default_to_paper_and_single_dev_track() {
+    fn legacy_settings_without_theme_default_to_paper_and_migrate_preview_to_dev() {
         let legacy = br#"{"reduce_motion":true,"launch_at_login":false,"start_minimized":true,"update_mode":"auto","update_track":"stable","update_channel":"preview","update_channel_explicit":true}"#;
         let prefs = StoredPrefs::from_json_bytes(legacy).expect("deserialize legacy prefs");
         assert!(!prefs.dark);
@@ -276,7 +323,7 @@ mod tests {
         assert_eq!(prefs.effective_update_channel(), UpdateChannel::Dev);
         assert_eq!(prefs.update_channel, "dev");
         assert_eq!(prefs.update_track, "dev");
-        assert!(!prefs.update_channel_explicit);
+        assert!(prefs.update_channel_explicit);
         assert_eq!(prefs.update_mode, "auto");
     }
 
@@ -289,55 +336,104 @@ mod tests {
     }
 
     #[test]
-    fn fresh_prefs_default_to_notify_mode_and_dev_channel() {
+    fn fresh_prefs_follow_the_build_channel_default() {
         assert_eq!(super::default_update_mode(), "notify");
-        assert_eq!(super::default_update_channel_for("preview"), "dev");
-        assert_eq!(super::default_update_channel_for("stable"), "dev");
+        assert_eq!(super::default_update_channel_for("stable"), "stable");
+        assert_eq!(super::default_update_channel_for(" STABLE "), "stable");
         assert_eq!(super::default_update_channel_for("dev"), "dev");
-        let fresh =
-            StoredPrefs::from_json_bytes_with_build(br#"{}"#, "preview").expect("fresh settings");
-        assert_eq!(fresh.update_mode, "notify");
-        assert_eq!(fresh.effective_update_channel(), UpdateChannel::Dev);
-        assert_eq!(fresh.update_channel, "dev");
-        assert_eq!(fresh.update_track, "dev");
-        assert!(!fresh.update_channel_explicit);
+        assert_eq!(super::default_update_channel_for("preview"), "dev");
+        let stable =
+            StoredPrefs::from_json_bytes_with_build(br#"{}"#, "stable").expect("fresh stable");
+        assert_eq!(stable.update_mode, "notify");
+        assert_eq!(stable.effective_update_channel(), UpdateChannel::Stable);
+        assert_eq!(stable.update_channel, "stable");
+        assert_eq!(stable.update_track, "stable");
+        assert!(!stable.update_channel_explicit);
+        let dev = StoredPrefs::from_json_bytes_with_build(br#"{}"#, "dev").expect("fresh dev");
+        assert_eq!(dev.update_mode, "notify");
+        assert_eq!(dev.effective_update_channel(), UpdateChannel::Dev);
+        assert_eq!(dev.update_channel, "dev");
+        assert_eq!(dev.update_track, "dev");
+        assert!(!dev.update_channel_explicit);
         let default_prefs = StoredPrefs::default();
         assert_eq!(default_prefs.update_mode, "notify");
-        assert_eq!(default_prefs.effective_update_channel(), UpdateChannel::Dev);
+        assert_eq!(
+            default_prefs.effective_update_channel(),
+            UpdateChannel::parse(super::default_update_channel_for(
+                weir_contract::build_info::BUILD_CHANNEL
+            ))
+        );
     }
 
     #[test]
-    fn retired_channel_values_normalize_to_the_single_dev_track() {
+    fn retired_channel_values_migrate_to_dev_and_keep_explicit_marker() {
+        let explicit_preview = StoredPrefs::from_json_bytes_with_build(
+            br#"{"update_channel":"preview","update_channel_explicit":true}"#,
+            "stable",
+        )
+        .expect("load legacy preview channel");
+        assert_eq!(
+            explicit_preview.effective_update_channel(),
+            UpdateChannel::Dev
+        );
+        assert_eq!(explicit_preview.update_channel, "dev");
+        assert_eq!(explicit_preview.update_track, "dev");
+        assert!(explicit_preview.update_channel_explicit);
         for legacy in [
-            br#"{"update_channel":"stable"}"#.as_slice(),
-            br#"{"update_channel":"preview","update_channel_explicit":true}"#.as_slice(),
+            br#"{"update_channel":"nightly"}"#.as_slice(),
             br#"{"update_track":"nightly"}"#.as_slice(),
+            br#"{"update_track":"preview"}"#.as_slice(),
         ] {
-            let prefs =
-                StoredPrefs::from_json_bytes(legacy).expect("load retired channel settings");
+            let prefs = StoredPrefs::from_json_bytes_with_build(legacy, "stable")
+                .expect("load retired channel");
             assert_eq!(prefs.effective_update_channel(), UpdateChannel::Dev);
             assert_eq!(prefs.update_channel, "dev");
             assert_eq!(prefs.update_track, "dev");
             assert!(!prefs.update_channel_explicit);
         }
+        let implicit_stable =
+            StoredPrefs::from_json_bytes_with_build(br#"{"update_channel":"stable"}"#, "dev")
+                .expect("load implicit stable default");
+        assert_eq!(
+            implicit_stable.effective_update_channel(),
+            UpdateChannel::Dev
+        );
+        assert_eq!(implicit_stable.update_channel, "dev");
+        assert!(!implicit_stable.update_channel_explicit);
     }
 
     #[test]
-    fn dev_channel_survives_save_and_reload() {
+    fn explicit_channel_survives_save_and_reload_on_the_other_build_channel() {
         let mut prefs = StoredPrefs {
-            update_channel: "dev".into(),
+            update_channel: "stable".into(),
             update_channel_explicit: true,
             ..StoredPrefs::default()
         };
         prefs.normalize();
-        assert!(!prefs.update_channel_explicit);
-        let bytes = serde_json::to_vec(&prefs).expect("serialize dev prefs");
+        assert!(prefs.update_channel_explicit);
+        assert_eq!(prefs.update_channel, "stable");
+        assert_eq!(prefs.update_track, "stable");
+        let bytes = serde_json::to_vec(&prefs).expect("serialize stable prefs");
         let restored =
-            StoredPrefs::from_json_bytes_with_build(&bytes, "preview").expect("reload dev prefs");
+            StoredPrefs::from_json_bytes_with_build(&bytes, "dev").expect("reload stable prefs");
+        assert_eq!(restored.effective_update_channel(), UpdateChannel::Stable);
+        assert_eq!(restored.update_channel, "stable");
+        assert_eq!(restored.update_track, "stable");
+        assert!(restored.update_channel_explicit);
+
+        let mut dev_prefs = StoredPrefs {
+            update_channel: "dev".into(),
+            update_channel_explicit: true,
+            ..StoredPrefs::default()
+        };
+        dev_prefs.normalize();
+        let bytes = serde_json::to_vec(&dev_prefs).expect("serialize dev prefs");
+        let restored =
+            StoredPrefs::from_json_bytes_with_build(&bytes, "stable").expect("reload dev prefs");
         assert_eq!(restored.effective_update_channel(), UpdateChannel::Dev);
         assert_eq!(restored.update_channel, "dev");
         assert_eq!(restored.update_track, "dev");
-        assert!(!restored.update_channel_explicit);
+        assert!(restored.update_channel_explicit);
     }
 
     #[test]
@@ -350,12 +446,17 @@ mod tests {
         prefs.normalize();
         assert_eq!(prefs.autostart_mode, "elevated");
         assert_eq!(prefs.update_mode, "notify");
-        assert_eq!(prefs.update_channel, "dev");
-        assert_eq!(prefs.update_track, "dev");
+        let expected_channel =
+            super::default_update_channel_for(weir_contract::build_info::BUILD_CHANNEL);
+        assert_eq!(prefs.update_channel, expected_channel);
+        assert_eq!(prefs.update_track, expected_channel);
         let bytes = serde_json::to_vec(&prefs).expect("serialize");
         let restored = StoredPrefs::from_json_bytes(&bytes).expect("reload");
         assert_eq!(restored.effective_autostart_mode(), AutostartMode::Elevated);
-        assert_eq!(restored.effective_update_channel(), UpdateChannel::Dev);
+        assert_eq!(
+            restored.effective_update_channel(),
+            UpdateChannel::parse(expected_channel)
+        );
         assert!(restored.launch_at_login);
         assert_eq!(restored.update_mode, "notify");
     }
@@ -472,12 +573,15 @@ mod tests {
     }
 
     #[test]
-    fn update_channel_maps_only_to_the_dev_updater_track() {
+    fn update_channel_maps_to_the_matching_updater_track() {
+        assert_eq!(UpdateChannel::Stable.as_track(), UpdateTrack::Stable);
         assert_eq!(UpdateChannel::Dev.as_track(), UpdateTrack::Dev);
+        assert_eq!(UpdateChannel::parse("stable"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::parse("dev"), UpdateChannel::Dev);
         assert_eq!(UpdateChannel::parse("nightly"), UpdateChannel::Dev);
         assert_eq!(UpdateChannel::parse("preview"), UpdateChannel::Dev);
-        assert_eq!(UpdateChannel::parse("stable"), UpdateChannel::Dev);
         assert_eq!(UpdateChannel::parse(""), UpdateChannel::Dev);
+        assert_eq!(UpdateChannel::Stable.as_str(), "stable");
         assert_eq!(UpdateChannel::Dev.as_str(), "dev");
     }
 }

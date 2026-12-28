@@ -143,6 +143,107 @@ pub fn parse_checks(raw: Option<&Value>) -> Result<Vec<&'static str>, AgentError
         .collect())
 }
 
+type EgressProbeResult = Result<(String, String), ProbeError>;
+type HttpProbeResult = Result<probe::HttpResult, ProbeError>;
+
+trait AuditProbe: Sync {
+    fn http(
+        &self,
+        url: &str,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+        max_body: usize,
+        policy: probe::ProbePolicy,
+    ) -> Result<probe::HttpResult, ProbeError>;
+    fn fetch_ip_echo(
+        &self,
+        urls: &[String],
+        proxy: Option<&str>,
+        timeout_ms: u64,
+        policy: probe::ProbePolicy,
+    ) -> Result<(String, String), ProbeError>;
+    fn fetch_ip_geo(
+        &self,
+        urls: &[String],
+        proxy: Option<&str>,
+        timeout_ms: u64,
+        policy: probe::ProbePolicy,
+    ) -> Result<EgressGeo, ProbeError>;
+    fn dns_udp(&self, server: &str, qname: &str, timeout_ms: u64) -> probe::DnsUdpProbe;
+    fn system_dns_servers(&self) -> Vec<String>;
+}
+
+struct SystemAuditProbe;
+
+impl AuditProbe for SystemAuditProbe {
+    fn http(
+        &self,
+        url: &str,
+        proxy: Option<&str>,
+        timeout_ms: u64,
+        max_body: usize,
+        policy: probe::ProbePolicy,
+    ) -> Result<probe::HttpResult, ProbeError> {
+        probe::http_probe_with_policy(url, proxy, timeout_ms, max_body, policy)
+    }
+
+    fn fetch_ip_echo(
+        &self,
+        urls: &[String],
+        proxy: Option<&str>,
+        timeout_ms: u64,
+        policy: probe::ProbePolicy,
+    ) -> Result<(String, String), ProbeError> {
+        probe::fetch_ip_echo_with_policy(urls, proxy, timeout_ms, policy)
+    }
+
+    fn fetch_ip_geo(
+        &self,
+        urls: &[String],
+        proxy: Option<&str>,
+        timeout_ms: u64,
+        policy: probe::ProbePolicy,
+    ) -> Result<EgressGeo, ProbeError> {
+        probe::fetch_ip_geo_with_policy(urls, proxy, timeout_ms, policy)
+    }
+
+    fn dns_udp(&self, server: &str, qname: &str, timeout_ms: u64) -> probe::DnsUdpProbe {
+        probe::dns_udp_probe(server, qname, timeout_ms)
+    }
+
+    fn system_dns_servers(&self) -> Vec<String> {
+        probe::system_dns_servers()
+    }
+}
+
+fn fetch_egress_pair(
+    cfg: &AuditConfig,
+    ctx: &RuntimeContext,
+    audit_probe: &dyn AuditProbe,
+) -> (EgressProbeResult, EgressProbeResult) {
+    let policy = probe::ProbePolicy::for_audit_takeover(ctx.takeover);
+    std::thread::scope(|scope| {
+        let direct_job = scope
+            .spawn(|| audit_probe.fetch_ip_echo(&cfg.ip_echo_urls, None, cfg.timeout_ms, policy));
+        let proxy_job = scope.spawn(|| {
+            audit_probe.fetch_ip_echo(
+                &cfg.ip_echo_urls,
+                ctx.proxy_usable(),
+                cfg.timeout_ms,
+                policy,
+            )
+        });
+        (
+            direct_job
+                .join()
+                .unwrap_or_else(|_| Err(ProbeError::new(ProbeErrorKind::Other, "thread panic", 0))),
+            proxy_job
+                .join()
+                .unwrap_or_else(|_| Err(ProbeError::new(ProbeErrorKind::Other, "thread panic", 0))),
+        )
+    })
+}
+
 pub fn run_audit(home: &Path, args: &Value, progress_enabled: bool) -> Result<Value, AgentError> {
     let Some(map) = args.as_object() else {
         return Err(AgentError::new(
@@ -187,21 +288,7 @@ pub fn run_audit(home: &Path, args: &Value, progress_enabled: bool) -> Result<Va
                 "Comparing direct and proxied egress IPs…"
             ),
         );
-        let (direct, proxied) = std::thread::scope(|scope| {
-            let direct_job =
-                scope.spawn(|| probe::fetch_ip_echo(&cfg.ip_echo_urls, None, cfg.timeout_ms));
-            let proxy_job = scope.spawn(|| {
-                probe::fetch_ip_echo(&cfg.ip_echo_urls, ctx.proxy_usable(), cfg.timeout_ms)
-            });
-            (
-                direct_job.join().unwrap_or_else(|_| {
-                    Err(ProbeError::new(ProbeErrorKind::Other, "thread panic", 0))
-                }),
-                proxy_job.join().unwrap_or_else(|_| {
-                    Err(ProbeError::new(ProbeErrorKind::Other, "thread panic", 0))
-                }),
-            )
-        });
+        let (direct, proxied) = fetch_egress_pair(&cfg, &ctx, &SystemAuditProbe);
         let mut parts = Vec::new();
         match &direct {
             Ok((ip, host)) => parts.push(format!(
@@ -533,9 +620,28 @@ fn check_connectivity(
     ctx: &RuntimeContext,
     direct_egress: Option<&Result<(String, String), ProbeError>>,
     proxy_egress: Option<&Result<(String, String), ProbeError>>,
+    progress: &mut Progress,
+) -> (Value, Vec<String>) {
+    check_connectivity_with_probe(
+        cfg,
+        ctx,
+        direct_egress,
+        proxy_egress,
+        progress,
+        &SystemAuditProbe,
+    )
+}
+
+fn check_connectivity_with_probe(
+    cfg: &AuditConfig,
+    ctx: &RuntimeContext,
+    direct_egress: Option<&Result<(String, String), ProbeError>>,
+    proxy_egress: Option<&Result<(String, String), ProbeError>>,
     _progress: &mut Progress,
+    audit_probe: &dyn AuditProbe,
 ) -> (Value, Vec<String>) {
     let proxy = ctx.proxy_url.clone();
+    let policy = probe::ProbePolicy::for_audit_takeover(ctx.takeover);
     let mut jobs: Vec<HttpJob> = Vec::new();
     for url in &cfg.domestic_urls {
         jobs.push(HttpJob {
@@ -565,7 +671,9 @@ fn check_connectivity(
                 let url = job.url.clone();
                 let job_proxy = job.proxy.clone();
                 let timeout = cfg.timeout_ms;
-                scope.spawn(move || probe::http_probe(&url, job_proxy.as_deref(), timeout, 4096))
+                scope.spawn(move || {
+                    audit_probe.http(&url, job_proxy.as_deref(), timeout, 4096, policy)
+                })
             })
             .collect();
         handles
@@ -1009,30 +1117,63 @@ fn geo_looks_cn(geo: &str) -> bool {
     probe::resolver_looks_local(geo, "", "")
 }
 
+fn dns_echo_identity_url(base: &str, role: &str, nonce: &str) -> String {
+    // edns.ip-api.com redirects the base host to a per-resolver label and
+    // rejects arbitrary subdomains with 404, so role isolation uses the query
+    // string for every echo endpoint.
+    let (prefix, fragment) = match base.split_once('#') {
+        Some((prefix, fragment)) => (prefix, Some(fragment)),
+        None => (base, None),
+    };
+    let separator = if prefix.contains('?') { '&' } else { '?' };
+    let mut url = format!("{prefix}{separator}weir_echo={role}-{nonce}");
+    if let Some(fragment) = fragment {
+        url.push('#');
+        url.push_str(fragment);
+    }
+    url
+}
+
+fn probe_dns_echo_pair(
+    cfg: &AuditConfig,
+    ctx: &RuntimeContext,
+    audit_probe: &dyn AuditProbe,
+    nonce: &str,
+) -> (Option<HttpProbeResult>, Option<HttpProbeResult>) {
+    let policy = probe::ProbePolicy::for_audit_takeover(ctx.takeover);
+    let direct_url = dns_echo_identity_url(&cfg.dns_echo_url, "direct", nonce);
+    let direct = Some(audit_probe.http(&direct_url, None, cfg.timeout_ms, 8 * 1024, policy));
+    let proxy = ctx.proxy_url.as_deref().map(|proxy_url| {
+        let proxy_echo_url = dns_echo_identity_url(&cfg.dns_echo_url, "proxy", nonce);
+        audit_probe.http(
+            &proxy_echo_url,
+            Some(proxy_url),
+            cfg.timeout_ms,
+            8 * 1024,
+            policy,
+        )
+    });
+    (direct, proxy)
+}
+
 fn check_dns(
     cfg: &AuditConfig,
     ctx: &RuntimeContext,
+    progress: &mut Progress,
+) -> (Value, Vec<String>) {
+    check_dns_with_probe(cfg, ctx, progress, &SystemAuditProbe)
+}
+
+fn check_dns_with_probe(
+    cfg: &AuditConfig,
+    ctx: &RuntimeContext,
     _progress: &mut Progress,
+    audit_probe: &dyn AuditProbe,
 ) -> (Value, Vec<String>) {
     let proxy = ctx.proxy_url.clone();
-    let (direct_res, proxy_res, dns_servers) = std::thread::scope(|scope| {
-        let direct_job =
-            scope.spawn(|| probe::http_probe(&cfg.dns_echo_url, None, cfg.timeout_ms, 8 * 1024));
-        let proxy_job = scope.spawn(|| {
-            probe::http_probe(
-                &cfg.dns_echo_url,
-                proxy.as_deref(),
-                cfg.timeout_ms,
-                8 * 1024,
-            )
-        });
-        let servers_job = scope.spawn(probe::system_dns_servers);
-        (
-            direct_job.join().ok(),
-            proxy_job.join().ok(),
-            servers_job.join().unwrap_or_default(),
-        )
-    });
+    let dns_servers = audit_probe.system_dns_servers();
+    let nonce = probe::random_hex(4);
+    let (direct_res, proxy_res) = probe_dns_echo_pair(cfg, ctx, audit_probe, &nonce);
     let direct_err = direct_res
         .as_ref()
         .and_then(|r| r.as_ref().err())
@@ -1059,7 +1200,7 @@ fn check_dns(
                 let server = server.clone();
                 let qname = qname.clone();
                 let timeout = cfg.timeout_ms.min(2_500);
-                scope.spawn(move || probe::dns_udp_probe(&server, &qname, timeout))
+                scope.spawn(move || audit_probe.dns_udp(&server, &qname, timeout))
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
@@ -1146,7 +1287,7 @@ fn check_dns(
         .map(|(ip, _)| ip.as_str())
         .unwrap_or("");
 
-    let (status, summary, active_item_detail): (&str, String, String) = match active {
+    let (status, mut summary, active_item_detail): (&str, String, String) = match active {
         None => (
             "WARN",
             format!(
@@ -1248,30 +1389,88 @@ fn check_dns(
         active_item_detail,
     ));
 
-    let udp_ok = udp_results.iter().any(|r| r.responded);
+    let tun_fake_ip_allowed = ctx.takeover == "tun";
+    let udp_pass = !udp_results.is_empty()
+        && udp_results
+            .iter()
+            .all(|r| r.is_expected_nxdomain() || (tun_fake_ip_allowed && r.is_fake_ip_synthetic()));
+    let udp_hijacked = udp_results.iter().any(|r| {
+        r.responded
+            && r.source_matches
+            && r.question_matches
+            && (r.rcode == Some(0) || !r.answers.is_empty())
+            && !(tun_fake_ip_allowed && r.is_fake_ip_synthetic())
+    });
     let udp_detail = if dns_servers.is_empty() {
         weir_text!("未发现系统 DNS 服务器", "No system DNS servers found").to_string()
     } else {
         let mut parts: Vec<String> = udp_results
             .iter()
             .map(|r| {
-                if r.responded {
-                    let rcode = r.rcode.unwrap_or(0);
-                    let label = match rcode {
-                        0 => "NOERROR".to_string(),
-                        3 => "NXDOMAIN".to_string(),
-                        other => format!("RCODE {other}"),
-                    };
-                    format!(
-                        weir_text!("{} → {}（{}，{} ms）", "{} → {} ({}, {} ms)"),
-                        r.server,
-                        label,
-                        r.from.clone().unwrap_or_default(),
-                        r.rtt_ms
-                    )
-                } else {
-                    format!(weir_text!("{} → 无响应", "{} → no response"), r.server)
+                if !r.responded {
+                    return format!(
+                        weir_text!("{} → 无响应或响应无效", "{} → no response or invalid reply"),
+                        r.server
+                    );
                 }
+                if !r.source_matches {
+                    return format!(
+                        weir_text!(
+                            "{} → 来源不匹配（期望 {}:53，实际 {}）",
+                            "{} → source mismatch (expected {}:53, got {})"
+                        ),
+                        r.server,
+                        r.server,
+                        r.from.clone().unwrap_or_default()
+                    );
+                }
+                if !r.question_matches {
+                    return format!(
+                        weir_text!(
+                            "{} → 应答问题区不匹配（{}）",
+                            "{} → response question mismatch ({})"
+                        ),
+                        r.server,
+                        r.from.clone().unwrap_or_default()
+                    );
+                }
+                let rcode = r.rcode.unwrap_or(255);
+                let fake_ip_synthetic = tun_fake_ip_allowed && r.is_fake_ip_synthetic();
+                let label = match rcode {
+                    3 if r.answer_count == 0 && r.answers.is_empty() => "NXDOMAIN".to_string(),
+                    3 => format!(
+                        weir_text!(
+                            "NXDOMAIN 但包含异常应答记录（{} 条）",
+                            "NXDOMAIN with unexpected answer records ({})"
+                        ),
+                        r.answer_count
+                    ),
+                    0 if fake_ip_synthetic => weir_text!(
+                        "Fake-IP 合成应答（198.18.0.0/15，正常）",
+                        "Fake-IP synthetic reply (198.18.0.0/15, expected)"
+                    )
+                    .to_string(),
+                    0 if r.answers.is_empty() => weir_text!(
+                        "NOERROR 空应答（疑似路由器/运营商 DNS 劫持或通配应答）",
+                        "NOERROR empty reply (suspected router/ISP DNS hijack or wildcard answer)"
+                    )
+                    .to_string(),
+                    0 => format!(
+                        weir_text!(
+                            "NOERROR 且返回 A/AAAA 记录（{}；疑似路由器/运营商 DNS 劫持或通配应答）",
+                            "NOERROR with A/AAAA records ({}; suspected router/ISP DNS hijack or wildcard answer)"
+                        ),
+                        r.answers.join(", ")
+                    ),
+                    other => format!("RCODE {other}"),
+                };
+                format!(
+                    weir_text!("{} → {}（{}，{} ms）", "{} → {} ({}, {} ms)"),
+                    r.server,
+                    label,
+                    r.from.clone().unwrap_or_default(),
+                    r.rtt_ms
+                )
             })
             .collect();
         if parts.is_empty() {
@@ -1290,11 +1489,37 @@ fn check_dns(
     items.push(item(
         "udp_dns_probe",
         weir_text!("随机域名 UDP 探测", "Random-domain UDP probe"),
-        if udp_ok { "PASS" } else { "WARN" },
+        if udp_pass { "PASS" } else { "WARN" },
         udp_detail,
     ));
 
+    let report_status = if status == "LEAK" {
+        "LEAK"
+    } else if status == "PASS" && !udp_pass {
+        "WARN"
+    } else {
+        status
+    };
+    if status == "PASS" && !udp_pass {
+        summary = format!(
+            "{}；{}",
+            summary,
+            weir_text!(
+                "随机域名 UDP 探测异常（疑似 DNS 劫持或来源不匹配）",
+                "random-domain UDP probe abnormal (suspected DNS hijacking or source mismatch)"
+            )
+        );
+    }
     let mut advice = Vec::new();
+    if udp_hijacked {
+        advice.push(
+            weir_text!(
+                "系统 DNS 对随机不存在域名返回了 NOERROR 或异常应答，疑似路由器/运营商 DNS 劫持或通配应答；请检查路由器和网卡 DNS 设置，并在 TUN 中启用 fake-ip/dns-hijack 与可信 DoH",
+                "System DNS returned NOERROR or unexpected answers for a random nonexistent domain, suggesting router/ISP DNS hijacking or wildcard answers; check router and adapter DNS settings and enable fake-ip/dns-hijack with trusted DoH in TUN"
+            )
+            .to_string(),
+        );
+    }
     if status == "LEAK" {
         advice.push(
             weir_text!(
@@ -1324,7 +1549,7 @@ fn check_dns(
         json!({
             "id": "dns",
             "title": check_title("dns"),
-            "status": status,
+            "status": report_status,
             "summary": sanitize_external(&probe::mask_ips_in_text(&summary), 320),
             "items": items,
             "metrics": metrics,
@@ -1705,7 +1930,12 @@ fn check_ip(
             cached = true;
             Some(geo)
         }
-        existing => match probe::fetch_ip_geo(&cfg.geo_urls, proxy.as_deref(), cfg.timeout_ms) {
+        existing => match SystemAuditProbe.fetch_ip_geo(
+            &cfg.geo_urls,
+            proxy.as_deref(),
+            cfg.timeout_ms,
+            probe::ProbePolicy::for_audit_takeover(ctx.takeover),
+        ) {
             Ok(fresh) => {
                 entries.insert(key.clone(), json!({ "cached_at": now, "data": fresh }));
                 // Keep the cache bounded: prune entries older than 7 days.
@@ -2074,5 +2304,434 @@ mod tests {
         let outcome = classify_domestic_direct(&ok, "tun");
         assert_eq!(outcome.status, "PASS");
         assert!(outcome.reachable);
+    }
+
+    #[derive(Clone, Debug)]
+    struct ProbeCall {
+        url: String,
+        proxy: Option<String>,
+        allow_tun_fake_ip: bool,
+    }
+
+    struct RecordingProbe {
+        calls: std::sync::Mutex<Vec<ProbeCall>>,
+        events: std::sync::Mutex<Vec<String>>,
+        dns_results: Vec<probe::DnsUdpProbe>,
+        dns_servers: Vec<String>,
+        direct_echo: String,
+        proxy_echo: String,
+    }
+
+    impl RecordingProbe {
+        fn new(dns_results: Vec<probe::DnsUdpProbe>, dns_servers: Vec<String>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                events: std::sync::Mutex::new(Vec::new()),
+                dns_results,
+                dns_servers,
+                direct_echo: r#"{"dns":{"geo":"United States - Example DNS","ip":"203.0.113.53"}}"#
+                    .to_string(),
+                proxy_echo: r#"{"dns":{"geo":"United States - Example DNS","ip":"203.0.113.88"}}"#
+                    .to_string(),
+            }
+        }
+
+        fn record(&self, url: &str, proxy: Option<&str>, policy: probe::ProbePolicy) {
+            self.calls.lock().unwrap().push(ProbeCall {
+                url: url.to_string(),
+                proxy: proxy.map(str::to_string),
+                allow_tun_fake_ip: policy.allows_tun_fake_ip(),
+            });
+        }
+
+        fn call_snapshot(&self) -> Vec<ProbeCall> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn event_snapshot(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn http_outcome(
+            &self,
+            url: &str,
+            proxy: Option<&str>,
+            policy: probe::ProbePolicy,
+        ) -> Result<probe::HttpResult, ProbeError> {
+            if proxy.is_none() && !policy.allows_tun_fake_ip() {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::FakeIp,
+                    "resolved address is in the fake-ip range",
+                    5,
+                ));
+            }
+            let body = if url.contains("edns.ip-api.com") {
+                if proxy.is_some() {
+                    self.proxy_echo.as_str()
+                } else {
+                    self.direct_echo.as_str()
+                }
+            } else if url.contains("ipify.org") || url.contains("cdn-cgi/trace") {
+                r#"{"ip":"203.0.113.10"}"#
+            } else {
+                "ok"
+            };
+            let status = if url.contains("generate_204") {
+                204
+            } else {
+                200
+            };
+            Ok(probe::HttpResult {
+                status,
+                ttfb_ms: 8,
+                total_ms: 12,
+                body: body.to_string(),
+                truncated: false,
+            })
+        }
+    }
+
+    impl AuditProbe for RecordingProbe {
+        fn http(
+            &self,
+            url: &str,
+            proxy: Option<&str>,
+            _timeout_ms: u64,
+            _max_body: usize,
+            policy: probe::ProbePolicy,
+        ) -> Result<probe::HttpResult, ProbeError> {
+            self.record(url, proxy, policy);
+            if url.contains("edns.ip-api.com") {
+                let role = if proxy.is_some() { "proxy" } else { "direct" };
+                self.events.lock().unwrap().push(format!("start:{role}"));
+                let result = self.http_outcome(url, proxy, policy);
+                self.events.lock().unwrap().push(format!("end:{role}"));
+                return result;
+            }
+            self.http_outcome(url, proxy, policy)
+        }
+
+        fn fetch_ip_echo(
+            &self,
+            urls: &[String],
+            proxy: Option<&str>,
+            _timeout_ms: u64,
+            policy: probe::ProbePolicy,
+        ) -> Result<(String, String), ProbeError> {
+            let url = urls.first().map(String::as_str).unwrap_or_default();
+            self.record(url, proxy, policy);
+            if proxy.is_none() && !policy.allows_tun_fake_ip() {
+                return Err(ProbeError::new(
+                    ProbeErrorKind::FakeIp,
+                    "resolved address is in the fake-ip range",
+                    5,
+                ));
+            }
+            Ok(("203.0.113.10".to_string(), "api.ipify.org".to_string()))
+        }
+
+        fn fetch_ip_geo(
+            &self,
+            urls: &[String],
+            proxy: Option<&str>,
+            _timeout_ms: u64,
+            policy: probe::ProbePolicy,
+        ) -> Result<EgressGeo, ProbeError> {
+            let url = urls.first().map(String::as_str).unwrap_or_default();
+            self.record(url, proxy, policy);
+            Ok(EgressGeo {
+                ip: "203.0.113.10".to_string(),
+                country: "United States".to_string(),
+                country_code: "US".to_string(),
+                source: "mock".to_string(),
+                ..Default::default()
+            })
+        }
+
+        fn dns_udp(&self, server: &str, qname: &str, _timeout_ms: u64) -> probe::DnsUdpProbe {
+            self.dns_results
+                .iter()
+                .find(|result| result.server == server)
+                .cloned()
+                .unwrap_or_else(|| probe::DnsUdpProbe {
+                    server: server.to_string(),
+                    qname: qname.to_string(),
+                    responded: false,
+                    from: None,
+                    rcode: None,
+                    rtt_ms: 0,
+                    source_matches: false,
+                    question_matches: false,
+                    answer_count: 0,
+                    answers: Vec::new(),
+                })
+        }
+
+        fn system_dns_servers(&self) -> Vec<String> {
+            self.dns_servers.clone()
+        }
+    }
+
+    fn tun_context() -> RuntimeContext {
+        RuntimeContext {
+            supervisor_online: true,
+            core_running: true,
+            healthy: true,
+            mode: "rule".to_string(),
+            mixed_port: Some(7890),
+            system_proxy_enabled: false,
+            tun_enabled: true,
+            takeover: "tun",
+            proxy_url: Some("http://127.0.0.1:7890".to_string()),
+        }
+    }
+
+    fn nxdomain_result(server: &str) -> probe::DnsUdpProbe {
+        probe::DnsUdpProbe {
+            server: server.to_string(),
+            qname: String::new(),
+            responded: true,
+            from: Some(server.to_string()),
+            rcode: Some(3),
+            rtt_ms: 11,
+            source_matches: true,
+            question_matches: true,
+            answer_count: 0,
+            answers: Vec::new(),
+        }
+    }
+
+    fn item_by_key<'a>(report: &'a Value, key: &str) -> &'a Value {
+        report["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|entry| entry["key"] == key))
+            .unwrap_or_else(|| panic!("missing item {key}: {report}"))
+    }
+
+    #[test]
+    fn dns_echo_identity_url_uses_distinct_role_hosts_or_queries() {
+        assert_eq!(
+            dns_echo_identity_url("https://edns.ip-api.com/json", "direct", "abcd"),
+            "https://edns.ip-api.com/json?weir_echo=direct-abcd"
+        );
+        assert_eq!(
+            dns_echo_identity_url("https://edns.ip-api.com/json", "proxy", "abcd"),
+            "https://edns.ip-api.com/json?weir_echo=proxy-abcd"
+        );
+        assert_eq!(
+            dns_echo_identity_url("https://echo.example.test/json?x=1", "direct", "abcd"),
+            "https://echo.example.test/json?x=1&weir_echo=direct-abcd"
+        );
+        assert_eq!(
+            dns_echo_identity_url("https://echo.example.test/json", "proxy", "abcd"),
+            "https://echo.example.test/json?weir_echo=proxy-abcd"
+        );
+    }
+
+    #[test]
+    fn tun_fake_ip_dns_synthetic_answer_is_not_reported_as_hijacking() {
+        let cfg = AuditConfig::default();
+        let ctx = tun_context();
+        let mut fake = nxdomain_result("198.18.0.2");
+        fake.rcode = Some(0);
+        fake.answer_count = 1;
+        fake.answers = vec!["198.18.0.7".to_string()];
+        let mock = RecordingProbe::new(vec![fake.clone()], vec!["198.18.0.2".to_string()]);
+        let mut progress = Progress::new(false, "audit.run");
+        let (report, advice) = check_dns_with_probe(&cfg, &ctx, &mut progress, &mock);
+        let udp = item_by_key(&report, "udp_dns_probe");
+        assert_eq!(udp["status"], "PASS", "{report}");
+        assert_eq!(report["status"], "PASS", "{report}");
+        let detail = udp["detail"].as_str().unwrap();
+        assert!(detail.contains("Fake-IP"), "{detail}");
+        assert!(
+            !detail.contains("劫持"),
+            "fake-ip synthetic reply must not be called hijacking: {detail}"
+        );
+        assert!(
+            advice.iter().all(|line| !line.contains("劫持")),
+            "fake-ip synthetic reply must not emit hijack advice: {advice:?}"
+        );
+
+        let mut lan = fake;
+        lan.server = "192.168.1.1".to_string();
+        let mock = RecordingProbe::new(vec![lan], vec!["192.168.1.1".to_string()]);
+        let (report, _) = check_dns_with_probe(&cfg, &ctx, &mut progress, &mock);
+        assert_eq!(item_by_key(&report, "udp_dns_probe")["status"], "WARN");
+        assert_eq!(report["status"], "WARN");
+    }
+
+    #[test]
+    fn tun_fake_ip_audit_connectivity_and_dns_complete_end_to_end_verdicts() {
+        let cfg = AuditConfig::default();
+        let ctx = tun_context();
+        let mock = RecordingProbe::new(
+            vec![nxdomain_result("192.168.1.1")],
+            vec!["192.168.1.1".to_string()],
+        );
+        let (direct_egress, proxy_egress) = fetch_egress_pair(&cfg, &ctx, &mock);
+        assert_eq!(
+            direct_egress.as_ref().expect("direct egress under TUN").0,
+            "203.0.113.10"
+        );
+        assert_eq!(
+            proxy_egress.as_ref().expect("proxy egress").0,
+            "203.0.113.10"
+        );
+        let calls = mock.call_snapshot();
+        assert!(calls.iter().any(|call| call.url.contains("ipify.org")
+            && call.proxy.is_none()
+            && call.allow_tun_fake_ip));
+        assert!(calls.iter().any(|call| call.url.contains("ipify.org")
+            && call.proxy.is_some()
+            && call.allow_tun_fake_ip));
+
+        let mut progress = Progress::new(false, "audit.run");
+        let (conn_report, _) = check_connectivity_with_probe(
+            &cfg,
+            &ctx,
+            Some(&direct_egress),
+            Some(&proxy_egress),
+            &mut progress,
+            &mock,
+        );
+        assert_eq!(conn_report["status"], "PASS", "{conn_report}");
+        assert_eq!(conn_report["metrics"]["tun_captures_all"], true);
+        assert_eq!(conn_report["metrics"]["split_active"], true);
+        assert_eq!(item_by_key(&conn_report, "direct_egress")["status"], "INFO");
+        assert!(
+            conn_report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["key"].as_str().unwrap_or("").starts_with("domestic:"))
+                .all(|entry| entry["status"] == "PASS")
+        );
+        assert!(mock.call_snapshot().iter().any(|call| {
+            call.url.contains("baidu.com") && call.proxy.is_none() && call.allow_tun_fake_ip
+        }));
+
+        let before = mock.call_snapshot().len();
+        let (dns_report, _) = check_dns_with_probe(&cfg, &ctx, &mut progress, &mock);
+        assert_eq!(dns_report["status"], "PASS", "{dns_report}");
+        assert_eq!(
+            item_by_key(&dns_report, "direct_resolver")["status"],
+            "INFO"
+        );
+        assert_eq!(item_by_key(&dns_report, "proxy_resolver")["status"], "INFO");
+        assert_eq!(
+            item_by_key(&dns_report, "active_resolver")["status"],
+            "PASS"
+        );
+        assert_eq!(item_by_key(&dns_report, "udp_dns_probe")["status"], "PASS");
+        let dns_calls: Vec<ProbeCall> = mock
+            .call_snapshot()
+            .into_iter()
+            .skip(before)
+            .filter(|call| call.url.contains("edns.ip-api.com"))
+            .collect();
+        assert_eq!(dns_calls.len(), 2);
+        assert!(dns_calls[0].proxy.is_none());
+        assert!(
+            dns_calls[1]
+                .proxy
+                .as_deref()
+                .is_some_and(|proxy| proxy.contains("127.0.0.1:7890"))
+        );
+        assert_ne!(dns_calls[0].url, dns_calls[1].url);
+        assert!(
+            dns_calls[0]
+                .url
+                .contains("edns.ip-api.com/json?weir_echo=direct-")
+        );
+        assert!(
+            dns_calls[1]
+                .url
+                .contains("edns.ip-api.com/json?weir_echo=proxy-")
+        );
+        assert!(dns_calls.iter().all(|call| call.allow_tun_fake_ip));
+        let events: Vec<String> = mock
+            .event_snapshot()
+            .into_iter()
+            .filter(|event| event.ends_with(":direct") || event.ends_with(":proxy"))
+            .collect();
+        assert_eq!(
+            events,
+            vec!["start:direct", "end:direct", "start:proxy", "end:proxy"]
+        );
+    }
+
+    #[test]
+    fn udp_dns_probe_marks_noerror_hijack_and_bad_source_as_warn() {
+        let cfg = AuditConfig::default();
+        let ctx = RuntimeContext {
+            supervisor_online: false,
+            core_running: false,
+            healthy: false,
+            mode: String::new(),
+            mixed_port: None,
+            system_proxy_enabled: false,
+            tun_enabled: false,
+            takeover: "none",
+            proxy_url: None,
+        };
+        let mut hijack = nxdomain_result("192.168.1.1");
+        hijack.rcode = Some(0);
+        hijack.answer_count = 1;
+        hijack.answers = vec!["203.0.113.10".to_string()];
+        let mut servfail = nxdomain_result("192.168.1.1");
+        servfail.rcode = Some(2);
+        let mut mismatch = nxdomain_result("192.168.1.1");
+        mismatch.source_matches = false;
+        let cases = [
+            (
+                hijack,
+                "NOERROR",
+                Some(weir_text!("DNS 劫持", "DNS hijacking")),
+            ),
+            (servfail, "RCODE 2", None),
+            (mismatch, weir_text!("来源不匹配", "source mismatch"), None),
+        ];
+        for (result, needle, advice_needle) in cases {
+            let mock = RecordingProbe::new(vec![result], vec!["192.168.1.1".to_string()]);
+            let mut progress = Progress::new(false, "audit.run");
+            let (report, advice) = check_dns_with_probe(&cfg, &ctx, &mut progress, &mock);
+            let udp = item_by_key(&report, "udp_dns_probe");
+            assert_eq!(udp["status"], "WARN", "{report}");
+            assert_eq!(report["status"], "WARN", "{report}");
+            let detail = udp["detail"].as_str().unwrap();
+            assert!(detail.contains(needle), "{needle} missing in {detail}");
+            if let Some(expected) = advice_needle {
+                assert!(
+                    advice.iter().any(|line| line.contains(expected)),
+                    "expected advice containing {expected:?}: {advice:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_tun_audit_does_not_enable_fake_ip_bypass() {
+        let cfg = AuditConfig::default();
+        let ctx = RuntimeContext {
+            supervisor_online: true,
+            core_running: true,
+            healthy: true,
+            mode: "rule".to_string(),
+            mixed_port: Some(7890),
+            system_proxy_enabled: true,
+            tun_enabled: false,
+            takeover: "system_proxy",
+            proxy_url: Some("http://127.0.0.1:7890".to_string()),
+        };
+        let mock = RecordingProbe::new(Vec::new(), Vec::new());
+        let (direct_egress, _) = fetch_egress_pair(&cfg, &ctx, &mock);
+        let err = direct_egress.expect_err("non-TUN audit must keep fake-ip blocked");
+        assert_eq!(err.kind, ProbeErrorKind::FakeIp);
+        assert!(
+            mock.call_snapshot()
+                .iter()
+                .all(|call| !call.allow_tun_fake_ip)
+        );
     }
 }

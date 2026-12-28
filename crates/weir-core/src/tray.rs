@@ -29,6 +29,57 @@ pub fn is_ready() -> bool {
     TRAY_READY.load(Ordering::SeqCst)
 }
 
+#[cfg(target_os = "windows")]
+static TASKBAR_CREATED_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+fn taskbar_created_message_id() -> u32 {
+    use std::sync::OnceLock;
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn RegisterWindowMessageW(name: *const u16) -> u32;
+        }
+        let name: Vec<u16> = "TaskbarCreated"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn taskbar_created_generation() -> u64 {
+    TASKBAR_CREATED_GENERATION.load(Ordering::SeqCst)
+}
+
+#[cfg(target_os = "windows")]
+fn note_taskbar_created() -> u64 {
+    TASKBAR_CREATED_GENERATION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+fn refresh_tray_after_taskbar_created<F>(
+    last_generation: &mut u64,
+    generation: u64,
+    ready: &mut bool,
+    rebuild: F,
+) -> Option<bool>
+where
+    F: FnOnce() -> bool,
+{
+    if generation == *last_generation {
+        return None;
+    }
+    *last_generation = generation;
+    let ok = rebuild();
+    *ready = ok;
+    Some(ok)
+}
+
 struct OpenDebounce {
     window: Duration,
     last_triggered: Option<Instant>,
@@ -136,6 +187,56 @@ fn take_due_resume_trigger(now: Instant) -> bool {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     state.take_due(now)
+}
+
+struct TrayWidgets {
+    tray: tray_icon::TrayIcon,
+    sysproxy_item: CheckMenuItem,
+    tun_item: CheckMenuItem,
+}
+
+fn build_tray_widgets() -> Result<TrayWidgets, String> {
+    let menu = Menu::new();
+    let open_item = MenuItem::with_id(OPEN_ID, weir_text!("打开 Weir", "Open Weir"), true, None);
+    let sysproxy_item = CheckMenuItem::with_id(
+        SYSPROXY_ID,
+        weir_text!("系统代理", "System proxy"),
+        true,
+        false,
+        None,
+    );
+    let tun_item = CheckMenuItem::with_id(
+        TUN_ID,
+        weir_text!("虚拟网卡 (TUN)", "Virtual adapter (TUN)"),
+        true,
+        false,
+        None,
+    );
+    let separator = PredefinedMenuItem::separator();
+    let quit_item = MenuItem::with_id(QUIT_ID, weir_text!("退出全部", "Quit all"), true, None);
+    menu.append(&open_item).map_err(|err| err.to_string())?;
+    menu.append(&sysproxy_item).map_err(|err| err.to_string())?;
+    menu.append(&tun_item).map_err(|err| err.to_string())?;
+    menu.append(&separator).map_err(|err| err.to_string())?;
+    menu.append(&quit_item).map_err(|err| err.to_string())?;
+
+    #[cfg(target_os = "windows")]
+    let icon = tray_icon::Icon::from_resource(1, None).ok();
+    #[cfg(not(target_os = "windows"))]
+    let icon: Option<tray_icon::Icon> = None;
+    let mut builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(weir_text!("Weir · 本地代理", "Weir · Local proxy"))
+        .with_menu_on_left_click(false);
+    if let Some(icon) = icon {
+        builder = builder.with_icon(icon);
+    }
+    let tray = builder.build().map_err(|err| err.to_string())?;
+    Ok(TrayWidgets {
+        tray,
+        sysproxy_item,
+        tun_item,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,75 +420,22 @@ fn run_tray(port: u16, token: String) {
         }
         window
     };
-    let menu = Menu::new();
-    let open_item = MenuItem::with_id(OPEN_ID, weir_text!("打开 Weir", "Open Weir"), true, None);
-    let sysproxy_item = CheckMenuItem::with_id(
-        SYSPROXY_ID,
-        weir_text!("系统代理", "System proxy"),
-        true,
-        false,
-        None,
-    );
-    let tun_item = CheckMenuItem::with_id(
-        TUN_ID,
-        weir_text!("虚拟网卡 (TUN)", "Virtual adapter (TUN)"),
-        true,
-        false,
-        None,
-    );
-    let separator = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::with_id(QUIT_ID, weir_text!("退出全部", "Quit all"), true, None);
-    let _ = menu.append(&open_item);
-    let _ = menu.append(&sysproxy_item);
-    let _ = menu.append(&tun_item);
-    let _ = menu.append(&separator);
-    let _ = menu.append(&quit_item);
 
-    // Windows picks the best DPI-appropriate frame from the embedded ICO.
-    #[cfg(target_os = "windows")]
-    let icon = tray_icon::Icon::from_resource(1, None).ok();
-    #[cfg(not(target_os = "windows"))]
-    let icon: Option<tray_icon::Icon> = None;
-    let mut builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip(weir_text!("Weir · 本地代理", "Weir · Local proxy"))
-        .with_menu_on_left_click(false);
-    if let Some(icon) = icon {
-        builder = builder.with_icon(icon);
-    }
-    let tray = match builder.build() {
-        Ok(tray) => {
-            TRAY_READY.store(true, Ordering::SeqCst);
-            log_line(&format!(
-                "[tray] registered pid={} thread=weir-tray\n",
-                std::process::id()
-            ));
-            Some(tray)
-        }
+    let mut widgets = match build_tray_widgets() {
+        Ok(widgets) => Some(widgets),
         Err(err) => {
-            TRAY_READY.store(false, Ordering::SeqCst);
-            let line = format!("[tray] tray icon unavailable: {err}\n");
-            log_line(&line);
+            log_line(&format!("[tray] tray icon unavailable: {err}\n"));
             None
         }
     };
-    let Some(tray) = tray else {
-        if matches!(tray_loop_mode(false), TrayLoopMode::MessagePumpOnly) {
-            #[cfg(target_os = "windows")]
-            {
-                // The session-end window lives on this thread; keep pumping Win32
-                // messages even when the tray icon could not be created.
-                while !quit_marker.exists() {
-                    pump_messages(500);
-                    if quit_marker.exists() {
-                        break;
-                    }
-                }
-            }
-        }
-        return;
-    };
-
+    let mut tray_ready = matches!(tray_loop_mode(widgets.is_some()), TrayLoopMode::Full);
+    TRAY_READY.store(tray_ready, Ordering::SeqCst);
+    if tray_ready {
+        log_line(&format!(
+            "[tray] registered pid={} thread=weir-tray\n",
+            std::process::id()
+        ));
+    }
     let open_id = MenuId::new(OPEN_ID);
     let sysproxy_id = MenuId::new(SYSPROXY_ID);
     let tun_id = MenuId::new(TUN_ID);
@@ -398,11 +446,62 @@ fn run_tray(port: u16, token: String) {
     let mut open_debounce = OpenDebounce::new(OPEN_DEBOUNCE_WINDOW);
     let mut last_tooltip: Option<String> = None;
     let mut last_menu: Option<TrayMenuSnapshot> = None;
+    let mut last_taskbar_generation = {
+        #[cfg(target_os = "windows")]
+        {
+            taskbar_created_generation()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    };
 
     loop {
         // Pump Win32 messages on the tray thread for ~500 ms, then refresh state.
         pump_messages(500);
+        #[cfg(target_os = "windows")]
+        {
+            let generation = taskbar_created_generation();
+            let mut rebuild_error = String::new();
+            let outcome = refresh_tray_after_taskbar_created(
+                &mut last_taskbar_generation,
+                generation,
+                &mut tray_ready,
+                || {
+                    widgets = None;
+                    match build_tray_widgets() {
+                        Ok(rebuilt) => {
+                            widgets = Some(rebuilt);
+                            true
+                        }
+                        Err(err) => {
+                            rebuild_error = err;
+                            false
+                        }
+                    }
+                },
+            );
+            if let Some(ok) = outcome {
+                TRAY_READY.store(tray_ready, Ordering::SeqCst);
+                last_tooltip = None;
+                last_menu = None;
+                if ok {
+                    log_line(&format!(
+                        "[tray] taskbar recreated; registered pid={} thread=weir-tray reason=taskbar_created\n",
+                        std::process::id()
+                    ));
+                } else {
+                    log_line(&format!(
+                        "[tray] taskbar recreated; tray icon unavailable: {rebuild_error}\n"
+                    ));
+                }
+            }
+        }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if widgets.is_none() {
+                continue;
+            }
             match event {
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
@@ -456,6 +555,9 @@ fn run_tray(port: u16, token: String) {
                 quit_requested = true;
             }
         }
+        if quit_marker.exists() {
+            quit_requested = true;
+        }
         if quit_requested {
             break;
         }
@@ -477,21 +579,27 @@ fn run_tray(port: u16, token: String) {
         if last_poll.elapsed() >= Duration::from_millis(1000) {
             last_poll = std::time::Instant::now();
             if let Some(status) = fetch_status(port, &token) {
-                sync_tray_presentation(
-                    &status,
-                    &mut last_tooltip,
-                    &mut last_menu,
-                    |text| {
-                        let _ = tray.set_tooltip(Some(text));
-                    },
-                    |menu| apply_tray_menu(&sysproxy_item, &tun_item, menu),
-                );
+                if let Some(widgets) = widgets.as_mut() {
+                    let tray = &widgets.tray;
+                    let sysproxy_item = &widgets.sysproxy_item;
+                    let tun_item = &widgets.tun_item;
+                    sync_tray_presentation(
+                        &status,
+                        &mut last_tooltip,
+                        &mut last_menu,
+                        |text| {
+                            let _ = tray.set_tooltip(Some(text));
+                        },
+                        |menu| apply_tray_menu(sysproxy_item, tun_item, menu),
+                    );
+                }
                 last_error.clear();
             } else if last_error.is_empty() {
                 last_error = "supervisor unreachable".to_string();
             }
         }
     }
+    drop(widgets);
     TRAY_READY.store(false, Ordering::SeqCst);
 }
 
@@ -654,6 +762,12 @@ fn install_session_end_window() -> Option<SessionEndWindow> {
             param: *mut c_void,
         ) -> *mut c_void;
         fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: *mut c_void,
+            msg: u32,
+            action: u32,
+            change_filter_struct: *mut c_void,
+        ) -> i32;
     }
     #[repr(C)]
     struct WndClassW {
@@ -674,6 +788,10 @@ fn install_session_end_window() -> Option<SessionEndWindow> {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        if msg != 0 && msg == taskbar_created_message_id() {
+            note_taskbar_created();
+            return 0;
+        }
         const WM_QUERYENDSESSION: u32 = 0x0011;
         const WM_ENDSESSION: u32 = 0x0016;
         const WM_POWERBROADCAST: u32 = 0x0218;
@@ -746,6 +864,15 @@ fn install_session_end_window() -> Option<SessionEndWindow> {
         if hwnd.is_null() {
             None
         } else {
+            let taskbar_msg = taskbar_created_message_id();
+            if taskbar_msg != 0 {
+                let _ = ChangeWindowMessageFilterEx(
+                    hwnd,
+                    taskbar_msg,
+                    1, /* MSGFLT_ALLOW */
+                    std::ptr::null_mut(),
+                );
+            }
             Some(SessionEndWindow(hwnd))
         }
     }
@@ -901,13 +1028,18 @@ fn open_weir() -> bool {
     crate::supervisor::record_trajectory_event("tray_summon", "tray open requested");
     #[cfg(target_os = "windows")]
     {
-        let summoned = post_shell_summon_pipe(Duration::from_millis(600));
-        let ui = if summoned {
-            None
-        } else {
-            weir_contract::resolve_ui_binary()
-        };
-        match plan_tray_open(summoned, ui) {
+        let home = resolve_home();
+        if weir_contract::instance::shell_instance_active(&home) {
+            if post_shell_summon_pipe(Duration::from_millis(600)) {
+                return true;
+            }
+            log_line(
+                "[tray] existing UI instance is starting or busy; duplicate launch suppressed\n",
+            );
+            return false;
+        }
+        let ui = weir_contract::resolve_ui_binary();
+        match plan_tray_open(false, ui) {
             TrayOpenAction::Summoned => true,
             TrayOpenAction::SpawnUi(ui) => {
                 let mut cmd = build_ui_command(&ui);
@@ -1099,6 +1231,84 @@ mod tests {
     fn session_end_window_hides_from_main_window_title() {
         assert_ne!(SESSION_END_WINDOW_TITLE, "Weir");
         assert!(SESSION_END_WINDOW_TITLE.starts_with("WeirSessionEndHook"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn taskbar_created_message_is_registered_and_rebuild_updates_ready_state() {
+        assert_ne!(
+            taskbar_created_message_id(),
+            0,
+            "RegisterWindowMessageW(TaskbarCreated) must return a valid message id"
+        );
+        let source = include_str!("tray.rs");
+        assert!(source.contains("RegisterWindowMessageW"));
+        assert!(source.contains("TaskbarCreated"));
+
+        let mut last_generation = 7u64;
+        let mut ready = true;
+        assert_eq!(
+            refresh_tray_after_taskbar_created(&mut last_generation, 7, &mut ready, || false),
+            None,
+            "an unchanged generation must not rebuild or change tray_ready"
+        );
+        assert!(ready);
+        assert_eq!(
+            refresh_tray_after_taskbar_created(&mut last_generation, 8, &mut ready, || true),
+            Some(true),
+            "TaskbarCreated must trigger a rebuild and restore tray_ready"
+        );
+        assert_eq!(last_generation, 8);
+        assert!(ready);
+        assert_eq!(
+            refresh_tray_after_taskbar_created(&mut last_generation, 9, &mut ready, || false),
+            Some(false),
+            "a failed TaskbarCreated rebuild must clear tray_ready"
+        );
+        assert_eq!(last_generation, 9);
+        assert!(!ready);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn tray_open_path_resolution_supports_portable_and_sibling_layouts() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tray-layout-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let portable = base.join("portable");
+        let portable_bin = portable.join("bin");
+        std::fs::create_dir_all(&portable_bin).unwrap();
+        let portable_ui = portable.join("Weir.exe");
+        let portable_cli = portable_bin.join("weir.exe");
+        std::fs::write(&portable_ui, b"stub-ui").unwrap();
+        std::fs::write(&portable_cli, b"stub-cli").unwrap();
+        assert_eq!(
+            weir_contract::resolve_ui_binary_for(&portable_cli),
+            Some(portable_ui.clone())
+        );
+        assert_eq!(
+            plan_tray_open(false, Some(portable_ui.clone())),
+            TrayOpenAction::SpawnUi(portable_ui.clone())
+        );
+
+        let sibling = base.join("sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling_ui = sibling.join("weir-prototype.exe");
+        let sibling_cli = sibling.join("weir.exe");
+        std::fs::write(&sibling_ui, b"stub-ui").unwrap();
+        std::fs::write(&sibling_cli, b"stub-cli").unwrap();
+        let resolved = weir_contract::resolve_ui_binary_for(&sibling_cli)
+            .expect("flat same-directory layout must resolve sibling legacy UI binary");
+        assert_eq!(resolved, sibling_ui);
+        let command = build_ui_command(&resolved);
+        assert_eq!(command.get_program(), resolved.as_os_str());
+        assert_eq!(command.get_current_dir(), Some(sibling.as_path()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "windows")]

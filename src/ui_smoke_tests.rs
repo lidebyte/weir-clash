@@ -80,12 +80,18 @@ mod tests {
         }
         let settings = SettingsState::default();
         assert_eq!(settings.update_mode, "notify");
-        assert_eq!(
-            crate::prefs::default_update_channel_for(build_info::BUILD_CHANNEL),
-            "dev"
-        );
+        assert_eq!(crate::prefs::default_update_channel_for("stable"), "stable");
+        assert_eq!(crate::prefs::default_update_channel_for("dev"), "dev");
         assert_eq!(
             crate::prefs::UpdateChannel::parse("stable"),
+            crate::prefs::UpdateChannel::Stable
+        );
+        assert_eq!(
+            crate::prefs::UpdateChannel::parse("preview"),
+            crate::prefs::UpdateChannel::Dev
+        );
+        assert_eq!(
+            crate::prefs::UpdateChannel::parse("nightly"),
             crate::prefs::UpdateChannel::Dev
         );
     }
@@ -153,17 +159,19 @@ mod tests {
         );
         assert!(mock.ready.is_none() && mock.available.is_none());
         assert_eq!(
-            update_channel_subtitle(&mock.status),
+            update_channel_subtitle(&mock.status, crate::prefs::UpdateChannel::Dev),
             mock.status,
             "an existing check result uses a compact subtitle"
         );
 
-        // Single rolling Dev track: retired channel values normalize to Dev.
+        // Explicit cross-channel preference survives reload while retired aliases map to Dev.
         let mut prefs = StoredPrefs::default();
         assert_eq!(prefs.update_mode, "notify");
         assert_eq!(
             prefs.effective_update_channel(),
-            crate::prefs::UpdateChannel::Dev
+            crate::prefs::UpdateChannel::parse(crate::prefs::default_update_channel_for(
+                build_info::BUILD_CHANNEL
+            ))
         );
         let legacy = StoredPrefs::from_json_bytes_with_build(
             br#"{"update_mode":"auto","update_channel":"preview","update_channel_explicit":true}"#,
@@ -175,15 +183,19 @@ mod tests {
             crate::prefs::UpdateChannel::Dev
         );
         assert_eq!(legacy.update_channel, "dev");
-        assert!(!legacy.update_channel_explicit);
+        assert!(legacy.update_channel_explicit);
         prefs.update_mode = "auto".into();
+        prefs.update_channel = "stable".into();
+        prefs.update_channel_explicit = true;
         let reloaded =
-            StoredPrefs::from_json_bytes_with_build(&serde_json::to_vec(&prefs).unwrap(), "stable")
-                .expect("reload Dev prefs");
+            StoredPrefs::from_json_bytes_with_build(&serde_json::to_vec(&prefs).unwrap(), "dev")
+                .expect("reload stable prefs");
         assert_eq!(
             reloaded.effective_update_channel(),
-            crate::prefs::UpdateChannel::Dev
+            crate::prefs::UpdateChannel::Stable
         );
+        assert_eq!(reloaded.update_track, "stable");
+        assert!(reloaded.update_channel_explicit);
         assert_eq!(reloaded.update_mode, "auto");
 
         // Failed checks collapse to a short classified label.
@@ -192,7 +204,10 @@ mod tests {
             failure,
             weir_text!("检查失败（代理未就绪）", "Check failed (proxy not ready)")
         );
-        assert_eq!(update_channel_subtitle(failure), failure);
+        assert_eq!(
+            update_channel_subtitle(failure, crate::prefs::UpdateChannel::Dev),
+            failure
+        );
 
         // TUN copy is shared between the main settings row and the drawer.
         let tun = TunSnapshot {
@@ -1909,65 +1924,63 @@ mod tests {
     }
 
     #[test]
-    fn smoke_36_window_close_minimizes_to_tray_instead_of_quitting() {
-        use crate::app::{WindowCloseAction, window_close_action};
+    fn smoke_36_window_close_destroys_ui_without_stopping_l1() {
+        use crate::app::{WindowCloseAction, on_app_quit_should_notify_l1, window_close_action};
 
+        let close_with_tray = window_close_action(false, true);
         assert_eq!(
-            window_close_action(false, true),
-            WindowCloseAction::HideToTray,
-            "normal window close must hide to tray when the tray is ready"
+            close_with_tray,
+            WindowCloseAction::ExitUiKeepDaemon,
+            "normal close with a ready L1 tray must destroy the UI and keep the daemon"
         );
+        assert!(
+            !on_app_quit_should_notify_l1(Some(close_with_tray), false),
+            "normal UI close with tray_ready=true must never notify L1 session_end"
+        );
+
+        let close_without_tray = window_close_action(false, false);
         assert_eq!(
-            window_close_action(false, false),
-            WindowCloseAction::DeferUntilTrayReady,
-            "normal window close before tray registration must not quit or hide"
+            close_without_tray,
+            WindowCloseAction::FullExit,
+            "normal close without a ready tray must perform a clean full exit"
         );
-        assert_eq!(
-            window_close_action(true, true),
-            WindowCloseAction::AllowClose,
-            "explicit quit must always allow the window to close"
+        assert!(
+            on_app_quit_should_notify_l1(Some(close_without_tray), false),
+            "tray_ready=false close must still clean up L1 instead of deadlocking"
         );
-        assert_eq!(
-            window_close_action(true, false),
-            WindowCloseAction::AllowClose,
-            "explicit quit does not depend on tray readiness"
-        );
+
+        for tray_ready in [false, true] {
+            let explicit = window_close_action(true, tray_ready);
+            assert_eq!(
+                explicit,
+                WindowCloseAction::FullExit,
+                "explicit quit must always perform a full exit"
+            );
+            assert!(
+                on_app_quit_should_notify_l1(Some(explicit), true),
+                "explicit quit must notify L1 cleanup"
+            );
+        }
+        assert!(on_app_quit_should_notify_l1(None, true));
+        assert!(!on_app_quit_should_notify_l1(None, false));
 
         let main = include_str!("main.rs");
+        assert!(main.contains("on_window_should_close"));
         assert!(
-            main.contains("on_window_should_close"),
-            "main window must intercept close requests"
-        );
-        assert!(
-            main.contains("hide_to_tray"),
-            "close interception must route to hide-to-tray"
+            main.contains("on_app_quit_should_notify_l1"),
+            "on_app_quit must be gated by the explicit/full-exit decision"
         );
         assert!(
             main.contains("full_exit_requested"),
-            "explicit quit must bypass hide-to-tray"
+            "explicit quit markers and tray quit must still trigger L1 cleanup"
         );
         let app = include_str!("app/mod.rs");
-        assert!(
-            app.contains("fn hide_to_tray"),
-            "app must expose the hide-to-tray state transition"
-        );
-        assert!(
-            app.contains("hide_main_window"),
-            "hide-to-tray must hide the native window"
-        );
-        assert!(
-            app.contains("show_main_window"),
-            "summon must restore the hidden native window"
-        );
+        assert!(!app.contains("fn hide_to_tray"));
+        assert!(!app.contains("hide_main_window"));
+        assert!(app.contains("show_main_window"));
         let runtime = include_str!("runtime.rs");
-        assert!(
-            runtime.contains("pub fn hide_main_window"),
-            "runtime must provide native hide helper"
-        );
-        assert!(
-            runtime.contains("pub fn show_main_window"),
-            "runtime must provide native show helper"
-        );
+        assert!(!runtime.contains("pub fn hide_main_window"));
+        assert!(runtime.contains("pub fn show_main_window"));
     }
 
     #[test]
@@ -1977,6 +1990,137 @@ mod tests {
         snapshot.tray_ready = true;
         let value = serde_json::to_value(&snapshot).expect("snapshot JSON");
         assert_eq!(value["tray_ready"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn smoke_39_dual_track_channel_ui_copy_and_settings_segmented_control() {
+        use crate::app::apply_update_channel_selection;
+        use crate::prefs::UpdateChannel;
+        use crate::settings::{update_channel_subtitle, update_mode_caption};
+        use crate::update::{
+            update_available_status, update_downloading_status, update_notes_caption,
+            update_ready_status,
+        };
+
+        let mut settings = SettingsState::default();
+        let mut prefs = StoredPrefs::default();
+        assert!(apply_update_channel_selection(
+            &mut prefs,
+            &mut settings,
+            UpdateChannel::Stable
+        ));
+        assert_eq!(settings.update_channel, UpdateChannel::Stable);
+        assert_eq!(prefs.update_channel, "stable");
+        assert_eq!(prefs.update_track, "stable");
+        assert!(prefs.update_channel_explicit);
+        sync_prefs_from_settings(&mut prefs, &settings);
+        assert_eq!(prefs.update_channel, "stable");
+        assert!(prefs.update_channel_explicit);
+        assert!(!apply_update_channel_selection(
+            &mut prefs,
+            &mut settings,
+            UpdateChannel::Stable
+        ));
+        assert!(apply_update_channel_selection(
+            &mut prefs,
+            &mut settings,
+            UpdateChannel::Dev
+        ));
+        assert_eq!(settings.update_channel, UpdateChannel::Dev);
+        assert_eq!(prefs.update_channel, "dev");
+        assert_eq!(prefs.update_track, "dev");
+        assert!(prefs.update_channel_explicit);
+
+        assert_eq!(
+            update_mode_caption(UpdateChannel::Stable),
+            weir_text!("正式版更新", "Stable updates")
+        );
+        assert_eq!(
+            update_mode_caption(UpdateChannel::Dev),
+            weir_text!("开发版滚动更新", "Dev rolling updates")
+        );
+        assert_eq!(
+            update_channel_subtitle("", UpdateChannel::Stable),
+            weir_text!("正式版更新 · 强制验签", "Stable updates · signed")
+        );
+        assert_eq!(
+            update_channel_subtitle("", UpdateChannel::Dev),
+            weir_text!("开发版滚动更新 · 强制验签", "Dev rolling · signed")
+        );
+        assert_eq!(
+            update_available_status("0.3.5", false),
+            format!(
+                weir_text!("发现正式版 v{}", "Stable v{} available"),
+                "0.3.5"
+            )
+        );
+        assert_eq!(
+            update_available_status("0.3.5-dev-53", true),
+            format!(
+                weir_text!(
+                    "发现开发版 v{}（切换至开发版）",
+                    "Dev build v{} available (switch to Dev)"
+                ),
+                "0.3.5-dev-53"
+            )
+        );
+        assert_eq!(
+            update_ready_status("0.3.5", true),
+            format!(
+                weir_text!(
+                    "正式版 v{} 已就绪（切换至正式版）",
+                    "Stable v{} is ready (switch to Stable)"
+                ),
+                "0.3.5"
+            )
+        );
+        assert_eq!(
+            update_downloading_status("0.3.5", None),
+            format!(
+                weir_text!("正在下载正式版 v{}", "Downloading Stable v{}"),
+                "0.3.5"
+            )
+        );
+        assert_eq!(
+            update_notes_caption("0.3.5"),
+            weir_text!("正式版更新日志", "Stable release notes")
+        );
+        assert_eq!(
+            update_notes_caption("0.3.5-dev-53"),
+            weir_text!("开发版更新日志", "Dev release notes")
+        );
+
+        let settings_source = include_str!("settings.rs");
+        let row = settings_source
+            .split("fn advanced_update_row(")
+            .nth(1)
+            .and_then(|tail| tail.split("fn advanced_agent_row(").next())
+            .expect("advanced update row source");
+        assert!(row.contains("advanced-update-channel"));
+        assert!(row.contains("polished_segmented_control("));
+        assert!(row.contains("weir_text!(\"稳定版\", \"Stable\")"));
+        assert!(row.contains("weir_text!(\"开发版\", \"Dev\")"));
+        assert!(
+            row.contains(".min_w_0()") && row.contains(".flex_shrink_0()"),
+            "channel row must keep the text column shrinkable so labels never overflow the drawer"
+        );
+        assert!(
+            !row.contains("Dev 开发版"),
+            "channel row must not hardcode the Dev build label"
+        );
+        assert!(settings_source.contains("update_channel_subtitle("));
+        let app_settings_source = include_str!("app/settings.rs");
+        let setter = app_settings_source
+            .split("pub(crate) fn set_update_channel(")
+            .nth(1)
+            .and_then(|tail| {
+                tail.split("pub(crate) fn apply_preferred_mixed_port_input(")
+                    .next()
+            })
+            .expect("set_update_channel source");
+        assert!(setter.contains("apply_update_channel_selection("));
+        assert!(setter.contains("self.update_ui.clear_offers()"));
+        assert!(setter.contains("crate::update::request_update_recheck()"));
     }
 
     #[test]
@@ -1994,6 +2138,30 @@ mod tests {
         assert!(
             command.contains("command_palette_open_allowed"),
             "command palette must respect dialogs and console state"
+        );
+    }
+
+    #[test]
+    fn smoke_40_notification_dedupe_key_and_single_visible_stack() {
+        let first = gpui_kit::component::notification::notification_dedupe_key("自启设置未更改");
+        let second = gpui_kit::component::notification::notification_dedupe_key("自启设置未更改");
+        let other = gpui_kit::component::notification::notification_dedupe_key("延迟已刷新");
+        assert_eq!(first, second, "same-title notifications must share one key");
+        assert_ne!(first, other, "different titles must stay distinct");
+        assert_eq!(
+            gpui_kit::component::notification::NotificationSettings::default().max_items,
+            1,
+            "the visible toast stack must be capped at one item"
+        );
+        let main = include_str!("main.rs");
+        assert!(
+            main.contains("apply_notification_bounds"),
+            "the real app must install bounded notification settings"
+        );
+        let app = include_str!("app/mod.rs");
+        assert!(
+            app.contains("theme.notification.max_items = MAX_VISIBLE_TOASTS"),
+            "notification bounds must cap visible toasts"
         );
     }
 }

@@ -70,7 +70,7 @@
 便携包是新安装的主推下载；安装程序仍可用于当前用户级部署与既有安装的升级。
 
 > [!NOTE]
-> Weir 仅通过单一签名 Dev 滚动轨道分发。所有版本（包括当前标记为 `Latest` 的构建）均为 Dev 开发版；滚动 `dev` feed 始终指向最新签名 Dev 版本。应用内更新与回退均通过该 feed（`schema=2` / `min_contract=2`）完成。
+> Weir 提供两条签名更新通道：稳定版（`vX.Y.Z`）与开发版（`vX.Y.Z-dev.N`）。稳定版 Release 占用 `Latest` 并更新官网 `release-latest.json`；滚动 `dev` feed 始终指向最新签名开发版预发布版本。各构建默认跟随自身通道，也可在设置页于稳定版与开发版之间切换；应用内更新与回退均使用对应通道的签名清单（`schema=2` / `min_contract=2`）。
 
 > [!NOTE]
 > 官方构建未使用商业 Windows EV 证书签名，因此 Microsoft Defender SmartScreen 可能对新发布的版本给出警告。SignPath Foundation 签名策略与接入状态见 [CODE_SIGNING.md](./CODE_SIGNING.md)，运行前请先按下方步骤核验文件。

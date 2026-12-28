@@ -3,15 +3,15 @@ name: Release
 on:
   push:
     tags:
-      - "v*-dev.*"
+      - "v*.*.*"
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Serialize every Dev release run in one repository-level group so the rolling
-# Dev feed, release assets, and gh-pages release-latest.json can never be
-# updated concurrently. In-flight releases are never canceled.
+# Serialize every Stable and Dev release run in one repository-level group so
+# the rolling Dev feed, release assets, and gh-pages release-latest.json can
+# never be updated concurrently. In-flight releases are never canceled.
 concurrency:
   group: weir-release-feed
   cancel-in-progress: false
@@ -93,23 +93,24 @@ jobs:
         with:
           tool: cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
 
-      - name: Resolve Dev release channel
+      - name: Resolve release channel
         id: meta
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
-          # One rolling Dev track only: versioned vX.Y.Z-dev.N tags or a manual
-          # branch dispatch publishing to the pinned rolling tag.
+          # Dual track: strict stable vX.Y.Z and dev vX.Y.Z-dev.N tags must match
+          # the release-pins base version. Manual branch dispatch keeps publishing
+          # the pinned rolling Dev feed.
           set -euo pipefail
-          channel="${WEIR_PIN_CHANNEL:-dev}"
           rolling_tag="${WEIR_PIN_TAG:-}"
-          if [[ "$channel" != "dev" ]]; then
-            echo "release-pins.json release_channel must be dev, got '${channel}'" >&2
+          base_version="${WEIR_PIN_VERSION:-}"
+          if [[ "$rolling_tag" != "dev" ]]; then
+            echo "release-pins.json rolling_tag must be dev, got '${rolling_tag}'" >&2
             exit 1
           fi
-          if [[ -z "$rolling_tag" ]]; then
-            echo "release-pins.json rolling_tag is missing" >&2
+          if [[ -z "$base_version" ]]; then
+            echo "release-pins.json version is missing" >&2
             exit 1
           fi
           if [[ "$EVENT_NAME" == "push" ]]; then
@@ -118,12 +119,23 @@ jobs:
               exit 1
             fi
             tag_name="${GITHUB_REF_NAME}"
-            if [[ ! "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
-              echo "unsupported Dev release tag: ${tag_name} (expected vX.Y.Z-dev.N)" >&2
+            if [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              channel="stable"
+              tag_base="${tag_name#v}"
+            elif [[ "$tag_name" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+              channel="dev"
+              tag_base="${tag_name#v}"
+              tag_base="${tag_base%%-dev.*}"
+            else
+              echo "unsupported release tag: ${tag_name} (expected vX.Y.Z or vX.Y.Z-dev.N)" >&2
               exit 1
             fi
-            echo "channel=dev" >> "$GITHUB_OUTPUT"
-            echo "build_channel=dev" >> "$GITHUB_OUTPUT"
+            if [[ "$tag_base" != "$base_version" ]]; then
+              echo "release tag ${tag_name} base version ${tag_base} does not match release-pins.json version ${base_version}" >&2
+              exit 1
+            fi
+            echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+            echo "build_channel=${channel}" >> "$GITHUB_OUTPUT"
             echo "tag=${tag_name}" >> "$GITHUB_OUTPUT"
           elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             if [[ "${GITHUB_REF}" != refs/heads/* ]]; then
@@ -187,7 +199,7 @@ jobs:
           if (-not $env:WEIR_BUILD_PUBKEY) {
             throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
           }
-          ./scripts/build_release.ps1 -Task workspace -Lang zh
+          ./scripts/build_release.ps1 -Task workspace -Lang zh -Channel $env:WEIR_BUILD_CHANNEL
           # Keep UI and CLI in separate folders: Windows paths are case-insensitive,
           # so Weir.exe and weir.exe cannot coexist in one directory.
           New-Item -ItemType Directory -Force -Path dist\zh\ui | Out-Null
@@ -205,7 +217,7 @@ jobs:
           if (-not $env:WEIR_BUILD_PUBKEY) {
             throw "MINISIGN_PUBLIC_KEY variable (or secret) is required for build-time update key injection"
           }
-          ./scripts/build_release.ps1 -Task workspace -Lang en
+          ./scripts/build_release.ps1 -Task workspace -Lang en -Channel $env:WEIR_BUILD_CHANNEL
           New-Item -ItemType Directory -Force -Path dist\en\ui | Out-Null
           New-Item -ItemType Directory -Force -Path dist\en\cli | Out-Null
           Copy-Item target\release\weir-prototype.exe dist\en\ui\Weir.exe -Force
@@ -261,31 +273,57 @@ jobs:
         shell: bash
         env:
           CHANNEL: ${{ steps.meta.outputs.channel }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           VERSION=$(dist/zh/cli/weir.exe --version | tr -d '\r' | awk '{print $2}')
           if [[ -z "$VERSION" ]]; then echo "could not read weir --version"; exit 1; fi
-          if [[ "$CHANNEL" != "dev" ]]; then
-            echo "refusing release: only the Dev rolling channel is supported"
-            exit 1
-          fi
           VERSION_BASE="${VERSION%%-*}"
           if [[ -z "${WEIR_PIN_VERSION:-}" || "$VERSION_BASE" != "$WEIR_PIN_VERSION" ]]; then
             echo "build base version $VERSION_BASE does not match release-pins.json version ${WEIR_PIN_VERSION:-missing}"
             exit 1
           fi
-          REF_NAME="$GITHUB_REF_NAME"
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
-              echo "refusing Dev release: tag must match vX.Y.Z-dev.N"
+          if [[ "$CHANNEL" == "stable" ]]; then
+            if [[ "$VERSION" != "$WEIR_PIN_VERSION" ]]; then
+              echo "Stable build version $VERSION must equal release-pins.json version $WEIR_PIN_VERSION"
               exit 1
             fi
-            if [[ "$REF_NAME" != "v${VERSION_BASE}-dev."* ]]; then
-              echo "Dev tag $REF_NAME does not match build base version v${VERSION_BASE}"
+            if [[ "$RELEASE_TAG" != "v${WEIR_PIN_VERSION}" ]]; then
+              echo "Stable release tag $RELEASE_TAG must equal v${WEIR_PIN_VERSION}"
               exit 1
+            fi
+          elif [[ "$CHANNEL" == "dev" ]]; then
+            if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dev-[0-9]+$ ]]; then
+              echo "Dev build version $VERSION must match X.Y.Z-dev-N"
+              exit 1
+            fi
+          else
+            echo "unsupported channel: $CHANNEL"
+            exit 1
+          fi
+          REF_NAME="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$CHANNEL" == "stable" ]]; then
+              if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "refusing Stable release: tag must match vX.Y.Z"
+                exit 1
+              fi
+              if [[ "$REF_NAME" != "v${VERSION_BASE}" ]]; then
+                echo "Stable tag $REF_NAME does not match build version v${VERSION_BASE}"
+                exit 1
+              fi
+            else
+              if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+$ ]]; then
+                echo "refusing Dev release: tag must match vX.Y.Z-dev.N"
+                exit 1
+              fi
+              if [[ "$REF_NAME" != "v${VERSION_BASE}-dev."* ]]; then
+                echo "Dev tag $REF_NAME does not match build base version v${VERSION_BASE}"
+                exit 1
+              fi
             fi
           fi
           echo "WEIR_MANIFEST_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Weir Dev build version: $VERSION"
+          echo "Weir ${CHANNEL} build version: $VERSION"
 
       - name: Build per-user setup installers (NSIS)
         shell: pwsh
@@ -308,11 +346,12 @@ jobs:
             target/release/examples/sign_release.exe sign "$RUNNER_TEMP/minisign.key" "$asset"
           done
 
-      - name: Build and sign Dev update manifests (Minisign)
+      - name: Build and sign update manifests (Minisign)
         shell: pwsh
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           WEIR_TAG: ${{ steps.meta.outputs.tag }}
+          WEIR_CHANNEL: ${{ steps.meta.outputs.channel }}
           WEIR_VERSION: ${{ env.WEIR_MANIFEST_VERSION }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -321,7 +360,7 @@ jobs:
           try {
             $keyText = ($env:MINISIGN_SECRET_KEY -replace "`r", "").TrimEnd("`n") + "`n"
             [System.IO.File]::WriteAllText($keyPath, $keyText, (New-Object System.Text.UTF8Encoding($false)))
-            ./scripts/build_release.ps1 -Task manifest -Version $env:WEIR_VERSION -Tag $env:WEIR_TAG -DistDir dist -BaseUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" -NotesRoot release-notes -SignKey $keyPath
+            ./scripts/build_release.ps1 -Task manifest -Version $env:WEIR_VERSION -Tag $env:WEIR_TAG -Channel $env:WEIR_CHANNEL -DistDir dist -BaseUrl "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" -NotesRoot release-notes -SignKey $keyPath
             foreach ($manifestLang in @("zh", "en")) {
               $sigPath = "dist/update-manifest-$manifestLang.json.minisig"
               if (-not (Test-Path -LiteralPath $sigPath -PathType Leaf)) { throw "missing $sigPath" }
@@ -526,8 +565,10 @@ jobs:
           if [[ "$release_exists" == "true" ]]; then
             echo "Updating metadata for existing release ${WEIR_TAG}."
             edit_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --title "$title" --notes-file "$notes_file")
-            if [[ "$is_draft" == "false" ]]; then
+            if [[ "$WEIR_CHANNEL" == "stable" ]]; then
               edit_args+=(--latest)
+            else
+              edit_args+=(--prerelease)
             fi
             gh "${edit_args[@]}"
 
@@ -594,10 +635,19 @@ jobs:
 
           if [[ "$is_draft" == "true" ]]; then
             echo "Publishing verified release ${WEIR_TAG}."
-            publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --latest)
-            gh "${publish_args[@]}"
+            if [[ "$WEIR_CHANNEL" == "stable" ]]; then
+              stable_publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --latest)
+              gh "${stable_publish_args[@]}"
+            else
+              dev_publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --prerelease)
+              gh "${dev_publish_args[@]}"
+            fi
           fi
-          echo "Release ${WEIR_TAG} is complete with ${asset_count} verified assets."
+          if [[ "$WEIR_CHANNEL" == "stable" ]]; then
+            echo "Stable release ${WEIR_TAG} occupies Latest with ${asset_count} verified assets."
+          else
+            echo "Dev prerelease ${WEIR_TAG} is complete with ${asset_count} verified assets without occupying Latest."
+          fi
 
       - name: Point Dev feed at this release
         if: ${{ success() && steps.meta.outputs.channel == 'dev' }}
@@ -659,7 +709,7 @@ jobs:
           echo "Dev feed (${WEIR_FEED_TAG} tag manifests) now points at ${WEIR_TAG}."
 
       - name: Update gh-pages release manifest
-        if: ${{ success() && steps.meta.outputs.channel == 'dev' }}
+        if: ${{ success() && steps.meta.outputs.channel == 'stable' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

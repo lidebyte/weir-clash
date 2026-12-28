@@ -321,7 +321,7 @@ fn preview_update_available_ready_and_up_to_date_with_real_manifest_shape() {
         "auto",
     );
     assert_eq!(
-        stable_line, "check 1: ERROR no stable release in manifest",
+        stable_line, "check 1: NO_RELEASE",
         "the stable track must never adopt a nightly-only preview manifest"
     );
     assert_eq!(

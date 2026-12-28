@@ -73,6 +73,33 @@ impl ProbeError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbePolicy {
+    allow_loopback_test: bool,
+    allow_tun_fake_ip: bool,
+}
+
+impl ProbePolicy {
+    pub const STRICT: Self = Self {
+        allow_loopback_test: false,
+        allow_tun_fake_ip: false,
+    };
+    #[cfg(test)]
+    pub(crate) const LOOPBACK_TEST: Self = Self {
+        allow_loopback_test: true,
+        allow_tun_fake_ip: false,
+    };
+    pub(crate) fn for_audit_takeover(takeover: &str) -> Self {
+        Self {
+            allow_loopback_test: false,
+            allow_tun_fake_ip: takeover == "tun",
+        }
+    }
+    pub fn allows_tun_fake_ip(self) -> bool {
+        self.allow_tun_fake_ip
+    }
+}
+
 fn tls_config() -> Arc<ClientConfig> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     CONFIG
@@ -511,9 +538,9 @@ fn validate_proxy_target_host(host: &str, started: Instant) -> Result<(), ProbeE
     validate_target_host(host, false, started)
 }
 
-fn validate_public_http_url(
+fn validate_public_http_url_with_policy(
     url: &str,
-    allow_loopback_test: bool,
+    policy: ProbePolicy,
     started: Instant,
 ) -> Result<ParsedUrl, ProbeError> {
     let parsed = parse_url(url).ok_or_else(|| {
@@ -530,12 +557,24 @@ fn validate_public_http_url(
             started.elapsed().as_millis() as u64,
         ));
     }
-    if allow_loopback_test {
+    if policy.allow_loopback_test {
         validate_target_host(&parsed.host, true, started)?;
     } else {
         validate_proxy_target_host(&parsed.host, started)?;
     }
     Ok(parsed)
+}
+
+fn validate_public_http_url(
+    url: &str,
+    allow_loopback_test: bool,
+    started: Instant,
+) -> Result<ParsedUrl, ProbeError> {
+    let policy = ProbePolicy {
+        allow_loopback_test,
+        allow_tun_fake_ip: false,
+    };
+    validate_public_http_url_with_policy(url, policy, started)
 }
 
 fn resolve_target_addresses(
@@ -600,6 +639,20 @@ fn resolve_public_first(
     allow_loopback: bool,
     started: Instant,
 ) -> Result<SocketAddr, ProbeError> {
+    let policy = ProbePolicy {
+        allow_loopback_test: allow_loopback,
+        allow_tun_fake_ip: false,
+    };
+    resolve_public_first_with_policy(host, port, deadline, policy, started)
+}
+
+fn resolve_public_first_with_policy(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    policy: ProbePolicy,
+    started: Instant,
+) -> Result<SocketAddr, ProbeError> {
     let lookup_host = match classify_host(host) {
         HostClass::Invalid => {
             return Err(ProbeError::new(
@@ -609,7 +662,8 @@ fn resolve_public_first(
             ));
         }
         HostClass::Ip(ip) => {
-            let blocked = ip_is_forbidden(ip) && !(allow_loopback && ip_is_loopback(ip));
+            let blocked =
+                ip_is_forbidden(ip) && !(policy.allow_loopback_test && ip_is_loopback(ip));
             if blocked {
                 return Err(ProbeError::new(
                     ProbeErrorKind::Protocol,
@@ -620,8 +674,8 @@ fn resolve_public_first(
             return Ok(SocketAddr::new(ip, port));
         }
         HostClass::Domain(domain) => {
-            let blocked =
-                host_is_local_name(&domain) && !(allow_loopback && host_is_loopback_name(&domain));
+            let blocked = host_is_local_name(&domain)
+                && !(policy.allow_loopback_test && host_is_loopback_name(&domain));
             if blocked {
                 return Err(ProbeError::new(
                     ProbeErrorKind::Protocol,
@@ -635,14 +689,17 @@ fn resolve_public_first(
     let resolved = resolve_target_addresses(&lookup_host, port, deadline, started)?;
     let blocked_resolution = resolved.iter().any(|addr| {
         let ip = addr.ip();
-        ip_is_forbidden(ip) && !(allow_loopback && ip_is_loopback(ip))
+        ip_is_forbidden(ip)
+            && !(policy.allow_loopback_test && ip_is_loopback(ip))
+            && !(policy.allow_tun_fake_ip && ip_is_fake_ip(ip))
     });
     if blocked_resolution {
-        let kind = if resolved.iter().any(|addr| ip_is_fake_ip(addr.ip())) {
-            ProbeErrorKind::FakeIp
-        } else {
-            ProbeErrorKind::Protocol
-        };
+        let kind =
+            if !policy.allow_tun_fake_ip && resolved.iter().any(|addr| ip_is_fake_ip(addr.ip())) {
+                ProbeErrorKind::FakeIp
+            } else {
+                ProbeErrorKind::Protocol
+            };
         let message = if kind == ProbeErrorKind::FakeIp {
             "resolved address is in the fake-ip range"
         } else {
@@ -666,34 +723,6 @@ fn resolve_public_first(
                 started.elapsed().as_millis() as u64,
             )
         })
-}
-
-fn validate_proxy_target_resolution(
-    host: &str,
-    port: u16,
-    deadline: Instant,
-    allow_loopback_test: bool,
-    started: Instant,
-) -> Result<(), ProbeError> {
-    let HostClass::Domain(domain) = classify_host(host) else {
-        return Ok(());
-    };
-    let resolved = resolve_target_addresses(&domain, port, deadline, started)?;
-    // The local mixed proxy may be reached through a TUN Fake-IP adapter, so a
-    // domain resolving into the Fake-IP range is allowed only on the proxy
-    // path; every other forbidden range stays blocked.
-    let blocked = resolved.iter().any(|addr| {
-        let ip = addr.ip();
-        ip_is_forbidden(ip) && !(allow_loopback_test && ip_is_loopback(ip)) && !ip_is_fake_ip(ip)
-    });
-    if blocked {
-        return Err(ProbeError::new(
-            ProbeErrorKind::Protocol,
-            "resolved address is not public",
-            started.elapsed().as_millis() as u64,
-        ));
-    }
-    Ok(())
 }
 
 fn connect_with_timeout(
@@ -992,7 +1021,7 @@ fn http_hop_with(
     max_body: usize,
     user_agent: &str,
     extra_headers: &[(&str, &str)],
-    allow_loopback_test: bool,
+    policy: ProbePolicy,
 ) -> Result<RawHttp, ProbeError> {
     if deadline_remaining(deadline).is_none() {
         return Err(ProbeError::new(
@@ -1001,15 +1030,8 @@ fn http_hop_with(
             started.elapsed().as_millis() as u64,
         ));
     }
-    let parsed = validate_public_http_url(url, allow_loopback_test, started)?;
+    let parsed = validate_public_http_url_with_policy(url, policy, started)?;
     let mut stream = if let Some(proxy_url) = proxy {
-        validate_proxy_target_resolution(
-            &parsed.host,
-            parsed.port,
-            deadline,
-            allow_loopback_test,
-            started,
-        )?;
         let proxy_stripped = proxy_url
             .strip_prefix("http://")
             .unwrap_or(proxy_url)
@@ -1053,13 +1075,8 @@ fn http_hop_with(
         read_connect_response(&mut stream, deadline)?;
         stream
     } else {
-        let addr = resolve_public_first(
-            &parsed.host,
-            parsed.port,
-            deadline,
-            allow_loopback_test,
-            started,
-        )?;
+        let addr =
+            resolve_public_first_with_policy(&parsed.host, parsed.port, deadline, policy, started)?;
         let connect_timeout = deadline_remaining(deadline).ok_or_else(|| {
             ProbeError::new(
                 ProbeErrorKind::Timeout,
@@ -1190,28 +1207,14 @@ fn resolve_redirect_target(
     location: &str,
     proxy: Option<&str>,
     deadline: Instant,
-    allow_loopback_test: bool,
+    policy: ProbePolicy,
     started: Instant,
 ) -> Result<String, ProbeError> {
     let next = absolute_redirect(current, location);
     check_redirect_transition(current, &next, started)?;
-    let parsed = validate_public_http_url(&next, allow_loopback_test, started)?;
-    if proxy.is_some() {
-        validate_proxy_target_resolution(
-            &parsed.host,
-            parsed.port,
-            deadline,
-            allow_loopback_test,
-            started,
-        )?;
-    } else {
-        resolve_public_first(
-            &parsed.host,
-            parsed.port,
-            deadline,
-            allow_loopback_test,
-            started,
-        )?;
+    let parsed = validate_public_http_url_with_policy(&next, policy, started)?;
+    if proxy.is_none() {
+        resolve_public_first_with_policy(&parsed.host, parsed.port, deadline, policy, started)?;
     }
     Ok(next)
 }
@@ -1224,7 +1227,7 @@ fn http_follow_redirects(
     max_body: usize,
     user_agent: &str,
     extra_headers: &[(&str, &str)],
-    allow_loopback_test: bool,
+    policy: ProbePolicy,
     deadline_message: &'static str,
 ) -> Result<(RawHttp, u64, Instant), ProbeError> {
     let started = Instant::now();
@@ -1250,7 +1253,7 @@ fn http_follow_redirects(
             max_body,
             user_agent,
             extra_headers,
-            allow_loopback_test,
+            policy,
         )?;
         if first_ttfb.is_none() {
             first_ttfb = Some(raw.ttfb_ms);
@@ -1258,14 +1261,8 @@ fn http_follow_redirects(
         if matches!(raw.status, 301 | 302 | 303 | 307 | 308)
             && let Some(location) = raw.location.as_deref()
         {
-            let next = resolve_redirect_target(
-                &current,
-                location,
-                proxy,
-                deadline,
-                allow_loopback_test,
-                started,
-            )?;
+            let next =
+                resolve_redirect_target(&current, location, proxy, deadline, policy, started)?;
             current = next;
             continue;
         }
@@ -1287,6 +1284,10 @@ fn http_get_custom_policy(
     user_agent: &str,
     allow_loopback_test: bool,
 ) -> Result<FetchedHttp, ProbeError> {
+    let policy = ProbePolicy {
+        allow_loopback_test,
+        allow_tun_fake_ip: false,
+    };
     let (raw, ttfb_ms, _started) = http_follow_redirects(
         url,
         proxy,
@@ -1294,7 +1295,7 @@ fn http_get_custom_policy(
         max_body,
         user_agent,
         &[],
-        allow_loopback_test,
+        policy,
         "subscription fetch deadline exceeded",
     )?;
     Ok(FetchedHttp {
@@ -1317,25 +1318,15 @@ pub fn http_probe(
     timeout_ms: u64,
     max_body: usize,
 ) -> Result<HttpResult, ProbeError> {
-    http_probe_policy(url, proxy, timeout_ms, max_body, false)
+    http_probe_with_policy(url, proxy, timeout_ms, max_body, ProbePolicy::STRICT)
 }
 
-#[cfg(test)]
-pub(crate) fn http_probe_for_test(
+pub fn http_probe_with_policy(
     url: &str,
     proxy: Option<&str>,
     timeout_ms: u64,
     max_body: usize,
-) -> Result<HttpResult, ProbeError> {
-    http_probe_policy(url, proxy, timeout_ms, max_body, true)
-}
-
-fn http_probe_policy(
-    url: &str,
-    proxy: Option<&str>,
-    timeout_ms: u64,
-    max_body: usize,
-    allow_loopback_test: bool,
+    policy: ProbePolicy,
 ) -> Result<HttpResult, ProbeError> {
     let (raw, ttfb_ms, started) = http_follow_redirects(
         url,
@@ -1344,7 +1335,7 @@ fn http_probe_policy(
         max_body,
         WEIR_UA,
         &[],
-        allow_loopback_test,
+        policy,
         "probe deadline exceeded",
     )?;
     Ok(HttpResult {
@@ -1354,6 +1345,16 @@ fn http_probe_policy(
         body: String::from_utf8_lossy(&raw.body).to_string(),
         truncated: raw.truncated,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn http_probe_for_test(
+    url: &str,
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    max_body: usize,
+) -> Result<HttpResult, ProbeError> {
+    http_probe_with_policy(url, proxy, timeout_ms, max_body, ProbePolicy::LOOPBACK_TEST)
 }
 
 fn absolute_redirect(base: &str, location: &str) -> String {
@@ -1572,6 +1573,56 @@ pub struct DnsUdpProbe {
     pub from: Option<String>,
     pub rcode: Option<u8>,
     pub rtt_ms: u64,
+    pub source_matches: bool,
+    pub question_matches: bool,
+    pub answer_count: u16,
+    pub answers: Vec<String>,
+}
+
+impl DnsUdpProbe {
+    fn empty(server: &str, qname: &str) -> Self {
+        Self {
+            server: server.to_string(),
+            qname: qname.to_string(),
+            responded: false,
+            from: None,
+            rcode: None,
+            rtt_ms: 0,
+            source_matches: false,
+            question_matches: false,
+            answer_count: 0,
+            answers: Vec::new(),
+        }
+    }
+
+    pub fn is_expected_nxdomain(&self) -> bool {
+        self.responded
+            && self.source_matches
+            && self.question_matches
+            && self.rcode == Some(3)
+            && self.answer_count == 0
+            && self.answers.is_empty()
+    }
+
+    /// True when a TUN Fake-IP DNS endpoint synthesized an address inside
+    /// `198.18.0.0/15` for a random domain. This is expected virtual DNS
+    /// behavior, not a hijacked upstream resolver.
+    pub fn is_fake_ip_synthetic(&self) -> bool {
+        self.responded
+            && self.source_matches
+            && self.question_matches
+            && self.rcode == Some(0)
+            && !self.answers.is_empty()
+            && is_fake_ipv4(&self.server)
+            && self.answers.iter().all(|answer| is_fake_ipv4(answer))
+    }
+}
+
+pub fn is_fake_ipv4(value: &str) -> bool {
+    value
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|addr| matches!(addr.octets(), [198, 18 | 19, _, _]))
 }
 
 pub fn system_dns_servers() -> Vec<String> {
@@ -1666,20 +1717,197 @@ fn encode_dns_name(name: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
-/// Sends a standard recursive DNS query (A/IN) over UDP to `server:53`.
-pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe {
-    let started = Instant::now();
-    let mut result = DnsUdpProbe {
-        server: server.to_string(),
-        qname: qname.to_string(),
-        responded: false,
-        from: None,
-        rcode: None,
-        rtt_ms: 0,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedDnsReply {
+    rcode: u8,
+    question_matches: bool,
+    answer_count: u16,
+    answers: Vec<String>,
+}
+
+fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut offset = start;
+    let mut next = start;
+    let mut jumped = false;
+    let mut jumps = 0usize;
+    let mut total = 0usize;
+    loop {
+        let length = *packet.get(offset)?;
+        if length == 0 {
+            if !jumped {
+                next = offset + 1;
+            }
+            break;
+        }
+        match length & 0xC0 {
+            0x00 => {
+                let length = usize::from(length);
+                let begin = offset + 1;
+                let end = begin.checked_add(length)?;
+                let label = packet.get(begin..end)?;
+                if label.iter().any(|byte| *byte == 0 || *byte == b'.') {
+                    return None;
+                }
+                total = total.checked_add(length + 1)?;
+                if total > 255 || labels.len() >= 64 {
+                    return None;
+                }
+                labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+                offset = end;
+                if !jumped {
+                    next = offset;
+                }
+            }
+            0xC0 => {
+                let pointer =
+                    (usize::from(length & 0x3f) << 8) | usize::from(*packet.get(offset + 1)?);
+                if pointer >= packet.len() {
+                    return None;
+                }
+                if !jumped {
+                    next = offset + 2;
+                    jumped = true;
+                }
+                jumps += 1;
+                if jumps > 16 {
+                    return None;
+                }
+                offset = pointer;
+            }
+            _ => return None,
+        }
+    }
+    Some((labels.join("."), next))
+}
+
+fn parse_dns_reply(packet: &[u8], expected_id: u16, qname: &str) -> Option<ParsedDnsReply> {
+    if packet.len() < 12 || u16::from_be_bytes([packet[0], packet[1]]) != expected_id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & 0x8000 == 0 || ((flags >> 11) & 0x0f) != 0 {
+        return None;
+    }
+    let qdcount = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let ancount = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+    if qdcount > 16 || ancount > 256 {
+        return None;
+    }
+    let wanted = qname.trim_end_matches('.').to_ascii_lowercase();
+    let mut offset = 12usize;
+    let mut question_matches = qdcount == 1;
+    for index in 0..qdcount {
+        let (name, after_name) = read_dns_name(packet, offset)?;
+        let after_question = after_name.checked_add(4)?;
+        if after_question > packet.len() {
+            return None;
+        }
+        let qtype = u16::from_be_bytes([packet[after_name], packet[after_name + 1]]);
+        let qclass = u16::from_be_bytes([packet[after_name + 2], packet[after_name + 3]]);
+        if index == 0 && (name != wanted || qtype != 1 || qclass != 1) {
+            question_matches = false;
+        }
+        offset = after_question;
+    }
+    let mut answers = Vec::new();
+    for _ in 0..ancount {
+        let (_name, after_name) = read_dns_name(packet, offset)?;
+        let after_header = after_name.checked_add(10)?;
+        if after_header > packet.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([packet[after_name], packet[after_name + 1]]);
+        let rclass = u16::from_be_bytes([packet[after_name + 2], packet[after_name + 3]]);
+        let rdlength = usize::from(u16::from_be_bytes([
+            packet[after_name + 8],
+            packet[after_name + 9],
+        ]));
+        let rdata_start = after_header;
+        let rdata_end = rdata_start.checked_add(rdlength)?;
+        if rdata_end > packet.len() {
+            return None;
+        }
+        if rclass == 1 {
+            match rtype {
+                1 if rdlength == 4 => {
+                    answers.push(
+                        std::net::Ipv4Addr::from([
+                            packet[rdata_start],
+                            packet[rdata_start + 1],
+                            packet[rdata_start + 2],
+                            packet[rdata_start + 3],
+                        ])
+                        .to_string(),
+                    );
+                }
+                28 if rdlength == 16 => {
+                    let mut bytes = [0u8; 16];
+                    bytes.copy_from_slice(&packet[rdata_start..rdata_end]);
+                    answers.push(std::net::Ipv6Addr::from(bytes).to_string());
+                }
+                _ => {}
+            }
+        }
+        offset = rdata_end;
+    }
+    Some(ParsedDnsReply {
+        rcode: u8::try_from(flags & 0x000f).ok()?,
+        question_matches,
+        answer_count: u16::try_from(ancount).ok()?,
+        answers,
+    })
+}
+
+fn dns_server_socket(server: &str) -> Option<SocketAddr> {
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 53));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(port) => port.parse::<u16>().ok().filter(|port| *port != 0)?,
+            None => 53,
+        };
+        return Some(SocketAddr::new(host.parse::<IpAddr>().ok()?, port));
+    }
+    let (host, port) = if let Some((host, port_text)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            (trimmed, 53u16)
+        } else {
+            (
+                host,
+                port_text.parse::<u16>().ok().filter(|port| *port != 0)?,
+            )
+        }
+    } else {
+        (trimmed, 53u16)
     };
-    let host = server.split(':').next().unwrap_or(server);
-    let addr_str = format!("{host}:53");
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, port));
+    }
+    (host, port).to_socket_addrs().ok()?.next()
+}
+
+fn dns_udp_probe_at(
+    server: &str,
+    destination: SocketAddr,
+    expected_source: SocketAddr,
+    qname: &str,
+    timeout_ms: u64,
+) -> DnsUdpProbe {
+    let started = Instant::now();
+    let mut result = DnsUdpProbe::empty(server, qname);
+    let bind_address = if destination.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let Ok(socket) = UdpSocket::bind(bind_address) else {
         return result;
     };
     let _ = socket.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
@@ -1687,15 +1915,15 @@ pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe 
     let id = u16::from_be_bytes([id_bytes[0], id_bytes[1]]);
     let mut query = Vec::with_capacity(64);
     query.extend_from_slice(&id.to_be_bytes());
-    query.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, recursion desired
-    query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
-    query.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
-    query.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    query.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    query.extend_from_slice(&0x0100u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
+    query.extend_from_slice(&0u16.to_be_bytes());
     encode_dns_name(qname, &mut query);
-    query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
-    query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
-    if socket.send_to(&query, &addr_str).is_err() {
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    if socket.send_to(&query, destination).is_err() {
         return result;
     }
     let mut buf = [0u8; 512];
@@ -1703,9 +1931,13 @@ pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe 
         Ok((len, from)) => {
             result.rtt_ms = started.elapsed().as_millis() as u64;
             result.from = Some(from.ip().to_string());
-            if len >= 4 && u16::from_be_bytes([buf[0], buf[1]]) == id {
+            result.source_matches = from == expected_source;
+            if let Some(parsed) = parse_dns_reply(&buf[..len], id, qname) {
                 result.responded = true;
-                result.rcode = Some(buf[3] & 0x0f);
+                result.rcode = Some(parsed.rcode);
+                result.question_matches = parsed.question_matches;
+                result.answer_count = parsed.answer_count;
+                result.answers = parsed.answers;
             }
         }
         Err(_) => {
@@ -1713,6 +1945,15 @@ pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe 
         }
     }
     result
+}
+
+/// Sends a standard recursive DNS query (A/IN) over UDP to `server:53`.
+pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe {
+    let Some(destination) = dns_server_socket(server) else {
+        return DnsUdpProbe::empty(server, qname);
+    };
+    let expected_source = SocketAddr::new(destination.ip(), 53);
+    dns_udp_probe_at(server, destination, expected_source, qname, timeout_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,9 +2258,18 @@ pub fn fetch_ip_echo(
     proxy: Option<&str>,
     timeout_ms: u64,
 ) -> Result<(String, String), ProbeError> {
+    fetch_ip_echo_with_policy(urls, proxy, timeout_ms, ProbePolicy::STRICT)
+}
+
+pub(crate) fn fetch_ip_echo_with_policy(
+    urls: &[String],
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    policy: ProbePolicy,
+) -> Result<(String, String), ProbeError> {
     let mut last_err = ProbeError::new(ProbeErrorKind::Other, "no ip echo configured", 0);
     for url in urls {
-        match http_probe(url, proxy, timeout_ms, 8 * 1024) {
+        match http_probe_with_policy(url, proxy, timeout_ms, 8 * 1024, policy) {
             Ok(result) if (200..400).contains(&result.status) => {
                 if let Some(ip) = parse_ip_echo(&result.body) {
                     return Ok((ip, host_of(url)));
@@ -2365,9 +2615,18 @@ pub fn fetch_ip_geo(
     proxy: Option<&str>,
     timeout_ms: u64,
 ) -> Result<EgressGeo, ProbeError> {
+    fetch_ip_geo_with_policy(urls, proxy, timeout_ms, ProbePolicy::STRICT)
+}
+
+pub(crate) fn fetch_ip_geo_with_policy(
+    urls: &[String],
+    proxy: Option<&str>,
+    timeout_ms: u64,
+    policy: ProbePolicy,
+) -> Result<EgressGeo, ProbeError> {
     let mut last_err = ProbeError::new(ProbeErrorKind::Other, "no geo provider configured", 0);
     for url in urls {
-        match http_probe(url, proxy, timeout_ms, 32 * 1024) {
+        match http_probe_with_policy(url, proxy, timeout_ms, 32 * 1024, policy) {
             Ok(result) if (200..300).contains(&result.status) => {
                 if let Some(mut geo) = parse_geo_body(&result.body, &host_of(url)) {
                     geo.source = geo.source.clone();
@@ -2508,7 +2767,7 @@ pub fn append_log_line(home: &Path, log_name: &str, line: &str) {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
@@ -2979,6 +3238,200 @@ mod tests {
     }
 
     #[test]
+    fn fake_ip_policy_allows_only_domain_resolution_under_audit_tun() {
+        let _fake = test_dns::override_host(
+            "fakeip-policy.example.test",
+            &["198.18.0.42".parse().unwrap()],
+        );
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(1);
+        let strict =
+            resolve_public_first("fakeip-policy.example.test", 443, deadline, false, started)
+                .expect_err("strict policy must keep rejecting fake-ip resolution");
+        assert_eq!(strict.kind, ProbeErrorKind::FakeIp);
+        let audit = ProbePolicy::for_audit_takeover("tun");
+        assert!(audit.allows_tun_fake_ip());
+        assert!(!ProbePolicy::for_audit_takeover("system_proxy").allows_tun_fake_ip());
+        assert!(!ProbePolicy::for_audit_takeover("none").allows_tun_fake_ip());
+        let resolved = resolve_public_first_with_policy(
+            "fakeip-policy.example.test",
+            443,
+            deadline,
+            audit,
+            started,
+        )
+        .expect("audit TUN policy may dial a domain-resolved fake-ip");
+        assert_eq!(resolved.ip(), "198.18.0.42".parse::<IpAddr>().unwrap());
+        let literal =
+            resolve_public_first_with_policy("198.18.0.42", 443, deadline, audit, started)
+                .expect_err("literal fake-ip must stay blocked even under audit TUN policy");
+        assert_eq!(literal.kind, ProbeErrorKind::Protocol);
+        let literal_http = http_probe_with_policy("http://198.18.0.42/", None, 200, 1024, audit)
+            .expect_err("literal fake-ip URL must stay blocked");
+        assert_eq!(literal_http.kind, ProbeErrorKind::Protocol);
+        let _private = test_dns::override_host(
+            "private-policy.example.test",
+            &["10.0.0.7".parse().unwrap()],
+        );
+        let private = resolve_public_first_with_policy(
+            "private-policy.example.test",
+            443,
+            deadline,
+            audit,
+            started,
+        )
+        .expect_err("private resolution must stay blocked under audit TUN policy");
+        assert_eq!(private.kind, ProbeErrorKind::Protocol);
+        let _loopback = test_dns::override_host(
+            "loopback-policy.example.test",
+            &["127.0.0.1".parse().unwrap()],
+        );
+        let loopback = resolve_public_first_with_policy(
+            "loopback-policy.example.test",
+            443,
+            deadline,
+            audit,
+            started,
+        )
+        .expect_err("loopback resolution must stay blocked under audit TUN policy");
+        assert_eq!(loopback.kind, ProbeErrorKind::Protocol);
+        let non_audit = http_get_custom(
+            "http://fakeip-policy.example.test/sub",
+            None,
+            200,
+            1024,
+            WEIR_UA,
+        )
+        .expect_err("non-audit fetch must stay strict for fake-ip domains");
+        assert_eq!(non_audit.kind, ProbeErrorKind::FakeIp);
+    }
+
+    fn dns_question_bytes(qname: &str) -> Vec<u8> {
+        let mut question = Vec::new();
+        encode_dns_name(qname, &mut question);
+        question.extend_from_slice(&1u16.to_be_bytes());
+        question.extend_from_slice(&1u16.to_be_bytes());
+        question
+    }
+
+    fn dns_reply_header(id: u16, flags: u16, ancount: u16) -> Vec<u8> {
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&id.to_be_bytes());
+        packet.extend_from_slice(&flags.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&ancount.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet
+    }
+
+    fn spawn_udp_dns_reply(
+        hijack_answer: Option<[u8; 4]>,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut query = [0u8; 512];
+            let Ok((len, from)) = socket.recv_from(&mut query) else {
+                return;
+            };
+            if len < 12 {
+                return;
+            }
+            let id = [query[0], query[1]];
+            let question = &query[12..len];
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&id);
+            match hijack_answer {
+                None => {
+                    reply.extend_from_slice(&0x8183u16.to_be_bytes());
+                    reply.extend_from_slice(&1u16.to_be_bytes());
+                    reply.extend_from_slice(&0u16.to_be_bytes());
+                }
+                Some(_ip) => {
+                    reply.extend_from_slice(&0x8180u16.to_be_bytes());
+                    reply.extend_from_slice(&1u16.to_be_bytes());
+                    reply.extend_from_slice(&1u16.to_be_bytes());
+                }
+            }
+            reply.extend_from_slice(&0u16.to_be_bytes());
+            reply.extend_from_slice(&0u16.to_be_bytes());
+            reply.extend_from_slice(question);
+            if let Some(ip) = hijack_answer {
+                reply.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                reply.extend_from_slice(&ip);
+            }
+            let _ = socket.send_to(&reply, from);
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn dns_response_parser_requires_nxdomain_and_matching_question() {
+        let id = 0x1234;
+        let qname = "weir-abcd.example.com";
+        let question = dns_question_bytes(qname);
+        let mut nxdomain = dns_reply_header(id, 0x8183, 0);
+        nxdomain.extend_from_slice(&question);
+        let parsed = parse_dns_reply(&nxdomain, id, qname).expect("valid nxdomain");
+        assert_eq!(parsed.rcode, 3);
+        assert!(parsed.question_matches);
+        assert_eq!(parsed.answer_count, 0);
+        assert!(parsed.answers.is_empty());
+
+        let mut hijacked = dns_reply_header(id, 0x8180, 1);
+        hijacked.extend_from_slice(&question);
+        hijacked.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        hijacked.extend_from_slice(&[203, 0, 113, 10]);
+        let parsed = parse_dns_reply(&hijacked, id, qname).expect("valid noerror answer");
+        assert_eq!(parsed.rcode, 0);
+        assert_eq!(parsed.answer_count, 1);
+        assert_eq!(parsed.answers, vec!["203.0.113.10".to_string()]);
+
+        let mut other_question = dns_reply_header(id, 0x8183, 0);
+        other_question.extend_from_slice(&dns_question_bytes("other.example.com"));
+        let parsed = parse_dns_reply(&other_question, id, qname).expect("parseable question");
+        assert!(!parsed.question_matches);
+
+        let mut query_not_reply = nxdomain.clone();
+        query_not_reply[2] = 0x01;
+        assert!(parse_dns_reply(&query_not_reply, id, qname).is_none());
+        assert!(parse_dns_reply(&nxdomain, id ^ 1, qname).is_none());
+        assert!(parse_dns_reply(&nxdomain[..11], id, qname).is_none());
+    }
+
+    #[test]
+    fn dns_udp_probe_classifies_nxdomain_hijack_and_source_mismatch() {
+        let qname = "weir-abcd.example.com";
+        let (addr, handle) = spawn_udp_dns_reply(None);
+        let nx = dns_udp_probe_at("127.0.0.1", addr, addr, qname, 1_000);
+        handle.join().unwrap();
+        assert!(nx.responded);
+        assert!(nx.source_matches);
+        assert!(nx.question_matches);
+        assert_eq!(nx.rcode, Some(3));
+        assert_eq!(nx.answer_count, 0);
+        assert!(nx.is_expected_nxdomain());
+
+        let (addr, handle) = spawn_udp_dns_reply(Some([203, 0, 113, 10]));
+        let hijack = dns_udp_probe_at("127.0.0.1", addr, addr, qname, 1_000);
+        handle.join().unwrap();
+        assert!(hijack.responded);
+        assert_eq!(hijack.rcode, Some(0));
+        assert_eq!(hijack.answer_count, 1);
+        assert_eq!(hijack.answers, vec!["203.0.113.10".to_string()]);
+        assert!(!hijack.is_expected_nxdomain());
+
+        let (addr, handle) = spawn_udp_dns_reply(None);
+        let wrong_source = SocketAddr::new(addr.ip(), addr.port().wrapping_add(1).max(1));
+        let mismatch = dns_udp_probe_at("127.0.0.1", addr, wrong_source, qname, 1_000);
+        handle.join().unwrap();
+        assert!(mismatch.responded);
+        assert!(!mismatch.source_matches);
+        assert!(!mismatch.is_expected_nxdomain());
+    }
+
+    #[test]
     fn strict_http_probe_blocks_non_public_initial_urls() {
         let blocked = [
             "http://127.0.0.1/",
@@ -3040,18 +3493,6 @@ mod tests {
             err.message.contains("not public") || err.message.contains("blocked"),
             "resolved private error must mention public policy"
         );
-        let via_proxy = http_probe(
-            "http://private-resolve.example.test/",
-            Some("http://127.0.0.1:9"),
-            500,
-            1024,
-        )
-        .expect_err("domain resolving private via proxy must be blocked");
-        assert_eq!(
-            via_proxy.kind,
-            ProbeErrorKind::Protocol,
-            "resolved private via proxy must be protocol blocked"
-        );
         let _loopback = test_dns::override_host(
             "loopback-resolve.example.test",
             &["127.0.0.1".parse().unwrap()],
@@ -3063,18 +3504,48 @@ mod tests {
             ProbeErrorKind::Protocol,
             "resolved loopback must be protocol blocked"
         );
-        let via_proxy = http_probe(
-            "http://loopback-resolve.example.test/",
+    }
+
+    #[test]
+    fn proxy_probe_delegates_target_dns_without_local_preflight() {
+        let _private = test_dns::override_host(
+            "proxy-delegates.example.test",
+            &["10.20.30.40".parse().unwrap()],
+        );
+        let err = http_probe(
+            "http://proxy-delegates.example.test/",
             Some("http://127.0.0.1:9"),
             500,
             1024,
         )
-        .expect_err("domain resolving loopback via proxy must be blocked");
+        .expect_err("mock proxy is closed");
         assert_eq!(
-            via_proxy.kind,
-            ProbeErrorKind::Protocol,
-            "resolved loopback via proxy must be protocol blocked"
+            err.kind,
+            ProbeErrorKind::Proxy,
+            "proxy path must not locally pre-resolve target domains: {}",
+            err.message
         );
+        assert!(
+            !err.message.contains("not public") && !err.message.contains("fake-ip"),
+            "proxy failure must not come from local resolution policy: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn proxy_probe_still_blocks_literal_private_and_fake_ip_targets() {
+        for target in [
+            "http://10.20.30.40/",
+            "http://127.0.0.1/",
+            "http://198.18.0.10/",
+            "http://198.19.255.1/",
+            "http://localhost/",
+            "http://printer.local/",
+        ] {
+            let err = http_probe(target, Some("http://127.0.0.1:9"), 300, 1024)
+                .expect_err("non-public literal/local host must stay blocked on proxy path");
+            assert_eq!(err.kind, ProbeErrorKind::Protocol, "{target}");
+        }
     }
 
     #[test]
@@ -3116,7 +3587,7 @@ mod tests {
                 location,
                 None,
                 deadline,
-                false,
+                ProbePolicy::STRICT,
                 started,
             )
             .expect_err("production redirect policy must block non-public targets");
@@ -3148,7 +3619,7 @@ mod tests {
             "http://example.com/next",
             None,
             deadline,
-            false,
+            ProbePolicy::STRICT,
             started,
         )
         .expect_err("redirect target must reject https downgrade");

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{WindowExt as _, input::InputState, notification::Notification};
 use gpui_kit::*;
 use weir_contract::AgentControl;
-use weir_contract::autostart::{self, AutostartMode, AutostartStatus, SystemBackend};
+use weir_contract::autostart::{
+    self, AutostartFailure, AutostartMode, AutostartStatus, SystemBackend,
+};
 use weir_contract::weir_text;
 
 use super::{Page, WeirApp};
@@ -336,6 +338,7 @@ pub struct SettingsState {
     pub reduce_motion: bool,
     pub start_minimized: bool,
     pub update_mode: String,
+    pub update_channel: UpdateChannel,
     pub autostart_mode: AutostartMode,
     pub agent_control: AgentControl,
     pub show_dev_bug_button: bool,
@@ -347,6 +350,9 @@ impl Default for SettingsState {
             reduce_motion: false,
             start_minimized: true,
             update_mode: "notify".to_string(),
+            update_channel: UpdateChannel::parse(crate::prefs::default_update_channel_for(
+                weir_contract::build_info::BUILD_CHANNEL,
+            )),
             autostart_mode: AutostartMode::Off,
             agent_control: AgentControl::ReadOnly,
             show_dev_bug_button: true,
@@ -378,17 +384,32 @@ pub(crate) fn parse_preferred_port_input(raw: &str) -> Result<Option<u16>, Strin
     Ok(Some(port))
 }
 
-/// Copies user-editable settings into persisted preferences. The product keeps
-/// one rolling Dev channel, so unrelated saves never write retired channels.
+/// Copies user-editable settings into persisted preferences while preserving
+/// the explicit update-channel marker across unrelated saves.
 pub(crate) fn sync_prefs_from_settings(prefs: &mut StoredPrefs, settings: &SettingsState) {
     prefs.reduce_motion = settings.reduce_motion;
     prefs.start_minimized = settings.start_minimized;
     prefs.update_mode = settings.update_mode.clone();
     prefs.autostart_mode = settings.autostart_mode.as_str().to_string();
-    prefs.update_channel = UpdateChannel::Dev.as_str().to_string();
+    prefs.update_channel = settings.update_channel.as_str().to_string();
     prefs.agent_control = settings.agent_control;
     prefs.show_dev_bug_button = settings.show_dev_bug_button;
     prefs.normalize();
+}
+
+pub(crate) fn apply_update_channel_selection(
+    prefs: &mut StoredPrefs,
+    settings: &mut SettingsState,
+    channel: UpdateChannel,
+) -> bool {
+    if settings.update_channel == channel {
+        return false;
+    }
+    settings.update_channel = channel;
+    prefs.update_channel = channel.as_str().to_string();
+    prefs.update_channel_explicit = true;
+    prefs.normalize();
+    true
 }
 
 impl WeirApp {
@@ -412,6 +433,28 @@ impl WeirApp {
         if mode == "off" {
             self.update_ui.clear_offers();
         }
+        crate::update::request_update_recheck();
+        cx.notify();
+    }
+
+    pub(crate) fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        if !apply_update_channel_selection(&mut self.prefs, &mut self.settings, channel) {
+            return;
+        }
+        self.persist_prefs();
+        self.update_ui.clear_offers();
+        self.update_available = None;
+        self.update_ready = None;
+        self.update_status = weir_text!(
+            "已切换更新通道 · 正在重新检查",
+            "Update channel switched · checking again"
+        )
+        .to_string();
+        tracing::info!(
+            target: "weir::settings",
+            channel = channel.as_str(),
+            "update channel updated"
+        );
         crate::update::request_update_recheck();
         cx.notify();
     }
@@ -663,6 +706,97 @@ impl WeirApp {
         .detach();
     }
 
+    fn autostart_failure_message(failure: &AutostartFailure) -> String {
+        match failure.code {
+            "UAC_CANCELLED" => weir_text!(
+                "已取消管理员授权（UAC），自启设置未更改",
+                "Administrator authorization (UAC) was cancelled; autostart was not changed"
+            )
+            .to_string(),
+            "AUTOSTART_ELEVATION_REQUIRED" => weir_text!(
+                "极速自启需要管理员权限，请在弹窗中确认管理员授权",
+                "Fast autostart requires administrator rights; confirm the administrator prompt"
+            )
+            .to_string(),
+            _ => {
+                let lower = failure.message.to_ascii_lowercase();
+                let temp_dir_issue =
+                    lower.contains("临时目录") || lower.contains("temporary directory");
+                let system_dir_issue = lower.contains("windows 系统目录")
+                    || lower.contains("windows system directory");
+                let public_dir_issue =
+                    lower.contains("公用目录") || lower.contains("shared public directory");
+                let network_path_issue = lower.contains("网络路径")
+                    || lower.contains("设备路径")
+                    || lower.contains("network or device paths");
+                let account_issue = lower.contains("well-known or non-interactive account sid")
+                    || lower.contains("interactive domain user sids")
+                    || lower.contains("malformed domain user sid")
+                    || lower.contains("malformed entra id user sid")
+                    || lower.contains("invalid user rid")
+                    || lower.contains("does not match the elevated user account");
+                let task_issue = lower.contains("elevated autostart helper")
+                    || lower.contains("autostart helper")
+                    || lower.contains("schtasks")
+                    || lower.contains("scheduled task")
+                    || lower.contains("staging");
+                let target_issue = lower.contains("cannot resolve")
+                    || lower.contains("executable")
+                    || lower.contains("weir.exe")
+                    || lower.contains("target");
+                if temp_dir_issue {
+                    weir_text!(
+                        "临时目录不支持开启自启，请先将 Weir 移至固定文件夹后重试",
+                        "Autostart is unavailable from a temporary folder; move Weir to a permanent folder and try again"
+                    )
+                    .to_string()
+                } else if system_dir_issue {
+                    weir_text!(
+                        "Windows 系统目录不支持开启自启，请将 Weir 移至固定文件夹后重试",
+                        "Autostart is unavailable from the Windows system folder; move Weir to a permanent folder and try again"
+                    )
+                    .to_string()
+                } else if public_dir_issue {
+                    weir_text!(
+                        "公用目录不支持开启自启，请将 Weir 移至个人固定文件夹后重试",
+                        "Autostart is unavailable from a shared public folder; move Weir to a personal permanent folder and try again"
+                    )
+                    .to_string()
+                } else if network_path_issue {
+                    weir_text!(
+                        "网络路径或设备路径不支持开启自启，请将 Weir 移至本地固定文件夹后重试",
+                        "Network or device paths cannot be used for autostart; move Weir to a local permanent folder and try again"
+                    )
+                    .to_string()
+                } else if account_issue {
+                    weir_text!(
+                        "当前 Windows 账户不支持极速自启，请改用“当前用户”自启或切换为交互式用户账户",
+                        "This Windows account does not support fast autostart; use current-user autostart or switch to an interactive user account"
+                    )
+                    .to_string()
+                } else if task_issue {
+                    weir_text!(
+                        "系统计划任务注册失败，请确认以管理员权限操作并稍后重试",
+                        "Registering the scheduled task failed; confirm administrator access and try again"
+                    )
+                    .to_string()
+                } else if target_issue {
+                    weir_text!(
+                        "未找到有效的 Weir.exe 安装位置，请从便携目录或安装目录启动后重试",
+                        "A valid Weir.exe installation was not found; start from the portable or installed directory and retry"
+                    )
+                    .to_string()
+                } else {
+                    weir_text!(
+                        "自启设置未成功，请查看日志后重试",
+                        "Autostart setup was not successful; check the logs and try again"
+                    )
+                    .to_string()
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_autostart_mode(
         &mut self,
         mode: AutostartMode,
@@ -728,7 +862,7 @@ impl WeirApp {
                         window.push_notification(
                             Notification::new()
                                 .title(weir_text!("自启设置未更改", "Autostart was not changed"))
-                                .message(failure.message)
+                                .message(Self::autostart_failure_message(&failure))
                                 .autohide(true),
                             cx,
                         );
@@ -744,7 +878,7 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::WeirApp;
-    use weir_contract::autostart::{AutostartMode, AutostartStatus};
+    use weir_contract::autostart::{AutostartFailure, AutostartMode, AutostartStatus};
 
     fn status(run: bool, task: bool) -> AutostartStatus {
         AutostartStatus {
@@ -833,5 +967,99 @@ mod tests {
             weir_contract::weir_text!("需修复", "Repair"),
             "double registration is never healthy"
         );
+    }
+
+    #[test]
+    fn autostart_failure_messages_are_localized_without_raw_internal_text() {
+        let cases = [
+            (
+                "UAC_CANCELLED",
+                "internal-uac-diagnostic: cancelled",
+                weir_contract::weir_text!(
+                    "已取消管理员授权（UAC），自启设置未更改",
+                    "Administrator authorization (UAC) was cancelled; autostart was not changed"
+                ),
+            ),
+            (
+                "AUTOSTART_ELEVATION_REQUIRED",
+                "internal-elevation-diagnostic: requires admin",
+                weir_contract::weir_text!(
+                    "极速自启需要管理员权限，请在弹窗中确认管理员授权",
+                    "Fast autostart requires administrator rights; confirm the administrator prompt"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "autostart helper rejected a well-known or non-interactive account SID",
+                weir_contract::weir_text!(
+                    "当前 Windows 账户不支持极速自启，请改用“当前用户”自启或切换为交互式用户账户",
+                    "This Windows account does not support fast autostart; use current-user autostart or switch to an interactive user account"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "elevated autostart helper failed with exit code 1",
+                weir_contract::weir_text!(
+                    "系统计划任务注册失败，请确认以管理员权限操作并稍后重试",
+                    "Registering the scheduled task failed; confirm administrator access and try again"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "拒绝把临时目录中的可执行文件注册为自启目标",
+                weir_contract::weir_text!(
+                    "临时目录不支持开启自启，请先将 Weir 移至固定文件夹后重试",
+                    "Autostart is unavailable from a temporary folder; move Weir to a permanent folder and try again"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "Refusing to autostart an executable from a temporary directory",
+                weir_contract::weir_text!(
+                    "临时目录不支持开启自启，请先将 Weir 移至固定文件夹后重试",
+                    "Autostart is unavailable from a temporary folder; move Weir to a permanent folder and try again"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "拒绝把 Windows 系统目录中的可执行文件注册为自启目标",
+                weir_contract::weir_text!(
+                    "Windows 系统目录不支持开启自启，请将 Weir 移至固定文件夹后重试",
+                    "Autostart is unavailable from the Windows system folder; move Weir to a permanent folder and try again"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "拒绝把公用目录中的可执行文件注册为自启目标",
+                weir_contract::weir_text!(
+                    "公用目录不支持开启自启，请将 Weir 移至个人固定文件夹后重试",
+                    "Autostart is unavailable from a shared public folder; move Weir to a personal permanent folder and try again"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "不支持网络路径或设备路径作为自启目标",
+                weir_contract::weir_text!(
+                    "网络路径或设备路径不支持开启自启，请将 Weir 移至本地固定文件夹后重试",
+                    "Network or device paths cannot be used for autostart; move Weir to a local permanent folder and try again"
+                ),
+            ),
+            (
+                "AUTOSTART_FAILED",
+                "unexpected internal diagnostic detail",
+                weir_contract::weir_text!(
+                    "自启设置未成功，请查看日志后重试",
+                    "Autostart setup was not successful; check the logs and try again"
+                ),
+            ),
+        ];
+        for (code, raw, expected) in cases {
+            let message = WeirApp::autostart_failure_message(&AutostartFailure::new(code, raw));
+            assert_eq!(message, expected, "{code}: {raw}");
+            assert!(
+                !message.contains(raw),
+                "raw internal error leaked: {message}"
+            );
+        }
     }
 }

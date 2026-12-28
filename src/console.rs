@@ -322,6 +322,36 @@ pub(crate) const CONSOLE_SHORTCUTS: &[ConsoleShortcut] = &[
     },
 ];
 
+pub(crate) fn console_draft_for_shortcut(command: &str) -> String {
+    command.strip_prefix("weir ").unwrap_or(command).to_string()
+}
+
+fn is_console_subcommand(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "status"
+            | "node"
+            | "mode"
+            | "sysproxy"
+            | "tun"
+            | "autostart"
+            | "traffic"
+            | "connections"
+            | "close"
+            | "config"
+            | "settings"
+            | "rule"
+            | "override"
+            | "diagnostics"
+            | "audit"
+            | "ai"
+            | "uwp"
+            | "schema"
+            | "mcp"
+            | "help"
+    )
+}
+
 pub(crate) fn shortcut_args(command: &str) -> Option<Vec<String>> {
     let args: Vec<&str> = match command {
         "weir audit" => vec![
@@ -368,10 +398,7 @@ pub(crate) fn parse_console_command(input: &str) -> Result<Vec<String>, String> 
     let first = tokens.first().map(String::as_str).unwrap_or("");
     if matches!(first, "weir" | "weir.exe" | "WEIR" | "WEIR.EXE") {
         tokens.remove(0);
-    } else if first == "audit" {
-        tokens.insert(0, "weir".to_string());
-        tokens.remove(0);
-    } else {
+    } else if !is_console_subcommand(first) {
         return Err(weir_text!("命令需以 weir 开头", "Command must start with `weir`").to_string());
     }
     if tokens.is_empty() {
@@ -1342,13 +1369,13 @@ impl WeirApp {
         }
         if let Some(args) = shortcut_args(command) {
             if let Some(console) = self.console.as_mut() {
-                console.history.record(command);
+                console.history.record(&console_draft_for_shortcut(command));
             }
             self.start_console_args(args, window, cx);
             return;
         }
         if let Some(console) = self.console.as_mut() {
-            console.command_draft = command.to_string();
+            console.command_draft = console_draft_for_shortcut(command);
             console.history.reset_navigation();
             console.push_mini(format!("TEMPLATE · {command}"));
             cx.notify();
@@ -1892,7 +1919,10 @@ mod tests {
 
     #[test]
     fn console_shortcuts_cover_five_categories_and_parse_templates() {
-        use super::{CONSOLE_SHORTCUTS, ShortcutRun, parse_console_command, shortcut_args};
+        use super::{
+            CONSOLE_SHORTCUTS, ShortcutRun, console_draft_for_shortcut, parse_console_command,
+            shortcut_args,
+        };
         let commands: Vec<&str> = CONSOLE_SHORTCUTS.iter().map(|item| item.command).collect();
         for wanted in [
             "weir audit",
@@ -1938,6 +1968,22 @@ mod tests {
         assert_eq!(
             parse_console_command("weir audit").unwrap(),
             shortcut_args("weir audit").unwrap()
+        );
+        assert_eq!(
+            parse_console_command("settings list").unwrap(),
+            vec!["settings", "list", "--json"]
+        );
+        assert_eq!(
+            parse_console_command("status --json").unwrap(),
+            vec!["status", "--json"]
+        );
+        assert_eq!(
+            parse_console_command("audit").unwrap(),
+            shortcut_args("weir audit").unwrap()
+        );
+        assert_eq!(
+            console_draft_for_shortcut("weir settings set log_level info"),
+            "settings set log_level info"
         );
         assert!(parse_console_command("").is_err());
         assert!(parse_console_command("rm -rf /").is_err());

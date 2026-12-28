@@ -53,13 +53,19 @@ gpui_kit::actions!(
 mod settings;
 mod view;
 
+pub(crate) const MAX_VISIBLE_TOASTS: usize = 1;
+
+pub(crate) fn apply_notification_bounds(theme: &mut Theme) {
+    theme.notification.max_items = MAX_VISIBLE_TOASTS;
+}
+
 use settings::PortApplyTracker as PortApplyTrackerState;
 #[cfg(test)]
 pub(crate) use settings::parse_preferred_port_input;
 #[cfg(test)]
 pub(crate) use settings::{
     DEFAULT_PORT_APPLY_TIMEOUT, PortApplyOutcome, PortApplyTracker, TUN_PORT_APPLY_TIMEOUT,
-    port_apply_notice, sync_prefs_from_settings,
+    apply_update_channel_selection, port_apply_notice, sync_prefs_from_settings,
 };
 pub use settings::{LaunchOptions, SettingsState};
 
@@ -479,19 +485,23 @@ pub(crate) fn is_compact(window: &Window) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowCloseAction {
-    AllowClose,
-    HideToTray,
-    DeferUntilTrayReady,
+    ExitUiKeepDaemon,
+    FullExit,
 }
 
 pub(crate) fn window_close_action(explicit_quit: bool, tray_ready: bool) -> WindowCloseAction {
-    if explicit_quit {
-        WindowCloseAction::AllowClose
-    } else if tray_ready {
-        WindowCloseAction::HideToTray
+    if explicit_quit || !tray_ready {
+        WindowCloseAction::FullExit
     } else {
-        WindowCloseAction::DeferUntilTrayReady
+        WindowCloseAction::ExitUiKeepDaemon
     }
+}
+
+pub(crate) fn on_app_quit_should_notify_l1(
+    close_action: Option<WindowCloseAction>,
+    explicit_full_exit: bool,
+) -> bool {
+    explicit_full_exit || matches!(close_action, Some(WindowCloseAction::FullExit))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -661,6 +671,7 @@ impl WeirApp {
             reduce_motion: prefs.reduce_motion,
             start_minimized: prefs.start_minimized,
             update_mode: prefs.update_mode.clone(),
+            update_channel: prefs.effective_update_channel(),
             autostart_mode: prefs.effective_autostart_mode(),
             agent_control: prefs.agent_control,
             show_dev_bug_button: prefs.show_dev_bug_button,
@@ -1430,15 +1441,6 @@ impl WeirApp {
         self.supervisor
             .as_ref()
             .is_some_and(|snapshot| snapshot.tray_ready)
-    }
-
-    pub(crate) fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
-        crate::runtime::hide_main_window();
-        self.set_window_visible(false, cx);
-        tracing::info!(
-            target: "weir::shell",
-            "close button requested; window hidden to tray"
-        );
     }
 
     fn present_existing_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {

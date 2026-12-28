@@ -2,8 +2,15 @@
   "schema_version": 1,
   "version": "0.3.5",
   "repo": "weir9943/weir-clash",
-  "release_channel": "dev",
+  "release_channels": [
+    "stable",
+    "dev"
+  ],
   "rolling_tag": "dev",
+  "feeds": {
+    "stable": "https://github.com/weir9943/weir-clash/releases/latest/download/update-manifest-{lang}.json",
+    "dev": "https://github.com/weir9943/weir-clash/releases/download/dev/update-manifest-{lang}.json"
+  },
   "release_contract": {
     "asset_count": 16,
     "sha256sums": "SHA256SUMS.txt"

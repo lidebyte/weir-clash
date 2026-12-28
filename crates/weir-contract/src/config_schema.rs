@@ -78,7 +78,7 @@ pub const PREFERRED_MIXED_PORT_MIN: u32 = 1024;
 pub const PREFERRED_MIXED_PORT_MAX: u32 = 65535;
 
 const AUTOSTART_VALUES: &[&str] = &["off", "user", "elevated"];
-const UPDATE_CHANNEL_VALUES: &[&str] = &["stable", "preview"];
+const UPDATE_CHANNEL_VALUES: &[&str] = &["stable", "dev"];
 const UPDATE_MODE_VALUES: &[&str] = &["off", "auto", "notify"];
 const AGENT_CONTROL_VALUES: &[&str] = &["off", "read-only", "full"];
 
@@ -129,7 +129,7 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         default: "stable",
         effect: SettingEffect::Live,
         group: "update",
-        description: "Update channel: stable (vX.Y.Z) or preview (vX.Y.Z-preview.N). Explicit user selections set update_channel_explicit=true so preview builds keep them across upgrades.",
+        description: "Update channel: stable (vX.Y.Z) or dev (vX.Y.Z-dev-N). Legacy preview/nightly values migrate to dev. Explicit user selections set update_channel_explicit=true so choices survive upgrades.",
     },
     SettingSpec {
         key: "update_mode",
@@ -260,7 +260,16 @@ pub fn normalize_value(spec: &SettingSpec, value: &Value) -> Result<Value, Strin
             let raw = value
                 .as_str()
                 .ok_or_else(|| format!("`{}` must be a string", spec.key))?;
-            let normalized = normalize_enum(raw, allowed)
+            let alias = if spec.key == "update_channel" {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "preview" | "nightly" => Some("dev"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let candidate = alias.unwrap_or(raw);
+            let normalized = normalize_enum(candidate, allowed)
                 .ok_or_else(|| format!("`{}` must be one of: {}", spec.key, allowed.join(", ")))?;
             Ok(Value::String(normalized))
         }
@@ -369,12 +378,13 @@ pub fn settings_schema_json() -> Value {
         "schema_version": 1,
         "legacy_mirrors": {
             "launch_at_login": "kept in sync with autostart_mode != \"off\" for v0.2.0 readers",
-            "update_track": "kept in sync with update_channel (\"stable\"/\"nightly\") for v0.2.0 readers"
+            "update_track": "kept in sync with update_channel (\"stable\"/\"dev\") for v0.2.0 readers"
         },
         "legacy_migrations": {
             "launch_at_login=true without autostart_mode": "autostart_mode=user",
-            "update_track=nightly without update_channel": "update_channel=preview",
-            "update_channel=stable without update_channel_explicit=true on preview builds": "update_channel=preview"
+            "update_track=nightly or preview without update_channel": "update_channel=dev",
+            "update_channel=preview or nightly": "update_channel=dev",
+            "update_channel=stable without update_channel_explicit=true on Dev builds": "update_channel=dev"
         },
         "keys": keys
     })
@@ -451,9 +461,24 @@ mod tests {
         assert!(parse_cli_value(url, "https://exa mple.com").is_err());
         let channel = setting_spec("update_channel").unwrap();
         assert_eq!(
-            parse_cli_value(channel, "Preview").unwrap(),
-            Value::String("preview".into())
+            parse_cli_value(channel, "Stable").unwrap(),
+            Value::String("stable".into())
         );
+        assert_eq!(
+            parse_cli_value(channel, "Dev").unwrap(),
+            Value::String("dev".into())
+        );
+        assert_eq!(
+            parse_cli_value(channel, "Preview").unwrap(),
+            Value::String("dev".into()),
+            "retired preview value must migrate to dev"
+        );
+        assert_eq!(
+            parse_cli_value(channel, "nightly").unwrap(),
+            Value::String("dev".into()),
+            "retired nightly value must migrate to dev"
+        );
+        assert!(parse_cli_value(channel, "canary").is_err());
         let preferred = setting_spec("preferred_mixed_port").unwrap();
         assert_eq!(default_json(preferred), Value::Null);
         assert_eq!(parse_cli_value(preferred, "54134").unwrap(), json!(54134));
@@ -477,6 +502,12 @@ mod tests {
             .iter()
             .find(|k| k["key"] == "speed_test_timeout_ms")
             .unwrap();
+        let channel = keys.iter().find(|k| k["key"] == "update_channel").unwrap();
+        assert_eq!(channel["values"], json!(["stable", "dev"]));
+        assert_eq!(
+            schema["legacy_mirrors"]["update_track"],
+            "kept in sync with update_channel (\"stable\"/\"dev\") for v0.2.0 readers"
+        );
         assert_eq!(timeout["min"], 1000);
         assert_eq!(timeout["max"], 30000);
         assert_eq!(timeout["default"], 4500);

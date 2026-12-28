@@ -70,7 +70,7 @@ Portable archives contain the root `Weir.exe`, `bin/`, and the `.portable` marke
 Portable archives are the primary download for new installations; installers remain available for per-user deployment and upgrading existing installations.
 
 > [!NOTE]
-> Weir follows a single signed Dev rolling track. Every release, including the current `Latest` build, is a Dev build; the rolling `dev` feed manifest always points to the newest signed Dev release. In-app updates and rollback use that feed (`schema=2` / `min_contract=2`).
+> Weir ships on two signed update channels: Stable (`vX.Y.Z`) and Dev (`vX.Y.Z-dev.N`). Stable releases occupy `Latest` and update the website `release-latest.json`; the rolling `dev` feed always points to the newest signed Dev prerelease. Builds default to their own channel and can switch between Stable and Dev in Settings; in-app updates and rollback use the matching signed channel manifest (`schema=2` / `min_contract=2`).
 
 > [!NOTE]
 > Official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may show a warning for a newly published version. See [CODE_SIGNING.md](./CODE_SIGNING.md) for the SignPath Foundation policy and enrollment status, and verify the files below before running them.

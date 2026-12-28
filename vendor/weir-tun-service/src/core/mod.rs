@@ -42,6 +42,8 @@ mod maintenance;
 mod manager;
 #[cfg(feature = "standalone")]
 mod owner;
+#[cfg(windows)]
+pub(crate) mod owner_sid;
 #[cfg(feature = "standalone")]
 mod process;
 #[cfg(feature = "standalone")]

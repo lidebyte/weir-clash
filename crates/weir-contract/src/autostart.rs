@@ -522,22 +522,26 @@ fn validate_sid(sid: &str) -> Result<(), String> {
 
 fn validate_helper_sid(sid: &str) -> Result<(), String> {
     validate_sid(sid)?;
+    if let Some(rest) = sid.strip_prefix("S-1-12-1-") {
+        if rest.is_empty() || rest.split('-').any(|part| part.is_empty()) {
+            return Err("autostart helper rejected a malformed Entra ID user SID".to_string());
+        }
+        return Ok(());
+    }
     let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
-        return Err("autostart helper accepts only interactive domain user SIDs".to_string());
+        return Err(
+            "autostart helper rejected a well-known or non-interactive account SID".to_string(),
+        );
     };
     let parts: Vec<&str> = rest.split('-').collect();
-    if parts.len() < 4
-        || parts
-            .iter()
-            .any(|part| part.is_empty() || !part.chars().all(|ch| ch.is_ascii_digit()))
-    {
+    if parts.len() < 4 {
         return Err("autostart helper rejected a malformed domain user SID".to_string());
     }
     let rid = parts
         .last()
         .and_then(|part| part.parse::<u64>().ok())
         .ok_or_else(|| "autostart helper rejected an invalid user RID".to_string())?;
-    if rid < 1000 {
+    if rid < 500 || (501..=504).contains(&rid) {
         return Err(
             "autostart helper rejected a well-known or non-interactive account SID".to_string(),
         );
@@ -967,25 +971,57 @@ mod tests {
     }
 
     #[test]
-    fn helper_sid_validation_rejects_well_known_and_system_sids() {
-        assert!(validate_helper_sid("S-1-5-21-1-2-3-1001").is_ok());
-        assert!(validate_helper_sid("S-1-5-21-123456789-123456789-123456789-1002").is_ok());
+    fn helper_sid_validation_accepts_interactive_users_and_rejects_system_sids() {
+        for accepted in [
+            "S-1-5-21-1-2-3-500",
+            "S-1-5-21-1-2-3-1001",
+            "S-1-5-21-123456789-123456789-123456789-1002",
+            "S-1-12-1-1149615907-1436706399-1653414123-2242089501",
+        ] {
+            assert!(
+                validate_helper_sid(accepted).is_ok(),
+                "interactive user SID must be accepted: {accepted}"
+            );
+        }
         for rejected in [
             "S-1-5-18",
             "S-1-5-19",
             "S-1-5-20",
             "S-1-5-32-544",
             "S-1-1-0",
-            "S-1-5-21-1-2-3-500",
+            "S-1-5-11",
+            "S-1-5-21-1-2-3-0",
             "S-1-5-21-1-2-3-501",
+            "S-1-5-21-1-2-3-502",
             "S-1-5-21-1-2-3-503",
+            "S-1-5-21-1-2-3-504",
             "S-1-5-21-1-2-3-1001\"><Command>",
             "S-1-5-21-1-2-3-x",
             "S-1-5-21-1-2-3",
+            "S-1-12-1-",
+            "S-1-12-1-x",
+            "S-1-12-2-1001",
         ] {
             assert!(
                 validate_helper_sid(rejected).is_err(),
-                "well-known or malformed helper SID must be rejected"
+                "well-known or malformed helper SID must be rejected: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_args_accept_builtin_administrator_and_entra_user_sids() {
+        for sid in [
+            "S-1-5-21-1-2-3-500",
+            "S-1-12-1-1149615907-1436706399-1653414123-2242089501",
+        ] {
+            let parsed = parse_helper_args(&["register".to_string(), sid.to_string()])
+                .expect("interactive helper SID must parse");
+            assert_eq!(
+                parsed,
+                AutostartHelperCommand::Register {
+                    sid: sid.to_string()
+                }
             );
         }
     }

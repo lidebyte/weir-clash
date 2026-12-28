@@ -245,28 +245,7 @@ fn find_main_window_for_current_process() -> *mut core::ffi::c_void {
     FOUND.load(std::sync::atomic::Ordering::SeqCst) as *mut core::ffi::c_void
 }
 
-/// Hides the main GPUI window without destroying it so the shell stays alive
-/// while the L1 tray keeps owning the data plane.
-#[cfg(target_os = "windows")]
-pub fn hide_main_window() {
-    use std::ffi::c_void;
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn ShowWindowAsync(hwnd: *mut c_void, cmd: i32) -> i32;
-    }
-    const SW_HIDE: i32 = 0;
-    let hwnd = find_main_window_for_current_process();
-    if !hwnd.is_null() {
-        unsafe {
-            ShowWindowAsync(hwnd, SW_HIDE);
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn hide_main_window() {}
-
-/// Restores visibility for a hidden or minimized main window on summon.
+/// Restores visibility for a minimized main window on summon.
 #[cfg(target_os = "windows")]
 pub fn show_main_window() {
     use std::ffi::c_void;

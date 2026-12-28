@@ -225,19 +225,8 @@ fn mutex_sid_is_trusted(sid: PSID, current_user_sid: &str) -> bool {
     super::sid_to_string(sid).is_some_and(|value| value.eq_ignore_ascii_case(current_user_sid))
 }
 
-fn is_personal_user_sid_text(sid: &str) -> bool {
-    sid.starts_with("S-1-5-21-")
-        && sid.len() <= 128
-        && sid.strip_prefix("S-1-5-").is_some_and(|body| {
-            let mut parts = body.split('-');
-            parts.next() == Some("21")
-                && parts.count() >= 4
-                && sid.strip_prefix("S-1-5-21-").is_some_and(|rest| {
-                    rest.split('-').all(|part| {
-                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-                })
-        })
+fn is_interactive_user_sid_text(sid: &str) -> bool {
+    crate::core::owner_sid::is_interactive_user_sid_text(sid)
 }
 
 /// An existing mutex may belong to the installed Service (SYSTEM/Administrators)
@@ -245,7 +234,7 @@ fn is_personal_user_sid_text(sid: &str) -> bool {
 /// is legitimate contention, not an untrusted object to reject.
 fn mutex_sid_is_allowed_in_existing(sid: PSID, current_user_sid: &str) -> bool {
     mutex_sid_is_trusted(sid, current_user_sid)
-        || super::sid_to_string(sid).is_some_and(|value| is_personal_user_sid_text(&value))
+        || super::sid_to_string(sid).is_some_and(|value| is_interactive_user_sid_text(&value))
 }
 
 fn mutex_sid_text_is_allowed_in_existing(sid: &str, current_user_sid: &str) -> bool {
@@ -253,7 +242,7 @@ fn mutex_sid_text_is_allowed_in_existing(sid: &str, current_user_sid: &str) -> b
         || sid.eq_ignore_ascii_case("S-1-5-32-544")
         || sid.eq_ignore_ascii_case("S-1-3-4")
         || sid.eq_ignore_ascii_case(current_user_sid)
-        || is_personal_user_sid_text(sid)
+        || is_interactive_user_sid_text(sid)
 }
 
 fn validate_existing_mutex(handle: &OwnedHandle, name: &str, current_user_sid: &str) -> Result<()> {
@@ -408,14 +397,34 @@ mod tests {
         assert!(!mutex_sid_is_trusted(sid("S-1-5-11").0, current));
         assert!(!mutex_sid_is_trusted(sid("S-1-1-0").0, current));
         assert!(!mutex_sid_is_trusted(std::ptr::null_mut(), current));
-        assert!(is_personal_user_sid_text("S-1-5-21-1-2-3-1001"));
+        let entra = "S-1-12-1-1149615907-1436706399-1653414123-2242089501";
+        let administrator = "S-1-5-21-1-2-3-500";
+        assert!(is_interactive_user_sid_text("S-1-5-21-1-2-3-1001"));
+        assert!(is_interactive_user_sid_text(administrator));
+        assert!(is_interactive_user_sid_text(entra));
+        assert!(mutex_sddl_for(entra).is_ok());
         assert!(mutex_sid_is_allowed_in_existing(
             sid("S-1-5-21-9-8-7-1002").0,
             current
         ));
-        assert!(!is_personal_user_sid_text("S-1-1-0"));
-        assert!(!is_personal_user_sid_text("S-1-5-21-1-2-3-1001;D"));
+        assert!(mutex_sid_is_allowed_in_existing(
+            sid(administrator).0,
+            current
+        ));
+        assert!(mutex_sid_is_allowed_in_existing(sid(entra).0, current));
+        assert!(mutex_sid_text_is_allowed_in_existing(entra, current));
+        assert!(!is_interactive_user_sid_text("S-1-1-0"));
+        assert!(!is_interactive_user_sid_text("S-1-5-18"));
+        assert!(!is_interactive_user_sid_text("S-1-5-21-1-2-3-501"));
+        assert!(!is_interactive_user_sid_text("S-1-5-21-1-2-3-503"));
+        assert!(!is_interactive_user_sid_text("S-1-5-21-1-2-3-504"));
+        assert!(!is_interactive_user_sid_text("S-1-5-21-1-2-3-1001;D"));
+        assert!(!is_interactive_user_sid_text("S-1-12-1-"));
         assert!(!mutex_sid_is_allowed_in_existing(sid("S-1-1-0").0, current));
+        assert!(!mutex_sid_is_allowed_in_existing(
+            sid("S-1-5-21-9-8-7-501").0,
+            current
+        ));
     }
 
     fn descriptor_parts(sddl: &str) -> (LocalDescriptor, PSID, *mut ACL) {

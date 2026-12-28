@@ -224,6 +224,7 @@ fn main() {
     runtime::init_logging();
     runtime::clear_stale_quit_marker();
     weir_updater::cleanup_handoff_artifacts(&home);
+    weir_updater::cleanup_incomplete_updates(&home);
     let boot = weir_updater::boot_guard::startup_check(&home, &exe, version);
     if matches!(boot, weir_updater::StartupOutcome::RolledBack(_)) {
         tracing::warn!(target: "weir::boot_guard", "rolled back to previous release; relaunching cleanly");
@@ -253,6 +254,10 @@ fn main() {
         tracing::warn!(target: "weir::boot_guard", from = %notice.from_version, to = %notice.to_version, "rollback notice surfaced to shell");
     }
     let clean_home = home.clone();
+    let close_action =
+        std::sync::Arc::new(std::sync::Mutex::new(None::<crate::app::WindowCloseAction>));
+    let close_action_for_quit = close_action.clone();
+    let close_action_for_window = close_action.clone();
     let app = gpui_kit::application().with_assets(WeirAssets);
 
     app.run(move |cx| {
@@ -260,11 +265,20 @@ fn main() {
         let quit_home = clean_home.clone();
         cx.on_app_quit(move |_| {
             let quit_home = quit_home.clone();
+            let close_action = *close_action_for_quit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let explicit_full_exit = crate::runtime::full_exit_requested();
+            let notify_l1 =
+                crate::app::on_app_quit_should_notify_l1(close_action, explicit_full_exit);
+            crate::update::cancel_inflight_updates();
             async move {
-                let notify_home = quit_home.clone();
+                let cleanup_home = quit_home.clone();
                 let _ = smol::unblock(move || {
-                    let _ = notify_home;
-                    crate::runtime::notify_l1_session_end();
+                    weir_updater::cleanup_incomplete_updates(&cleanup_home);
+                    if notify_l1 {
+                        crate::runtime::notify_l1_session_end();
+                    }
                 })
                 .await;
                 weir_updater::boot_guard::mark_clean_exit(&quit_home);
@@ -275,6 +289,7 @@ fn main() {
         // locale cannot leak Chinese component labels into an English build.
         gpui_kit::component::set_locale(weir_contract::weir_text!("zh-CN", "en"));
         apply_theme(launch.dark, cx);
+        gpui_kit::component::Theme::update(cx, crate::app::apply_notification_bounds);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -342,18 +357,27 @@ fn main() {
                     .upgrade()
                     .map(|owner| owner.read(cx).tray_ready())
                     .unwrap_or(false);
-                match crate::app::window_close_action(explicit_quit, tray_ready) {
-                    crate::app::WindowCloseAction::AllowClose => true,
-                    crate::app::WindowCloseAction::HideToTray => {
-                        let _ = weak_close.update(cx, |app, cx| app.hide_to_tray(cx));
-                        false
-                    }
-                    crate::app::WindowCloseAction::DeferUntilTrayReady => {
-                        tracing::warn!(
+                let action = crate::app::window_close_action(explicit_quit, tray_ready);
+                if let Ok(mut slot) = close_action_for_window.lock() {
+                    *slot = Some(action);
+                }
+                match action {
+                    crate::app::WindowCloseAction::ExitUiKeepDaemon => {
+                        tracing::info!(
                             target: "weir::shell",
-                            "window close deferred: tray icon not ready yet"
+                            tray_ready,
+                            "window close accepted; destroying Weir UI while L1 supervisor and tray stay resident"
                         );
-                        false
+                        true
+                    }
+                    crate::app::WindowCloseAction::FullExit => {
+                        tracing::info!(
+                            target: "weir::shell",
+                            tray_ready,
+                            explicit_quit,
+                            "window close accepted; full exit will clean up L1 and takeovers"
+                        );
+                        true
                     }
                 }
             });

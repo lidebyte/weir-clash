@@ -298,8 +298,9 @@ RELEASE_PINS_TOP_KEYS = {
     "schema_version",
     "version",
     "repo",
-    "release_channel",
+    "release_channels",
     "rolling_tag",
+    "feeds",
     "release_contract",
     "mihomo",
     "tun_service",
@@ -784,9 +785,9 @@ def check_release_pins(root: Path):
     metrics["installer_fallbacks_aligned"] = installer_fallbacks_aligned
     version_kind = ""
     if isinstance(pin_version, str) and VERSION_BASE_RE.match(pin_version):
-        version_kind = "dev"
+        version_kind = "dual-track"
     if not version_kind:
-        failures.append("release-pins.json version must be an X.Y.Z base version on the Dev-only track")
+        failures.append("release-pins.json version must be an X.Y.Z base version for Stable/Dev releases")
     metrics["version"] = pin_version if isinstance(pin_version, str) else ""
     metrics["version_kind"] = version_kind
     if isinstance(pin_version, str) and pin_version:
@@ -809,13 +810,35 @@ def check_release_pins(root: Path):
             metrics["release_notes_file"] = rel_posix(notes_file, root)
     if pins.get("repo") != "weir9943/weir-clash":
         failures.append("release-pins.json repo must be weir9943/weir-clash")
-    if pins.get("release_channel") != "dev":
-        failures.append("release-pins.json release_channel must be dev")
+    release_channels = pins.get("release_channels")
+    if release_channels != ["stable", "dev"]:
+        failures.append("release-pins.json release_channels must be exactly [\"stable\", \"dev\"]")
     rolling_tag = pins.get("rolling_tag")
     if not isinstance(rolling_tag, str) or not re.match(r"^[A-Za-z0-9._-]+$", rolling_tag):
         failures.append("release-pins.json rolling_tag is invalid")
-    metrics["release_channel"] = pins.get("release_channel", "")
+    if rolling_tag != "dev":
+        failures.append(f"release-pins.json rolling_tag must be dev, got {rolling_tag!r}")
+    feeds = pins.get("feeds") if isinstance(pins.get("feeds"), dict) else {}
+    expected_feeds = {
+        "stable": "https://github.com/weir9943/weir-clash/releases/latest/download/update-manifest-{lang}.json",
+        "dev": (
+            "https://github.com/weir9943/weir-clash/releases/download/"
+            f"{rolling_tag if isinstance(rolling_tag, str) else ''}/update-manifest-{{lang}}.json"
+        ),
+    }
+    if set(feeds.keys()) != {"stable", "dev"}:
+        failures.append("release-pins.json feeds must define exactly stable and dev")
+    if feeds.get("stable") != expected_feeds["stable"]:
+        failures.append(
+            "release-pins.json feeds.stable must point to releases/latest/download/update-manifest-{lang}.json"
+        )
+    if feeds.get("dev") != expected_feeds["dev"]:
+        failures.append(
+            "release-pins.json feeds.dev must point to releases/download/<rolling_tag>/update-manifest-{lang}.json"
+        )
+    metrics["release_channels"] = release_channels if isinstance(release_channels, list) else []
     metrics["rolling_tag"] = rolling_tag if isinstance(rolling_tag, str) else ""
+    metrics["feeds"] = feeds
 
     release_contract = pins.get("release_contract") if isinstance(pins.get("release_contract"), dict) else {}
     if release_contract.get("asset_count") != 16:
@@ -948,16 +971,31 @@ def check_release_pins(root: Path):
     )
     if not manifest_text:
         failures.append("scripts/release_manifest.py is missing")
-    if "release_channel" not in build_script_text or "$env:WEIR_BUILD_CHANNEL = $releaseChannel" not in build_script_text:
-        failures.append("build_release.ps1 does not pin workspace builds to the Dev channel")
-    if "WEIR_BUILD_FEED_DEV" not in build_script_text or "update-manifest-$feedLang.json" not in build_script_text:
-        failures.append("build_release.ps1 does not compile the rolling Dev feed into release binaries")
+    if "release_channels" not in build_script_text or "$env:WEIR_BUILD_CHANNEL = $selectedChannel" not in build_script_text:
+        failures.append("build_release.ps1 does not set WEIR_BUILD_CHANNEL from the explicit Stable/Dev channel")
+    if "WEIR_BUILD_FEED_DEV" not in build_script_text or "WEIR_BUILD_FEED_STABLE" not in build_script_text:
+        failures.append("build_release.ps1 does not compile both Stable and Dev feeds into release binaries")
+    if "releases/latest/download/update-manifest-{lang}.json" not in build_script_text or "releases/download/$rollingTag/update-manifest-{lang}.json" not in build_script_text:
+        failures.append("build_release.ps1 feed validation does not cover Stable and rolling Dev feeds")
     if "release_manifest.py" not in build_script_text or '"manifest"' not in build_script_text:
         failures.append("build_release.ps1 lacks the manifest build/sign task")
+    updater_build_rs = root / "crates" / "updater" / "build.rs"
+    updater_build_text = (
+        updater_build_rs.read_text(encoding="utf-8", errors="replace")
+        if updater_build_rs.is_file()
+        else ""
+    )
+    for env_name in ("WEIR_BUILD_CHANNEL", "WEIR_BUILD_FEED_DEV", "WEIR_BUILD_FEED_STABLE"):
+        if f"cargo:rerun-if-env-changed={env_name}" not in updater_build_text:
+            failures.append(
+                f"crates/updater/build.rs must rerun when {env_name} changes"
+            )
     if 'SCHEMA = 2' not in manifest_text or 'MIN_CONTRACT = 2' not in manifest_text:
         failures.append("release_manifest.py must emit schema 2 and min_contract 2")
-    if 'MANIFEST_CHANNEL = "dev"' not in manifest_text or '"channels": {MANIFEST_CHANNEL: release}' not in manifest_text:
-        failures.append("release_manifest.py must emit the single Dev manifest channel")
+    if 'MANIFEST_CHANNELS = ("stable", "dev")' not in manifest_text or '"channels": {channel: release}' not in manifest_text:
+        failures.append("release_manifest.py must emit the selected Stable or Dev manifest channel")
+    if "choices=MANIFEST_CHANNELS" not in manifest_text:
+        failures.append("release_manifest.py must accept only stable or dev channels")
     if '"release_notes": notes_by_lang[lang]' not in manifest_text or "extract_release_notes(" not in manifest_text:
         failures.append("release_manifest.py must extract structured release_notes from release notes Markdown")
     if '"package": package' not in manifest_text or 'f"Weir-{lang}-portable.zip"' not in manifest_text:
@@ -979,8 +1017,8 @@ def check_release_pins(root: Path):
         failures.append("release.yml download table must promote portable builds in the primary row")
     elif release_text.find(portable_row) > release_text.find(installer_row):
         failures.append("release.yml download table must list the portable row before installers")
-    if "-Task manifest" not in release_text or "-SignKey" not in release_text:
-        failures.append("release.yml must build and Minisign-sign Dev manifests through build_release.ps1")
+    if "-Task manifest" not in release_text or "-SignKey" not in release_text or "-Channel $env:WEIR_CHANNEL" not in release_text:
+        failures.append("release.yml must build and Minisign-sign channel manifests through build_release.ps1")
     if 'export WEIR_FEED_TAG="${WEIR_PIN_TAG:' not in release_text:
         failures.append("release.yml does not derive the rolling feed tag from release-pins.json")
 
@@ -993,30 +1031,44 @@ def check_release_pins(root: Path):
         failures.append("release.yml does not update an isolated gh-pages clone")
     if "41898282+github-actions[bot]@users.noreply.github.com" not in release_text:
         failures.append("release.yml gh-pages publisher identity is missing")
-    if "steps.meta.outputs.channel == 'dev'" not in release_text:
+    dev_gate = "steps.meta.outputs.channel == 'dev'"
+    stable_gate = "steps.meta.outputs.channel == 'stable'"
+    if dev_gate not in release_text:
         failures.append("release.yml Dev release steps are not gated to the Dev channel")
+    if stable_gate not in release_text:
+        failures.append("release.yml Stable gh-pages step is not gated to the Stable channel")
 
-    # Single rolling Dev channel resolution: tag pushes require vX.Y.Z-dev.N and
-    # manual dispatch stays branch-scoped, always producing channel=dev.
+    # Dual-track tag resolution: strict stable vX.Y.Z or dev vX.Y.Z-dev.N tags
+    # matched to the release-pins base version; manual dispatch stays Dev-only.
     if not re.search(r"(?m)^[ \t]*workflow_dispatch:[ \t]*$", release_text):
         failures.append("release.yml must expose branch-scoped workflow_dispatch")
     if "github.event.inputs.channel" in release_text or re.search(r"(?m)^[ \t]+options:", release_text):
         failures.append("release.yml must not expose per-run channel selection")
     if "EVENT_NAME: ${{ github.event_name }}" not in release_text:
         failures.append("release.yml channel resolution must read github.event_name through env")
-    if 'channel="${WEIR_PIN_CHANNEL:-dev}"' not in release_text or 'rolling_tag="${WEIR_PIN_TAG:-}"' not in release_text:
-        failures.append("release.yml must read channel and rolling tag from release-pins.json env")
+    if 'rolling_tag="${WEIR_PIN_TAG:-}"' not in release_text or 'base_version="${WEIR_PIN_VERSION:-}"' not in release_text:
+        failures.append("release.yml must read the rolling tag and base version from release-pins.json env")
+    if '"$tag_name" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$' not in release_text:
+        failures.append("release.yml must accept strict Stable vX.Y.Z tags")
+    if '"$tag_name" =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+-dev\\.[0-9]+$' not in release_text:
+        failures.append("release.yml must accept strict Dev vX.Y.Z-dev.N tags")
+    if 'if [[ "$tag_base" != "$base_version" ]]' not in release_text:
+        failures.append("release.yml must require the tag base version to match release-pins.json version")
     push_branch = release_text.find('if [[ "$EVENT_NAME" == "push" ]]')
-    first_dev_echo = release_text.find('echo "channel=dev"')
     dispatch_branch = release_text.find('elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]')
     branch_guard = release_text.find('if [[ "${GITHUB_REF}" != refs/heads/* ]]')
-    second_dev_echo = release_text.find('echo "channel=dev"', first_dev_echo + 1)
-    if release_text.count('echo "channel=dev"') != 2:
-        failures.append("release.yml must emit the Dev channel once per push and dispatch branch")
-    if not (0 <= push_branch < first_dev_echo < dispatch_branch < branch_guard < second_dev_echo):
-        failures.append("release.yml must gate Dev tags, require a branch for dispatch, and pin both to channel=dev")
-    if "unsupported Dev release tag" not in release_text or "v[0-9]+\\.[0-9]+\\.[0-9]+-dev\\.[0-9]+" not in release_text:
-        failures.append("release.yml must reject non-Dev tag formats")
+    if not (0 <= push_branch < dispatch_branch < branch_guard):
+        failures.append("release.yml must resolve push tags before branch-scoped manual Dev dispatch")
+    if release_text.count('echo "channel=dev"') != 1:
+        failures.append("release.yml must emit the Dev channel for the manual dispatch branch")
+    if "echo \"channel=${channel}\"" not in release_text or "echo \"build_channel=${channel}\"" not in release_text:
+        failures.append("release.yml must emit the resolved channel for tag pushes")
+    if "unsupported release tag" not in release_text:
+        failures.append("release.yml must reject unsupported release tag formats")
+    if 'WEIR_BUILD_CHANNEL: ${{ steps.meta.outputs.build_channel }}' not in release_text:
+        failures.append("release.yml build steps must receive the resolved build channel")
+    if release_text.count("-Channel $env:WEIR_BUILD_CHANNEL") < 2:
+        failures.append("release.yml both language builds must pass -Channel to build_release.ps1")
 
     # Repository-level concurrency serializes every feed/website writer.
     concurrency_match = re.search(
@@ -1059,6 +1111,9 @@ def check_release_pins(root: Path):
     if feed_idx < 0:
         failures.append("release.yml is missing the Dev feed refresh step")
     else:
+        feed_head = release_text[feed_idx : feed_idx + 260]
+        if f"if: ${{{{ success() && {dev_gate} }}}}" not in feed_head:
+            failures.append("release.yml rolling Dev feed refresh must be gated to the Dev channel")
         sig_block = re.search(r"(?ms)feed_signatures=\([ \t]*\n(.*?)\n[ \t]*\)", feed_tail)
         manifest_block = re.search(r"(?ms)feed_manifests=\([ \t]*\n(.*?)\n[ \t]*\)", feed_tail)
         if not sig_block or not manifest_block:
@@ -1087,12 +1142,32 @@ def check_release_pins(root: Path):
         if 'if [[ "$WEIR_TAG" != "$WEIR_FEED_TAG" ]]' not in feed_tail:
             failures.append("release.yml Dev feed refresh must avoid re-uploading when publishing directly to the rolling tag")
 
-    if publish_idx >= 0 and feed_idx >= 0:
-        publish_block = release_text[publish_idx:feed_idx]
-        if "--prerelease" in publish_block:
-            failures.append("release.yml must publish versioned Dev releases as non-prereleases")
-        if "--latest" not in publish_block:
-            failures.append("release.yml must explicitly mark versioned Dev releases as latest")
+    pages_marker = "- name: Update gh-pages release manifest"
+    pages_idx = release_text.find(pages_marker)
+    if pages_idx < 0:
+        failures.append("release.yml is missing the gh-pages release manifest update step")
+    else:
+        pages_head = release_text[pages_idx : pages_idx + 260]
+        if f"if: ${{{{ success() && {stable_gate} }}}}" not in pages_head:
+            failures.append("release.yml gh-pages release manifest update must be gated to the Stable channel")
+        if publish_idx >= 0 and pages_idx <= publish_idx:
+            failures.append("release.yml gh-pages update must run after the release is published")
+
+    if publish_idx >= 0:
+        publish_end = feed_idx if feed_idx > publish_idx else len(release_text)
+        publish_block = release_text[publish_idx:publish_end]
+        stable_publish = 'stable_publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --latest)'
+        dev_publish = 'dev_publish_args=(release edit "$WEIR_TAG" --repo "$GH_REPO" --draft=false --prerelease)'
+        if stable_publish not in publish_block:
+            failures.append("release.yml Stable releases must publish non-prerelease with --latest")
+        if dev_publish not in publish_block:
+            failures.append("release.yml Dev releases must publish with --prerelease")
+        if 'if [[ "$WEIR_CHANNEL" == "stable" ]]; then\n              edit_args+=(--latest)\n            else\n              edit_args+=(--prerelease)\n            fi' not in publish_block:
+            failures.append("release.yml update path must mark Stable --latest and Dev --prerelease")
+        if "--latest" in dev_publish or "--prerelease" in stable_publish:
+            failures.append("release.yml Stable/Dev publish flags are inverted")
+        if 'WEIR_CHANNEL: ${{ steps.meta.outputs.channel }}' not in release_text[:publish_idx] + publish_block:
+            failures.append("release.yml publish step must receive the resolved channel")
 
     return {
         "mode": "pins",
@@ -1114,8 +1189,10 @@ def emit_release_pins_env(root: Path):
     lines = [
         f"WEIR_PIN_VERSION={pins['version']}",
         f"WEIR_PIN_REPO={pins['repo']}",
-        f"WEIR_PIN_CHANNEL={pins['release_channel']}",
+        f"WEIR_PIN_CHANNELS={' '.join(pins['release_channels'])}",
         f"WEIR_PIN_TAG={pins['rolling_tag']}",
+        f"WEIR_PIN_FEED_STABLE={pins['feeds']['stable']}",
+        f"WEIR_PIN_FEED_DEV={pins['feeds']['dev']}",
         f"CARGO_AUDIT_VERSION={audit['cargo_audit_version']}",
         f"CARGO_AUDIT_LOCKFILES={' '.join(audit['lockfiles'])}",
         f"MIHOMO_VERSION={mihomo['version']}",

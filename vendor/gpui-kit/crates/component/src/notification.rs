@@ -31,8 +31,17 @@ const NOTIFICATION_TRANSITION_DURATION: Duration = Duration::from_millis(400);
 const NOTIFICATION_EXIT_DURATION: Duration = Duration::from_millis(200);
 const NOTIFICATION_TRANSITION_OFFSET: Pixels = px(96.);
 const DEFAULT_NOTIFICATION_WIDTH: Pixels = px(382.);
+const DEFAULT_MAX_VISIBLE_NOTIFICATIONS: usize = 1;
 const NOTIFICATION_ADVANCE_INTERVAL: Duration = Duration::from_millis(50);
 struct DismissRequest;
+
+struct NotificationTitleKey;
+
+/// Stable identity derived from a notification title so repeated errors replace
+/// the previous toast instead of stacking on top of app controls.
+pub fn notification_dedupe_key(title: &str) -> String {
+    format!("toast-title:{title}")
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum NotificationType {
@@ -604,7 +613,7 @@ impl Default for NotificationSettings {
                 bottom: offset,
                 left: offset,
             },
-            max_items: 10,
+            max_items: DEFAULT_MAX_VISIBLE_NOTIFICATIONS,
             width: DEFAULT_NOTIFICATION_WIDTH,
             delivery: NotificationDelivery::default(),
         }
@@ -823,7 +832,7 @@ impl NotificationList {
         Vec<(NotificationId, Entity<Notification>)>,
     )> {
         let settings = &cx.theme().notification;
-        let (max_items, placement) = (settings.max_items, settings.placement);
+        let (max_items, placement) = (settings.max_items.max(1), settings.placement);
 
         let direction = gpui_base::LayoutDirection::global(cx);
 
@@ -868,7 +877,18 @@ impl NotificationList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let notification = notification.into();
+        let mut notification = notification.into();
+        if let Some(title) = notification
+            .title
+            .as_ref()
+            .map(|title| title.trim())
+            .filter(|title| !title.is_empty())
+        {
+            notification.id = NotificationId::IdAndElementId(
+                TypeId::of::<NotificationTitleKey>(),
+                ElementId::Name(notification_dedupe_key(title).into()),
+            );
+        }
         let delivery = notification
             .delivery
             .unwrap_or(cx.theme().notification.delivery);
@@ -1070,6 +1090,7 @@ impl Render for NotificationList {
         let groups = self.grouped(cx);
         self.stacks
             .retain(|(anchor, _)| groups.iter().any(|(a, _, _)| a == anchor));
+        let available_height = (size.height - margins.top - margins.bottom).max(px(0.));
 
         let default_focus_handle = self.focus_handle.clone();
         let stacks = groups.into_iter().map(|(anchor, stack_id, items)| {
@@ -1103,7 +1124,7 @@ impl Render for NotificationList {
                 .focus_handle(stack.focus_handle.clone())
                 .v_flex()
                 .w(width)
-                .max_h(size.height)
+                .max_h(available_height)
                 .absolute()
                 .map(|this| match anchor {
                     Anchor::TopLeft => this.top(margins.top).left(margins.left),
@@ -1190,6 +1211,90 @@ mod tests {
         assert_eq!(
             Notification::new().in_app_and_system().delivery,
             Some(NotificationDelivery::InAppAndSystem)
+        );
+    }
+
+    #[gpui::test]
+    fn same_title_notifications_replace_and_visible_stack_is_single(cx: &mut TestAppContext) {
+        assert_eq!(
+            NotificationSettings::default().max_items,
+            1,
+            "only one notification may be visible at once"
+        );
+        cx.update(|cx| cx.set_global(Theme::default()));
+        let (root, cx) = cx.add_window_view(|window, cx| TestRoot {
+            list: cx.new(|cx| NotificationList::new(window, cx)),
+            other_focus: cx.focus_handle(),
+        });
+        cx.update(|window, _| window.activate_window());
+        let list = root.read_with(cx, |root, _| root.list.clone());
+
+        list.update_in(cx, |list, window, cx| {
+            list.push(
+                Notification::info("first detail")
+                    .title("Autostart was not changed")
+                    .autohide(false),
+                window,
+                cx,
+            );
+            list.push(
+                Notification::info("second detail")
+                    .title("Autostart was not changed")
+                    .autohide(false),
+                window,
+                cx,
+            );
+            list.push(
+                Notification::info("other detail")
+                    .title("Distinct title")
+                    .autohide(false),
+                window,
+                cx,
+            );
+        });
+
+        let mounted = list.read_with(cx, |list, cx| {
+            list.notifications()
+                .into_iter()
+                .map(|note| {
+                    let note = note.read(cx);
+                    (
+                        note.title
+                            .as_ref()
+                            .map(|title| title.to_string())
+                            .unwrap_or_default(),
+                        note.message
+                            .as_ref()
+                            .map(|message| message.to_string())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            mounted.len(),
+            2,
+            "same-title notifications must be replaced"
+        );
+        assert!(
+            mounted
+                .iter()
+                .any(|note| note.0 == "Autostart was not changed" && note.1 == "second detail"),
+            "latest same-title payload must replace the previous one: {mounted:?}"
+        );
+        assert!(
+            !mounted.iter().any(|note| note.1 == "first detail"),
+            "stale same-title notification must not remain mounted: {mounted:?}"
+        );
+        let visible = list.read_with(cx, |list, cx| {
+            list.grouped(cx)
+                .into_iter()
+                .map(|(_, _, items)| items.len())
+                .sum::<usize>()
+        });
+        assert_eq!(
+            visible, 1,
+            "the visible toast stack must stay capped at one"
         );
     }
 

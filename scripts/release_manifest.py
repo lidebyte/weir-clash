@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build signed-input Dev update manifests and extract structured release notes.
+"""Build signed-input Stable/Dev update manifests and extract release notes.
 
 The release pipeline and scripts/build_release.ps1 both call this helper so the
-rolling Dev manifest, its package payload URL, and the website release manifest
+channel manifest, its package payload URL, and the website release manifest
 always describe the same release.
 """
 
@@ -16,7 +16,8 @@ import sys
 
 SCHEMA = 2
 MIN_CONTRACT = 2
-MANIFEST_CHANNEL = "dev"
+MANIFEST_CHANNELS = ("stable", "dev")
+DEFAULT_CHANNEL = "dev"
 SUPPORTED_LANGS = ("zh", "en")
 HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 BULLET_RE = re.compile(r"^\s*[-*]\s+(.+?)\s*$")
@@ -155,23 +156,58 @@ def read_asset(dist_dir, rel_path, signature_path=None):
     return asset, data
 
 
-def build_manifests(version, tag, channel, dist_dir, base_url, notes_root, out_dir, pins_path="release-pins.json"):
-    pins = json.loads(pathlib.Path(pins_path).read_text(encoding="utf-8"))
-    expected_channel = pins.get("release_channel")
-    if expected_channel != MANIFEST_CHANNEL:
+def validate_channel_contract(version, tag, channel, pins):
+    expected_channels = list(MANIFEST_CHANNELS)
+    if pins.get("release_channels") != expected_channels:
         raise ManifestError(
-            f"release-pins.json release_channel must be {MANIFEST_CHANNEL}, got {expected_channel!r}"
+            "release-pins.json release_channels must be ['stable', 'dev'], got "
+            + repr(pins.get("release_channels"))
         )
-    if channel != expected_channel:
+    if channel not in MANIFEST_CHANNELS:
+        raise ManifestError(f"unsupported manifest channel: {channel!r}")
+    repo = str(pins.get("repo", ""))
+    rolling_tag = str(pins.get("rolling_tag", ""))
+    feeds = pins.get("feeds")
+    if not isinstance(feeds, dict):
+        raise ManifestError("release-pins.json feeds must be an object")
+    expected_feeds = {
+        "stable": f"https://github.com/{repo}/releases/latest/download/update-manifest-{{lang}}.json",
+        "dev": f"https://github.com/{repo}/releases/download/{rolling_tag}/update-manifest-{{lang}}.json",
+    }
+    for name in MANIFEST_CHANNELS:
+        if feeds.get(name) != expected_feeds[name]:
+            raise ManifestError(
+                f"release-pins.json feeds.{name} must be {expected_feeds[name]!r}, got {feeds.get(name)!r}"
+            )
+    base = str(pins.get("version", ""))
+    if version_base(version) != base:
         raise ManifestError(
-            f"manifest channel {channel!r} does not match release-pins.json {expected_channel!r}"
+            f"build version {version!r} does not match release-pins.json base version {base!r}"
         )
-    if version_base(version) != str(pins.get("version", "")):
-        raise ManifestError(
-            f"build version {version!r} does not match release-pins.json base version {pins.get('version')!r}"
-        )
+    if channel == "stable":
+        if version != base:
+            raise ManifestError(
+                f"stable manifest version {version!r} must equal base version {base!r}"
+            )
+        if tag != f"v{base}":
+            raise ManifestError(f"stable manifest tag {tag!r} must equal v{base}")
+    else:
+        version_pattern = rf"^{re.escape(base)}-dev-\d+$"
+        if not re.match(version_pattern, version):
+            raise ManifestError(
+                f"dev manifest version {version!r} must match {version_pattern}"
+            )
+        if tag != rolling_tag and not re.match(rf"^v{re.escape(base)}-dev\.\d+$", tag):
+            raise ManifestError(
+                f"dev manifest tag {tag!r} must be {rolling_tag!r} or v{base}-dev.N"
+            )
     if not tag or not re.match(r"^[A-Za-z0-9._-]+$", tag):
         raise ManifestError(f"invalid release tag: {tag!r}")
+
+
+def build_manifests(version, tag, channel, dist_dir, base_url, notes_root, out_dir, pins_path="release-pins.json"):
+    pins = json.loads(pathlib.Path(pins_path).read_text(encoding="utf-8"))
+    validate_channel_contract(version, tag, channel, pins)
 
     notes_by_lang, notes_path = extract_release_notes(notes_root, version)
     release_base = f"{base_url.rstrip('/')}/releases/download/{tag}"
@@ -201,7 +237,7 @@ def build_manifests(version, tag, channel, dist_dir, base_url, notes_root, out_d
         release = {
             "version": version,
             "published_at": published,
-            "notes": f"Weir {version} (dev, {lang})",
+            "notes": f"Weir {version} ({channel}, {lang})",
             "lang": lang,
             "ui": {
                 "url": f"{release_base}/{ui_name}",
@@ -222,7 +258,7 @@ def build_manifests(version, tag, channel, dist_dir, base_url, notes_root, out_d
             "min_contract": MIN_CONTRACT,
             "core_recommended": pins["mihomo"]["version"],
             "release_notes": notes_by_lang[lang],
-            "channels": {MANIFEST_CHANNEL: release},
+            "channels": {channel: release},
         }
         manifest_path = out / f"update-manifest-{lang}.json"
         manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -238,7 +274,7 @@ def build_manifests(version, tag, channel, dist_dir, base_url, notes_root, out_d
     return {
         "version": version,
         "tag": tag,
-        "channel": MANIFEST_CHANNEL,
+        "channel": channel,
         "notes_source": str(notes_path),
         "base_url": release_base,
         "manifests": outputs,
@@ -248,10 +284,10 @@ def build_manifests(version, tag, channel, dist_dir, base_url, notes_root, out_d
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    build = subparsers.add_parser("build", help="Build Dev update manifests from notes Markdown")
+    build = subparsers.add_parser("build", help="Build Stable or Dev update manifests from notes Markdown")
     build.add_argument("--version", required=True)
     build.add_argument("--tag", required=True)
-    build.add_argument("--channel", default=MANIFEST_CHANNEL)
+    build.add_argument("--channel", choices=MANIFEST_CHANNELS, default=DEFAULT_CHANNEL)
     build.add_argument("--dist-dir", default="dist")
     build.add_argument("--base-url", required=True)
     build.add_argument("--notes-root", default="release-notes")

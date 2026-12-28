@@ -1,7 +1,8 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -74,6 +75,9 @@ impl std::fmt::Display for CheckError {
 pub enum CheckOutcome {
     Disabled,
     NotModified,
+    /// The selected channel has no published release in the signed manifest
+    /// or its feed is not published yet.
+    NoRelease,
     UpToDate {
         latest: String,
     },
@@ -293,10 +297,8 @@ impl UpdateEngine {
         }
         let Some(release) = manifest.release_for(track).cloned() else {
             self.clear_validator_cache(track);
-            return Err(CheckOutcome::Error(CheckError::new(
-                CheckErrorKind::SourceRejected,
-                format!("no {} release in manifest", track.as_str()),
-            )));
+            self.record_status(track, "no_release", "");
+            return Err(CheckOutcome::NoRelease);
         };
         if let Err(err) = language_gate(&release) {
             self.clear_validator_cache(track);
@@ -326,6 +328,7 @@ impl UpdateEngine {
         manual: bool,
         expected_version: Option<&str>,
         progress: &(dyn Fn(StageProgress) + Send + Sync),
+        cancel: Option<&AtomicBool>,
         channel_switch: bool,
         manifest: &UpdateManifest,
         release: &TrackRelease,
@@ -398,6 +401,7 @@ impl UpdateEngine {
                     session,
                     &manifest.release_notes,
                     progress,
+                    cancel,
                 ) {
                     Ok(_) => {
                         let status = if channel_switch {
@@ -426,7 +430,17 @@ impl UpdateEngine {
         mode: UpdateMode,
         proxy_port: Option<u16>,
     ) -> CheckOutcome {
-        self.check_inner(track, mode, proxy_port, false, None, &|_| {})
+        self.check_inner(track, mode, proxy_port, false, None, &|_| {}, None)
+    }
+
+    pub fn check_controlled(
+        &self,
+        track: UpdateTrack,
+        mode: UpdateMode,
+        proxy_port: Option<u16>,
+        cancel: &AtomicBool,
+    ) -> CheckOutcome {
+        self.check_inner(track, mode, proxy_port, false, None, &|_| {}, Some(cancel))
     }
 
     /// Manual checks bypass the ignored/skipped version marker so a user can
@@ -437,7 +451,7 @@ impl UpdateEngine {
         mode: UpdateMode,
         proxy_port: Option<u16>,
     ) -> CheckOutcome {
-        self.check_inner(track, mode, proxy_port, true, None, &|_| {})
+        self.check_inner(track, mode, proxy_port, true, None, &|_| {}, None)
     }
 
     /// Explicitly downloads and stages the exact version the user approved from
@@ -456,9 +470,30 @@ impl UpdateEngine {
             true,
             Some(expected_version),
             progress,
+            None,
         )
     }
 
+    pub fn download_update_for_version_controlled(
+        &self,
+        track: UpdateTrack,
+        proxy_port: Option<u16>,
+        expected_version: &str,
+        progress: &(dyn Fn(StageProgress) + Send + Sync),
+        cancel: &AtomicBool,
+    ) -> CheckOutcome {
+        self.check_inner(
+            track,
+            UpdateMode::Auto,
+            proxy_port,
+            true,
+            Some(expected_version),
+            progress,
+            Some(cancel),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_inner(
         &self,
         track: UpdateTrack,
@@ -467,6 +502,7 @@ impl UpdateEngine {
         manual: bool,
         expected_version: Option<&str>,
         progress: &(dyn Fn(StageProgress) + Send + Sync),
+        cancel: Option<&AtomicBool>,
     ) -> CheckOutcome {
         if mode == UpdateMode::Off {
             return CheckOutcome::Disabled;
@@ -499,6 +535,11 @@ impl UpdateEngine {
         ) {
             Ok(response) => response,
             Err(err) => {
+                if matches!(&err, HttpError::Source(detail) if detail.trim() == "HTTP 404") {
+                    self.clear_validator_cache(track);
+                    self.record_status(track, "no_release", "");
+                    return CheckOutcome::NoRelease;
+                }
                 let mut error = err.into_check_error();
                 error.detail = format!("feed fetch failed: {}", error.detail);
                 return CheckOutcome::Error(error);
@@ -540,6 +581,7 @@ impl UpdateEngine {
                         manual,
                         expected_version,
                         progress,
+                        cancel,
                         channel_switch,
                         &manifest,
                         &release,
@@ -568,6 +610,11 @@ impl UpdateEngine {
                     "feed repeated HTTP 304 without a conditional validator",
                 ));
             }
+        }
+        if response.status == 404 {
+            self.clear_validator_cache(track);
+            self.record_status(track, "no_release", "");
+            return CheckOutcome::NoRelease;
         }
         if response.status != 200 {
             return CheckOutcome::Error(CheckError::new(
@@ -638,6 +685,7 @@ impl UpdateEngine {
             manual,
             expected_version,
             progress,
+            cancel,
             channel_switch,
             &manifest,
             &release,
@@ -713,9 +761,13 @@ impl UpdateEngine {
         session: &mut TransferSession<'_>,
         release_notes: &[ReleaseNoteSection],
         progress: &(dyn Fn(StageProgress) + Send + Sync),
+        cancel: Option<&AtomicBool>,
     ) -> Result<StagedPackage, String> {
         language_gate(release)?;
         validate_release_package(release)?;
+        if cancel_requested(cancel) {
+            return Err("update download cancelled".to_string());
+        }
         let package = release
             .package
             .as_ref()
@@ -764,6 +816,7 @@ impl UpdateEngine {
             package.size,
             &part_path,
             &on_chunk,
+            cancel,
         );
         let bytes = match download {
             Ok(bytes) => {
@@ -786,6 +839,9 @@ impl UpdateEngine {
         let actual = sha256_hex(&bytes);
         if !actual.eq_ignore_ascii_case(&expected_sha) {
             return Err("package sha256 mismatch".to_string());
+        }
+        if cancel_requested(cancel) {
+            return Err("update download cancelled".to_string());
         }
         let staged = stage_package_with_notes(
             &self.home,
@@ -1452,6 +1508,184 @@ fn parse_content_range(value: &str) -> Option<(u64, u64)> {
     Some((start, total))
 }
 
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn cancelled_error() -> HttpError {
+    HttpError::Source("update download cancelled".to_string())
+}
+
+#[cfg(target_os = "windows")]
+static ACTIVE_PART_GUARDS: std::sync::OnceLock<std::sync::Mutex<Vec<(u64, File)>>> =
+    std::sync::OnceLock::new();
+static NEXT_PART_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "windows")]
+fn part_guard_registry() -> &'static std::sync::Mutex<Vec<(u64, File)>> {
+    ACTIVE_PART_GUARDS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Arms delete-on-close disposition for every currently open partial package.
+/// The file stays visible during download; once the process exits (or the
+/// writer handle closes) Windows removes it automatically even if the download
+/// worker was terminated mid-transfer.
+#[cfg(target_os = "windows")]
+pub fn arm_incomplete_part_deletions() {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct FileDispositionInfo {
+        delete_file: u8,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            file: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let Ok(guards) = part_guard_registry().lock() else {
+        return;
+    };
+    for (_, guard) in guards.iter() {
+        let mut info = FileDispositionInfo { delete_file: 1 };
+        unsafe {
+            let _ = SetFileInformationByHandle(
+                guard.as_raw_handle(),
+                4, /* FileDispositionInfo */
+                (&mut info as *mut FileDispositionInfo).cast(),
+                std::mem::size_of::<FileDispositionInfo>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn arm_incomplete_part_deletions() {}
+
+struct PartFile {
+    path: PathBuf,
+    file: File,
+    #[cfg(target_os = "windows")]
+    guard_id: u64,
+    len: u64,
+}
+
+impl PartFile {
+    fn create(path: &Path) -> Result<Self, HttpError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(true);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            const FILE_SHARE_DELETE: u32 = 0x4;
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        }
+        let file = options
+            .open(path)
+            .map_err(|err| HttpError::Source(format!("cannot open package part file: {err}")))?;
+        #[cfg(target_os = "windows")]
+        let guard_id = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const DELETE: u32 = 0x0001_0000;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            const FILE_SHARE_DELETE: u32 = 0x4;
+            let mut guard_options = OpenOptions::new();
+            guard_options
+                .access_mode(DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            let guard = guard_options.open(path).map_err(|err| {
+                HttpError::Source(format!("cannot arm package part cleanup: {err}"))
+            })?;
+            let id = NEXT_PART_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+            part_guard_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((id, guard));
+            id
+        };
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+            #[cfg(target_os = "windows")]
+            guard_id,
+            len: 0,
+        })
+    }
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn reset(&mut self) -> Result<(), HttpError> {
+        self.file
+            .set_len(0)
+            .and_then(|_| self.file.seek(SeekFrom::Start(0)).map(|_| ()))
+            .map_err(|err| HttpError::Source(format!("cannot reset package part file: {err}")))?;
+        self.len = 0;
+        Ok(())
+    }
+
+    fn seek_end(&mut self) -> Result<(), HttpError> {
+        self.len = self
+            .file
+            .seek(SeekFrom::End(0))
+            .map_err(|err| HttpError::Source(format!("cannot seek package part file: {err}")))?;
+        Ok(())
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), HttpError> {
+        self.file
+            .write_all(bytes)
+            .map_err(|err| HttpError::Source(format!("cannot write package part file: {err}")))?;
+        self.len = self.len.saturating_add(bytes.len() as u64);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), HttpError> {
+        self.file
+            .flush()
+            .map_err(|err| HttpError::Source(format!("cannot flush package part file: {err}")))
+    }
+
+    fn sync_data(&mut self) -> Result<(), HttpError> {
+        self.file
+            .sync_data()
+            .map_err(|err| HttpError::Source(format!("cannot sync package part file: {err}")))
+    }
+
+    fn read_all(&mut self) -> Result<Vec<u8>, HttpError> {
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| HttpError::Source(format!("cannot seek package part file: {err}")))?;
+        let mut bytes = Vec::new();
+        self.file
+            .read_to_end(&mut bytes)
+            .map_err(|err| HttpError::Source(format!("cannot read package part file: {err}")))?;
+        Ok(bytes)
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(mut guards) = part_guard_registry().lock()
+                && let Some(index) = guards.iter().position(|(id, _)| *id == self.guard_id)
+            {
+                guards.remove(index);
+            }
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn download_package_to_part(
     session: &mut TransferSession<'_>,
     phase: &str,
@@ -1459,7 +1693,9 @@ fn download_package_to_part(
     expected_size: u64,
     part_path: &Path,
     on_chunk: &(dyn Fn(u64) + Send + Sync),
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, HttpError> {
+    let mut part: Option<PartFile> = None;
     with_route_retries(session, phase, |proxy_port, via_proxy| {
         download_package_attempt(
             url,
@@ -1467,22 +1703,33 @@ fn download_package_to_part(
             via_proxy,
             expected_size,
             part_path,
+            &mut part,
             on_chunk,
+            cancel,
         )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_package_attempt(
     url: &str,
     route_port: Option<u16>,
     via_proxy: bool,
     expected_size: u64,
     part_path: &Path,
+    part: &mut Option<PartFile>,
     on_chunk: &(dyn Fn(u64) + Send + Sync),
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, HttpError> {
     let mut current = url.to_string();
     for _ in 0..5 {
-        let offset = fs::metadata(part_path).map(|meta| meta.len()).unwrap_or(0);
+        if cancel_requested(cancel) {
+            return Err(cancelled_error());
+        }
+        if let Some(part_file) = part.as_mut() {
+            part_file.sync_data()?;
+        }
+        let offset = part.as_ref().map(PartFile::len).unwrap_or(0);
         let raw = open_response(
             route_port,
             via_proxy,
@@ -1538,16 +1785,26 @@ fn download_package_attempt(
                     "Content-Range total does not match package size".to_string(),
                 ));
             }
-        }
-        let mut file = if append {
-            OpenOptions::new().append(true).open(part_path)
+            let Some(part_file) = part.as_mut() else {
+                return Err(HttpError::Source(
+                    "Content-Range resume has no partial package".to_string(),
+                ));
+            };
+            part_file.seek_end()?;
         } else {
-            File::create(part_path)
+            match part.as_mut() {
+                Some(part_file) => {
+                    part_file.reset()?;
+                    if offset > 0 {
+                        on_chunk(0);
+                    }
+                }
+                None => {
+                    *part = Some(PartFile::create(part_path)?);
+                }
+            }
         }
-        .map_err(|err| HttpError::Source(format!("cannot open package part file: {err}")))?;
-        if !append && offset > 0 {
-            on_chunk(0);
-        }
+        let part_file = part.as_mut().expect("part file exists after status check");
         let mut reader = response.into_reader();
         let mut buffer = [0u8; 64 * 1024];
         let mut written = if append { offset } else { 0 };
@@ -1557,6 +1814,9 @@ fn download_package_attempt(
             MAX_PACKAGE_BYTES as u64
         };
         loop {
+            if cancel_requested(cancel) {
+                return Err(cancelled_error());
+            }
             let read = reader
                 .read(&mut buffer)
                 .map_err(|err| HttpError::transport(err.to_string(), via_proxy))?;
@@ -1569,21 +1829,23 @@ fn download_package_attempt(
                     "package download exceeded expected size".to_string(),
                 ));
             }
-            file.write_all(&buffer[..read]).map_err(|err| {
-                HttpError::Source(format!("cannot write package part file: {err}"))
-            })?;
+            part_file.write(&buffer[..read])?;
             on_chunk(written);
+            if cancel_requested(cancel) {
+                return Err(cancelled_error());
+            }
         }
-        file.flush()
-            .map_err(|err| HttpError::Source(format!("cannot flush package part file: {err}")))?;
+        part_file.flush()?;
+        if cancel_requested(cancel) {
+            return Err(cancelled_error());
+        }
         if expected_size > 0 && written < expected_size {
             return Err(HttpError::transport(
                 format!("package download ended early at {written} of {expected_size} bytes"),
                 via_proxy,
             ));
         }
-        return fs::read(part_path)
-            .map_err(|err| HttpError::Source(format!("cannot read package part file: {err}")));
+        return part_file.read_all();
     }
     Err(HttpError::Source("too many redirects".to_string()))
 }
@@ -2097,10 +2359,18 @@ mod tests {
             feed.set_route(&sig_path, sign_bytes(&pair, &signed).into_bytes());
             feed.clear_requests();
             let outcome = engine.check(track, UpdateMode::Notify, None);
-            assert!(
-                matches!(outcome, CheckOutcome::Error(_)),
-                "case {name} must be rejected: {outcome:?}"
-            );
+            if name == "track" {
+                assert_eq!(
+                    outcome,
+                    CheckOutcome::NoRelease,
+                    "a manifest without the requested channel must report NO_RELEASE"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, CheckOutcome::Error(_)),
+                    "case {name} must be rejected: {outcome:?}"
+                );
+            }
             assert!(
                 !engine.etag_path(track).exists(),
                 "case {name} must not persist an ETag"
@@ -3410,18 +3680,6 @@ mod tests {
                 CheckErrorKind::SourceRejected,
                 "language mismatch",
             ),
-            (
-                "missing_stable",
-                manifest_with_fields(
-                    "0.3.1",
-                    lang,
-                    UPDATE_MANIFEST_SCHEMA,
-                    UPDATE_CONTRACT_VERSION,
-                    Some("nightly"),
-                ),
-                CheckErrorKind::SourceRejected,
-                "no stable release in manifest",
-            ),
         ];
         for (name, manifest, expected_kind, expected_detail) in rejection_cases {
             publish_fields_manifest(&feed, &pair, &stable_path, manifest);
@@ -3455,6 +3713,58 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&home);
         }
+
+        publish_fields_manifest(
+            &feed,
+            &pair,
+            &stable_path,
+            manifest_with_fields(
+                "0.3.1",
+                lang,
+                UPDATE_MANIFEST_SCHEMA,
+                UPDATE_CONTRACT_VERSION,
+                Some("nightly"),
+            ),
+        );
+        let home = fresh_home("switch-preview-missing-stable");
+        let exe = seed_exe(&home, &original);
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.4.0-preview.1",
+            Some(UpdateTrack::Nightly),
+        );
+        assert_eq!(
+            engine.check(UpdateTrack::Stable, UpdateMode::Notify, None),
+            CheckOutcome::NoRelease,
+            "a signed manifest without the requested channel must be an explicit no-release state"
+        );
+        assert_not_installed(&home, &exe, &original);
+        assert!(!engine.etag_path(UpdateTrack::Stable).exists());
+        let _ = fs::remove_dir_all(&home);
+
+        let home = fresh_home("switch-preview-missing-feed");
+        let exe = seed_exe(&home, &original);
+        let missing_feed = UpdateEngine {
+            home: home.clone(),
+            feed_url: String::new(),
+            feed_dev: None,
+            feed_stable: Some(feed.url("/missing/update-manifest.json")),
+            feed_nightly: None,
+            current_version: "0.4.0-preview.1".into(),
+            current_track: Some(UpdateTrack::Nightly),
+            public_key: public_key.clone(),
+            exe: exe.clone(),
+        };
+        assert_eq!(
+            missing_feed.check(UpdateTrack::Stable, UpdateMode::Notify, None),
+            CheckOutcome::NoRelease,
+            "an unpublished feed must be an explicit no-release state"
+        );
+        let _ = fs::remove_dir_all(&home);
 
         // A blacklisted target version stays blocked even for an explicit switch.
         publish_release(&feed, &pair, lang, "stable", "0.3.1", &stable_ui);
@@ -3850,5 +4160,91 @@ mod tests {
             "failed replace must not leave staged downloads: {leftovers:?}"
         );
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn cancelled_download_preserves_existing_ready_and_removes_partial_file() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let feed = MockFeed::start(|_| HashMap::new());
+        let original = b"stable-ui-0.3.0-original".to_vec();
+        let candidate_ui = b"stable-ui-0.3.2-candidate".to_vec();
+        publish_release(&feed, &pair, lang, "stable", "0.3.2", &candidate_ui);
+
+        let home = fresh_home("cancelled-download");
+        let exe = seed_exe(&home, &original);
+        let ready_zip = valid_package_bytes(b"ready-ui", b"ready-core", &[]);
+        let ready_sha = sha256_hex(&ready_zip);
+        stage_package_with_notes(&home, "0.3.1", lang, &ready_zip, &ready_sha, &[])
+            .expect("stage existing Ready package");
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.3.0",
+            Some(UpdateTrack::Stable),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_from_progress = Arc::clone(&cancel);
+        let outcome = engine.download_update_for_version_controlled(
+            UpdateTrack::Stable,
+            None,
+            "0.3.2",
+            &|progress| {
+                if let StageProgress::Downloading { downloaded, .. } = progress
+                    && downloaded > 0
+                {
+                    cancel_from_progress.store(true, Ordering::SeqCst);
+                }
+            },
+            &cancel,
+        );
+        match outcome {
+            CheckOutcome::Error(err) => {
+                assert!(
+                    err.detail.contains("cancelled"),
+                    "unexpected cancellation outcome: {}",
+                    err.detail
+                );
+            }
+            other => panic!("expected cancelled error, got {other:?}"),
+        }
+        assert_eq!(
+            load_staged_update(&home)
+                .expect("existing Ready must survive cancelled download")
+                .version,
+            "0.3.1"
+        );
+        let residues: Vec<String> = fs::read_dir(home.join("updater"))
+            .expect("updater dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".part") || name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            residues.is_empty(),
+            "cancelled download must not leave partial files: {residues:?}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn part_file_handle_removes_partial_payload_when_closed() {
+        let dir = fresh_home("part-file-drop");
+        let path = dir.join("package-cancelled.part");
+        {
+            let mut part = PartFile::create(&path).expect("create part handle");
+            part.write(b"partial-bytes").expect("write part");
+            part.flush().expect("flush part");
+            assert_eq!(part.len(), 13);
+            assert!(path.exists(), "part file exists while handle is open");
+        }
+        assert!(
+            !path.exists(),
+            "part file must disappear when its handle closes or the process exits"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

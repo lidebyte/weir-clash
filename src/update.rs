@@ -1,7 +1,8 @@
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Icon, IconName, WindowExt as _, h_flex, notification::Notification};
@@ -13,6 +14,7 @@ use weir_updater::{
 };
 
 use crate::app::WeirApp;
+use crate::prefs::{UpdateChannel, default_update_channel_for};
 use crate::theme::palette;
 
 #[derive(Clone, Debug)]
@@ -46,20 +48,82 @@ pub(crate) struct UpdateOutcomeView {
     pub channel_switch: bool,
 }
 
-/// Localized copy for an available release. Cross-channel switches are marked
-/// explicitly while same-channel copy stays unchanged.
+/// Release versions carrying a prerelease suffix (for example `-dev-53`) use
+/// Dev copy; plain `X.Y.Z` versions use Stable copy.
+pub(crate) fn release_channel_is_dev(version: &str) -> bool {
+    version.trim().trim_start_matches(['v', 'V']).contains('-')
+}
+
+pub(crate) fn update_notes_caption(version: &str) -> &'static str {
+    if release_channel_is_dev(version) {
+        weir_text!("开发版更新日志", "Dev release notes")
+    } else {
+        weir_text!("正式版更新日志", "Stable release notes")
+    }
+}
+
+/// Localized copy for one download progress line, channel-aware by version.
+pub(crate) fn update_downloading_status(version: &str, percent: Option<u64>) -> String {
+    let is_dev = release_channel_is_dev(version);
+    if let Some(percent) = percent {
+        if is_dev {
+            format!(
+                weir_text!(
+                    "正在下载开发版 v{} · {}%",
+                    "Downloading Dev build v{} · {}%"
+                ),
+                version,
+                percent.min(100)
+            )
+        } else {
+            format!(
+                weir_text!("正在下载正式版 v{} · {}%", "Downloading Stable v{} · {}%"),
+                version,
+                percent.min(100)
+            )
+        }
+    } else if is_dev {
+        format!(
+            weir_text!("正在下载开发版 v{}", "Downloading Dev build v{}"),
+            version
+        )
+    } else {
+        format!(
+            weir_text!("正在下载正式版 v{}", "Downloading Stable v{}"),
+            version
+        )
+    }
+}
+
+/// Localized copy for an available release. Cross-channel switches name the
+/// target channel explicitly while same-channel copy stays concise.
 pub(crate) fn update_available_status(version: &str, channel_switch: bool) -> String {
-    if channel_switch {
+    if release_channel_is_dev(version) {
+        if channel_switch {
+            format!(
+                weir_text!(
+                    "发现开发版 v{}（切换至开发版）",
+                    "Dev build v{} available (switch to Dev)"
+                ),
+                version
+            )
+        } else {
+            format!(
+                weir_text!("发现开发版 v{}", "Dev build v{} available"),
+                version
+            )
+        }
+    } else if channel_switch {
         format!(
             weir_text!(
-                "发现开发版 v{}（切换通道）",
-                "Dev build v{} available (channel switch)"
+                "发现正式版 v{}（切换至正式版）",
+                "Stable v{} available (switch to Stable)"
             ),
             version
         )
     } else {
         format!(
-            weir_text!("发现开发版 v{}", "Dev build v{} available"),
+            weir_text!("发现正式版 v{}", "Stable v{} available"),
             version
         )
     }
@@ -67,20 +131,42 @@ pub(crate) fn update_available_status(version: &str, channel_switch: bool) -> St
 
 /// Localized copy for a staged release that is ready to restart.
 pub(crate) fn update_ready_status(version: &str, channel_switch: bool) -> String {
-    if channel_switch {
+    if release_channel_is_dev(version) {
+        if channel_switch {
+            format!(
+                weir_text!(
+                    "开发版 v{} 已就绪（切换至开发版）",
+                    "Dev build v{} is ready (switch to Dev)"
+                ),
+                version
+            )
+        } else {
+            format!(
+                weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
+                version
+            )
+        }
+    } else if channel_switch {
         format!(
             weir_text!(
-                "开发版 v{} 已就绪（切换通道）",
-                "Dev build v{} is ready (channel switch)"
+                "正式版 v{} 已就绪（切换至正式版）",
+                "Stable v{} is ready (switch to Stable)"
             ),
             version
         )
     } else {
         format!(
-            weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
+            weir_text!("正式版 v{} 已就绪", "Stable v{} is ready"),
             version
         )
     }
+}
+
+pub(crate) fn update_no_release_status() -> &'static str {
+    weir_text!(
+        "当前通道暂无可用发布",
+        "No release available on this channel yet"
+    )
 }
 
 /// Maps every engine outcome to short localized copy and the matching capsule
@@ -95,6 +181,12 @@ pub(crate) fn update_outcome_view(outcome: &CheckOutcome) -> UpdateOutcomeView {
         },
         CheckOutcome::NotModified => UpdateOutcomeView {
             status: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
+            ready: None,
+            available: None,
+            channel_switch: false,
+        },
+        CheckOutcome::NoRelease => UpdateOutcomeView {
+            status: update_no_release_status().to_string(),
             ready: None,
             available: None,
             channel_switch: false,
@@ -237,6 +329,7 @@ fn record_update_outcome_trajectory(outcome: &CheckOutcome) {
     let detail = match outcome {
         CheckOutcome::Disabled => "check disabled".to_string(),
         CheckOutcome::NotModified => "check not_modified".to_string(),
+        CheckOutcome::NoRelease => "check no_release".to_string(),
         CheckOutcome::UpToDate { latest } => format!("check up_to_date latest={latest}"),
         CheckOutcome::Available { version, .. } => format!("check available version={version}"),
         CheckOutcome::Ready { version, .. } => format!("check ready version={version}"),
@@ -372,6 +465,18 @@ pub(crate) fn updater_event_channel(
     std::sync::mpsc::channel()
 }
 
+fn update_cancel_token() -> Arc<AtomicBool> {
+    static TOKEN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    TOKEN
+        .get_or_init(|| Arc::new(AtomicBool::new(false)))
+        .clone()
+}
+
+pub(crate) fn cancel_inflight_updates() {
+    update_cancel_token().store(true, Ordering::SeqCst);
+    weir_updater::arm_incomplete_part_deletions();
+}
+
 pub fn spawn_update_loop(
     home: PathBuf,
     exe: PathBuf,
@@ -379,6 +484,7 @@ pub fn spawn_update_loop(
 ) -> (Receiver<UpdaterEvent>, Sender<UpdaterEvent>) {
     let (tx, rx) = updater_event_channel(32);
     let thread_tx = tx.clone();
+    let cancel = update_cancel_token();
     std::thread::Builder::new()
         .name("weir-updater".into())
         .spawn(move || {
@@ -412,7 +518,7 @@ pub fn spawn_update_loop(
                 let mode = resolve_effective_mode(update_mode_override(), &prefs);
                 let track = resolve_effective_track(update_track_override(), &prefs);
                 let proxy_port = background_proxy_port(&home);
-                let outcome = engine.check(track, mode, proxy_port);
+                let outcome = engine.check_controlled(track, mode, proxy_port, &cancel);
                 record_update_outcome_trajectory(&outcome);
                 let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 match outcome {
@@ -426,6 +532,13 @@ pub fn spawn_update_loop(
                     CheckOutcome::NotModified => {
                         let _ = thread_tx.send(UpdaterEvent::Status {
                             line: weir_text!("已是最新 · 304", "Up to date · 304").to_string(),
+                            last_check: now,
+                            clear_offers: true,
+                        });
+                    }
+                    CheckOutcome::NoRelease => {
+                        let _ = thread_tx.send(UpdaterEvent::Status {
+                            line: update_no_release_status().to_string(),
                             last_check: now,
                             clear_offers: true,
                         });
@@ -482,9 +595,11 @@ pub fn spawn_update_download(
     exe: PathBuf,
     current_version: &'static str,
     version: String,
+    track: UpdateTrack,
     proxy_port: Option<u16>,
     tx: Sender<UpdaterEvent>,
 ) {
+    let cancel = update_cancel_token();
     let _ = std::thread::Builder::new()
         .name("weir-update-download".into())
         .spawn(move || {
@@ -543,11 +658,12 @@ pub fn spawn_update_download(
                     let _ = progress_tx.send(UpdaterEvent::Verifying(event_version.clone()));
                 }
             };
-            let outcome = engine.download_update_for_version(
-                UpdateTrack::Dev,
+            let outcome = engine.download_update_for_version_controlled(
+                track,
                 proxy_port,
                 &version,
                 &progress,
+                &cancel,
             );
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             match outcome {
@@ -617,6 +733,8 @@ pub fn spawn_update_download(
 
 struct SavedUpdatePrefs {
     update_mode: String,
+    update_channel: String,
+    update_channel_explicit: bool,
 }
 
 fn read_prefs(home: &std::path::Path) -> SavedUpdatePrefs {
@@ -629,7 +747,43 @@ fn read_prefs(home: &std::path::Path) -> SavedUpdatePrefs {
         .and_then(Value::as_str)
         .unwrap_or("notify")
         .to_string();
-    SavedUpdatePrefs { update_mode }
+    let explicit = value
+        .as_ref()
+        .and_then(|v| v.get("update_channel_explicit"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw_channel = value
+        .as_ref()
+        .and_then(|v| v.get("update_channel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_ascii_lowercase);
+    let raw_track = value
+        .as_ref()
+        .and_then(|v| v.get("update_track"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(str::to_ascii_lowercase);
+    let default_channel = default_update_channel_for(weir_contract::build_info::BUILD_CHANNEL);
+    let update_channel = match raw_channel.as_deref() {
+        Some("stable") => "stable",
+        Some("dev") => "dev",
+        Some("preview") | Some("nightly") => "dev",
+        _ => match raw_track.as_deref() {
+            Some("preview") | Some("nightly") => "dev",
+            Some("stable") => "stable",
+            Some("dev") => "dev",
+            _ => default_channel,
+        },
+    }
+    .to_string();
+    SavedUpdatePrefs {
+        update_mode,
+        update_channel,
+        update_channel_explicit: explicit,
+    }
 }
 
 fn resolve_effective_mode(
@@ -641,14 +795,29 @@ fn resolve_effective_mode(
 
 fn resolve_effective_track(
     override_track: Option<UpdateTrack>,
-    _prefs: &SavedUpdatePrefs,
+    prefs: &SavedUpdatePrefs,
 ) -> UpdateTrack {
-    override_track.unwrap_or(UpdateTrack::Dev)
+    override_track.unwrap_or_else(|| {
+        if prefs.update_channel_explicit {
+            UpdateChannel::parse(&prefs.update_channel).as_track()
+        } else {
+            current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL)
+        }
+    })
 }
 
-/// Every shipped build follows the single rolling Dev track.
-fn current_track_for_build_channel(_build_channel: &str) -> UpdateTrack {
-    UpdateTrack::Dev
+pub(crate) fn resolved_update_track(home: &Path) -> UpdateTrack {
+    resolve_effective_track(update_track_override(), &read_prefs(home))
+}
+
+/// Maps the compiled build channel to the updater track: Stable builds follow
+/// Stable, while Dev/preview builds follow Dev.
+fn current_track_for_build_channel(build_channel: &str) -> UpdateTrack {
+    if build_channel.trim().eq_ignore_ascii_case("stable") {
+        UpdateTrack::Stable
+    } else {
+        UpdateTrack::Dev
+    }
 }
 
 fn valid_port(value: u64) -> Option<u16> {
@@ -1071,7 +1240,8 @@ mod tests {
         SavedUpdatePrefs, UpdaterEvent, apply_outcome_view_to_slots,
         current_track_for_build_channel, mock_update_outcome_view, read_prefs,
         resolve_effective_mode, resolve_effective_track, secs_from_override,
-        update_available_status, update_outcome_view, update_ready_status, updater_event_channel,
+        update_available_status, update_downloading_status, update_notes_caption,
+        update_outcome_view, update_ready_status, updater_event_channel,
     };
     use weir_contract::weir_text;
     use weir_updater::{CheckError, CheckErrorKind, CheckOutcome, UpdateMode, UpdateTrack};
@@ -1148,6 +1318,16 @@ mod tests {
         assert!(ready.available.is_none());
         assert!(!ready.channel_switch);
 
+        let no_release = update_outcome_view(&CheckOutcome::NoRelease);
+        assert_eq!(
+            no_release.status,
+            weir_text!(
+                "当前通道暂无可用发布",
+                "No release available on this channel yet"
+            )
+        );
+        assert!(no_release.ready.is_none() && no_release.available.is_none());
+
         let failed = update_outcome_view(&CheckOutcome::Error(CheckError::new(
             CheckErrorKind::SignatureRejected,
             "http://secret.example/x",
@@ -1220,83 +1400,177 @@ mod tests {
 
     #[test]
     fn channel_switch_outcomes_are_marked_in_ui_copy() {
+        let same_stable_available = update_outcome_view(&CheckOutcome::Available {
+            version: "0.3.5".into(),
+            channel_switch: false,
+        });
+        assert_eq!(
+            same_stable_available.status,
+            format!(
+                weir_text!("发现正式版 v{}", "Stable v{} available"),
+                "0.3.5"
+            )
+        );
+        let switched_stable_available = update_outcome_view(&CheckOutcome::Available {
+            version: "0.3.5".into(),
+            channel_switch: true,
+        });
+        assert_eq!(
+            switched_stable_available.status,
+            format!(
+                weir_text!(
+                    "发现正式版 v{}（切换至正式版）",
+                    "Stable v{} available (switch to Stable)"
+                ),
+                "0.3.5"
+            )
+        );
+
         let same_available = update_outcome_view(&CheckOutcome::Available {
-            version: "0.3.1".into(),
+            version: "0.3.5-dev-53".into(),
             channel_switch: false,
         });
         assert_eq!(
             same_available.status,
             format!(
                 weir_text!("发现开发版 v{}", "Dev build v{} available"),
-                "0.3.1"
+                "0.3.5-dev-53"
             )
         );
         assert!(!same_available.channel_switch);
-        assert_eq!(same_available.available.as_deref(), Some("0.3.1"));
+        assert_eq!(same_available.available.as_deref(), Some("0.3.5-dev-53"));
         assert!(same_available.ready.is_none());
 
         let switched_available = update_outcome_view(&CheckOutcome::Available {
-            version: "0.3.1".into(),
+            version: "0.3.5-dev-53".into(),
             channel_switch: true,
         });
         assert_eq!(
             switched_available.status,
             format!(
                 weir_text!(
-                    "发现开发版 v{}（切换通道）",
-                    "Dev build v{} available (channel switch)"
+                    "发现开发版 v{}（切换至开发版）",
+                    "Dev build v{} available (switch to Dev)"
                 ),
-                "0.3.1"
+                "0.3.5-dev-53"
             )
         );
-        assert!(switched_available.status.contains("0.3.1"));
+        assert!(switched_available.status.contains("0.3.5-dev-53"));
         assert!(switched_available.channel_switch);
-        assert_eq!(switched_available.available.as_deref(), Some("0.3.1"));
+        assert_eq!(
+            switched_available.available.as_deref(),
+            Some("0.3.5-dev-53")
+        );
         assert!(switched_available.ready.is_none());
         assert_eq!(
-            update_available_status("0.3.1", false),
+            update_available_status("0.3.5-dev-53", false),
             same_available.status
         );
         assert_eq!(
-            update_available_status("0.3.1", true),
+            update_available_status("0.3.5-dev-53", true),
             switched_available.status
         );
 
+        let same_stable_ready = update_outcome_view(&CheckOutcome::Ready {
+            version: "0.3.5".into(),
+            channel_switch: false,
+        });
+        assert_eq!(
+            same_stable_ready.status,
+            format!(
+                weir_text!("正式版 v{} 已就绪", "Stable v{} is ready"),
+                "0.3.5"
+            )
+        );
+        let switched_stable_ready = update_outcome_view(&CheckOutcome::Ready {
+            version: "0.3.5".into(),
+            channel_switch: true,
+        });
+        assert_eq!(
+            switched_stable_ready.status,
+            format!(
+                weir_text!(
+                    "正式版 v{} 已就绪（切换至正式版）",
+                    "Stable v{} is ready (switch to Stable)"
+                ),
+                "0.3.5"
+            )
+        );
+
         let same_ready = update_outcome_view(&CheckOutcome::Ready {
-            version: "0.3.1".into(),
+            version: "0.3.5-dev-53".into(),
             channel_switch: false,
         });
         assert_eq!(
             same_ready.status,
             format!(
                 weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
-                "0.3.1"
+                "0.3.5-dev-53"
             )
         );
         assert!(!same_ready.channel_switch);
-        assert_eq!(same_ready.ready.as_deref(), Some("0.3.1"));
+        assert_eq!(same_ready.ready.as_deref(), Some("0.3.5-dev-53"));
         assert!(same_ready.available.is_none());
 
         let switched_ready = update_outcome_view(&CheckOutcome::Ready {
-            version: "0.3.1".into(),
+            version: "0.3.5-dev-53".into(),
             channel_switch: true,
         });
         assert_eq!(
             switched_ready.status,
             format!(
                 weir_text!(
-                    "开发版 v{} 已就绪（切换通道）",
-                    "Dev build v{} is ready (channel switch)"
+                    "开发版 v{} 已就绪（切换至开发版）",
+                    "Dev build v{} is ready (switch to Dev)"
                 ),
-                "0.3.1"
+                "0.3.5-dev-53"
             )
         );
-        assert!(switched_ready.status.contains("0.3.1"));
+        assert!(switched_ready.status.contains("0.3.5-dev-53"));
         assert!(switched_ready.channel_switch);
-        assert_eq!(switched_ready.ready.as_deref(), Some("0.3.1"));
+        assert_eq!(switched_ready.ready.as_deref(), Some("0.3.5-dev-53"));
         assert!(switched_ready.available.is_none());
-        assert_eq!(update_ready_status("0.3.1", false), same_ready.status);
-        assert_eq!(update_ready_status("0.3.1", true), switched_ready.status);
+        assert_eq!(
+            update_ready_status("0.3.5-dev-53", false),
+            same_ready.status
+        );
+        assert_eq!(
+            update_ready_status("0.3.5-dev-53", true),
+            switched_ready.status
+        );
+
+        assert_eq!(
+            update_downloading_status("0.3.5", Some(48)),
+            format!(
+                weir_text!("正在下载正式版 v{} · {}%", "Downloading Stable v{} · {}%"),
+                "0.3.5", 48
+            )
+        );
+        assert_eq!(
+            update_downloading_status("0.3.5-dev-53", Some(48)),
+            format!(
+                weir_text!(
+                    "正在下载开发版 v{} · {}%",
+                    "Downloading Dev build v{} · {}%"
+                ),
+                "0.3.5-dev-53", 48
+            )
+        );
+        assert_eq!(
+            update_downloading_status("0.3.5", None),
+            format!(
+                weir_text!("正在下载正式版 v{}", "Downloading Stable v{}"),
+                "0.3.5"
+            )
+        );
+        assert_eq!(
+            update_notes_caption("0.3.5"),
+            weir_text!("正式版更新日志", "Stable release notes")
+        );
+        assert_eq!(
+            update_notes_caption("0.3.5-dev-53"),
+            weir_text!("开发版更新日志", "Dev release notes")
+        );
 
         for outcome in [
             CheckOutcome::Disabled,
@@ -1360,26 +1634,49 @@ mod tests {
     }
 
     #[test]
-    fn every_build_channel_resolves_to_the_single_dev_track() {
-        for channel in ["preview", " Preview ", "stable", "dev", ""] {
+    fn build_channel_and_explicit_prefs_resolve_to_matching_tracks() {
+        for (channel, expected) in [
+            ("stable", UpdateTrack::Stable),
+            (" STABLE ", UpdateTrack::Stable),
+            ("dev", UpdateTrack::Dev),
+            ("preview", UpdateTrack::Dev),
+            ("", UpdateTrack::Dev),
+        ] {
             assert_eq!(
                 current_track_for_build_channel(channel),
-                UpdateTrack::Dev,
-                "channel {channel:?} must use the rolling Dev track"
+                expected,
+                "build channel {channel:?} must resolve to {expected:?}"
             );
         }
-        let prefs = SavedUpdatePrefs {
+        let stable = SavedUpdatePrefs {
             update_mode: "notify".into(),
+            update_channel: "stable".into(),
+            update_channel_explicit: true,
         };
-        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Dev);
+        let dev = SavedUpdatePrefs {
+            update_mode: "notify".into(),
+            update_channel: "dev".into(),
+            update_channel_explicit: true,
+        };
+        assert_eq!(resolve_effective_track(None, &stable), UpdateTrack::Stable);
+        assert_eq!(resolve_effective_track(None, &dev), UpdateTrack::Dev);
         assert_eq!(
-            resolve_effective_track(Some(UpdateTrack::Dev), &prefs),
+            resolve_effective_track(Some(UpdateTrack::Dev), &stable),
             UpdateTrack::Dev
+        );
+        let auto = SavedUpdatePrefs {
+            update_mode: "notify".into(),
+            update_channel: "stable".into(),
+            update_channel_explicit: false,
+        };
+        assert_eq!(
+            resolve_effective_track(None, &auto),
+            current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL)
         );
     }
 
     #[test]
-    fn read_prefs_defaults_to_notify_and_ignores_retired_channels() {
+    fn read_prefs_reads_channel_and_explicit_marker() {
         let dir = std::env::temp_dir().join(format!(
             "weir-update-prefs-test-{}-{}",
             std::process::id(),
@@ -1391,6 +1688,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let prefs = read_prefs(&dir);
         assert_eq!(prefs.update_mode, "notify");
+        assert_eq!(
+            prefs.update_channel,
+            crate::prefs::default_update_channel_for(weir_contract::build_info::BUILD_CHANNEL)
+        );
+        assert!(!prefs.update_channel_explicit);
 
         std::fs::write(
             dir.join("settings.json"),
@@ -1399,11 +1701,19 @@ mod tests {
         .unwrap();
         let prefs = read_prefs(&dir);
         assert_eq!(prefs.update_mode, "auto");
-        assert_eq!(
-            resolve_effective_track(None, &prefs),
-            UpdateTrack::Dev,
-            "retired channel fields never select a separate track"
-        );
+        assert_eq!(prefs.update_channel, "stable");
+        assert!(prefs.update_channel_explicit);
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Stable);
+
+        std::fs::write(
+            dir.join("settings.json"),
+            br#"{"update_mode":"auto","update_channel":"preview","update_track":"nightly","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        let prefs = read_prefs(&dir);
+        assert_eq!(prefs.update_channel, "dev");
+        assert!(prefs.update_channel_explicit);
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Dev);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1411,9 +1721,11 @@ mod tests {
     fn env_overrides_are_optional_and_release_path_uses_persisted_mode() {
         let prefs = SavedUpdatePrefs {
             update_mode: "off".into(),
+            update_channel: "stable".into(),
+            update_channel_explicit: true,
         };
         assert_eq!(resolve_effective_mode(None, &prefs), UpdateMode::Off);
-        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Dev);
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Stable);
         assert_eq!(
             resolve_effective_mode(Some(UpdateMode::Notify), &prefs),
             UpdateMode::Notify
@@ -1421,6 +1733,31 @@ mod tests {
         assert_eq!(
             resolve_effective_track(Some(UpdateTrack::Dev), &prefs),
             UpdateTrack::Dev
+        );
+    }
+
+    #[test]
+    fn spawn_update_download_uses_the_selected_track() {
+        let source = include_str!("update.rs");
+        let start = source
+            .find("pub fn spawn_update_download(")
+            .expect("spawn_update_download definition");
+        let end = source[start..]
+            .find("struct SavedUpdatePrefs")
+            .map(|offset| start + offset)
+            .expect("download function boundary");
+        let section = &source[start..end];
+        assert!(
+            section.contains("download_update_for_version_controlled(\n                track,"),
+            "download path must pass the selected track argument"
+        );
+        assert!(
+            !section.contains("UpdateTrack::Dev"),
+            "download path must not hardcode the Dev track"
+        );
+        assert!(
+            source.contains("pub(crate) fn resolved_update_track("),
+            "shared resolver must map prefs/build channel to the updater track"
         );
     }
 

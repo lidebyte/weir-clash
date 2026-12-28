@@ -52,6 +52,7 @@ fn main() {
         match outcome {
             CheckOutcome::Disabled => println!("check {}: DISABLED", ix + 1),
             CheckOutcome::NotModified => println!("check {}: NOT_MODIFIED_304", ix + 1),
+            CheckOutcome::NoRelease => println!("check {}: NO_RELEASE", ix + 1),
             CheckOutcome::UpToDate { latest } => {
                 println!("check {}: UP_TO_DATE latest={latest}", ix + 1)
             }

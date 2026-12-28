@@ -483,20 +483,17 @@ pub fn stage_package_with_notes(
     let root = staging_root(home);
     fs::create_dir_all(&root).map_err(|err| format!("cannot create staging root: {err}"))?;
     let version_dir = root.join(version);
-    if version_dir.exists() {
-        remove_dir_safe(&version_dir)?;
+    let token = new_nonce();
+    let temp_dir = root.join(format!(".tmp-{version}-{token}"));
+    let backup_dir = root.join(format!(".bak-{version}-{token}"));
+    if temp_dir.exists() {
+        remove_dir_safe(&temp_dir)?;
     }
+    fs::create_dir_all(&temp_dir).map_err(|err| format!("cannot create staging folder: {err}"))?;
     let pointer = staged_manifest_path(home);
-    if let Ok(previous) = read_staged_manifest(home)
-        && previous.version == version
-    {
-        let _ = fs::remove_file(&pointer);
-    }
-    fs::create_dir_all(&version_dir)
-        .map_err(|err| format!("cannot create staging folder: {err}"))?;
     let result = (|| -> Result<StagedPackage, String> {
-        write_sync_file(&version_dir.join(PACKAGE_ZIP_NAME), package_bytes)?;
-        let payload = version_dir.join(PAYLOAD_DIR_NAME);
+        write_sync_file(&temp_dir.join(PACKAGE_ZIP_NAME), package_bytes)?;
+        let payload = temp_dir.join(PAYLOAD_DIR_NAME);
         let mut files = extract_package_zip(package_bytes, &payload)?;
         files.sort_by(|left, right| left.path.cmp(&right.path));
         let staged = StagedPackage {
@@ -510,12 +507,34 @@ pub fn stage_package_with_notes(
         };
         let bytes = serde_json::to_vec_pretty(&staged)
             .map_err(|err| format!("cannot serialize staged manifest: {err}"))?;
-        weir_contract::write_bytes_atomic(&pointer, bytes.as_slice())
-            .map_err(|err| format!("cannot persist staged manifest: {err}"))?;
+        if version_dir.exists() {
+            if backup_dir.exists() {
+                remove_dir_safe(&backup_dir)?;
+            }
+            fs::rename(&version_dir, &backup_dir).map_err(|err| {
+                format!("cannot preserve existing staging folder before promotion: {err}")
+            })?;
+        }
+        if let Err(err) = fs::rename(&temp_dir, &version_dir) {
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &version_dir);
+            }
+            return Err(format!("cannot publish staging folder: {err}"));
+        }
+        if let Err(err) = weir_contract::write_bytes_atomic(&pointer, bytes.as_slice()) {
+            let _ = remove_dir_safe(&version_dir);
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &version_dir);
+            }
+            return Err(format!("cannot persist staged manifest: {err}"));
+        }
+        if backup_dir.exists() {
+            let _ = remove_dir_safe(&backup_dir);
+        }
         Ok(staged)
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(&version_dir);
+        let _ = remove_dir_safe(&temp_dir);
     } else {
         cleanup_other_staging(home, version);
     }
@@ -557,6 +576,39 @@ pub fn clear_staged_update(home: &Path) {
         let name = entry.file_name().to_string_lossy().to_string();
         if let Ok(dir) = stage_dir_for(home, &name) {
             let _ = remove_dir_safe(&dir);
+        }
+    }
+}
+
+/// Removes half-downloaded `.part` files and staging directories that are not
+/// referenced by the currently valid `staged.json` pointer. Existing Ready
+/// packages stay untouched.
+pub fn cleanup_incomplete_updates(home: &Path) {
+    let valid_version = load_staged_update(home).ok().map(|staged| staged.version);
+    if let Ok(entries) = fs::read_dir(staging_root(home)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if valid_version.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = remove_dir_safe(&path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(updater_root(home)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let partial = name.ends_with(".part")
+                || name.ends_with(".download")
+                || name.ends_with(".tmp")
+                || name.starts_with(".tmp");
+            if partial {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }

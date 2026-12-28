@@ -12,7 +12,7 @@ use weir_contract::weir_text;
 use weir_updater::{
     CheckErrorKind, ReleaseNoteSection, RollbackCandidate, acknowledge_whats_new,
     find_valid_rollback_snapshot, load_pending_release, load_skipped_version, load_whats_new,
-    set_skipped_version, trigger_manual_rollback, version_is_newer,
+    set_skipped_version, trigger_manual_rollback, version_differs, version_is_newer,
 };
 
 use crate::app::WeirApp;
@@ -41,6 +41,94 @@ pub(crate) const UPDATE_CARD_CAPSULE_CLEARANCE: f32 =
     BOTTOM_CAPSULE_HEIGHT + BOTTOM_CAPSULE_CARD_GAP;
 const UPDATE_CARD_FLOW_HEIGHT: f32 = 0.;
 const BOTTOM_CAPSULE_FLOW_HEIGHT: f32 = 0.;
+
+const BUNDLED_RELEASE_NOTES_MD: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/release-notes/RELEASE_NOTES_v",
+    env!("CARGO_PKG_VERSION"),
+    ".md"
+));
+
+fn localized_note_title(raw: &str, lang: &str) -> String {
+    let parts: Vec<_> = raw.split(" / ").collect();
+    if parts.len() >= 2 {
+        if lang == "zh" {
+            parts[1].trim().to_string()
+        } else {
+            parts[0].trim().to_string()
+        }
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn parse_bundled_release_notes(markdown: &str, lang: &str) -> Vec<ReleaseNoteSection> {
+    let mut sections = Vec::new();
+    let mut current_title: Option<String> = None;
+    let mut current_items: Vec<String> = Vec::new();
+    let mut current_lang: Option<&str> = None;
+
+    let push_section = |sections: &mut Vec<ReleaseNoteSection>,
+                        title: &mut Option<String>,
+                        items: &mut Vec<String>| {
+        if let Some(title) = title.take()
+            && !items.is_empty()
+        {
+            sections.push(ReleaseNoteSection {
+                title,
+                items: std::mem::take(items),
+            });
+        }
+        items.clear();
+    };
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if let Some(raw_title) = line.strip_prefix("## ") {
+            push_section(&mut sections, &mut current_title, &mut current_items);
+            current_title = Some(localized_note_title(raw_title, lang));
+            current_lang = None;
+            continue;
+        }
+        if current_title.is_none() || line.is_empty() {
+            continue;
+        }
+        if line.starts_with("**") {
+            let marker = line
+                .trim_matches('*')
+                .trim_end_matches(':')
+                .trim()
+                .to_ascii_lowercase();
+            if marker == "english" {
+                current_lang = Some("en");
+                continue;
+            }
+            if line.contains("\u{4e2d}\u{6587}") || marker == "chinese" {
+                current_lang = Some("zh");
+                continue;
+            }
+        }
+        if let Some(raw_item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            let item = raw_item.trim().replace("**", "").replace('`', "");
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if current_lang.is_none() || current_lang == Some(lang) {
+                current_items.push(item.to_string());
+            }
+        }
+    }
+    push_section(&mut sections, &mut current_title, &mut current_items);
+    sections
+}
+
+fn bundled_current_release_notes() -> Vec<ReleaseNoteSection> {
+    parse_bundled_release_notes(
+        BUNDLED_RELEASE_NOTES_MD,
+        weir_contract::build_info::LANG_CODE,
+    )
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -455,6 +543,13 @@ fn pending_notes(home: &Path, version: &str) -> Vec<ReleaseNoteSection> {
         .unwrap_or_default()
 }
 
+fn cached_release_is_relevant(candidate: &str, current: &str) -> bool {
+    version_is_newer(candidate, current)
+        || (version_differs(candidate, current)
+            && crate::update::release_channel_is_dev(candidate)
+                != crate::update::release_channel_is_dev(current))
+}
+
 impl UpdateUiState {
     pub(crate) fn load(
         home: &Path,
@@ -476,6 +571,9 @@ impl UpdateUiState {
         {
             state.current_notes = record.release_notes.clone();
         }
+        if state.current_notes.is_empty() {
+            state.current_notes = bundled_current_release_notes();
+        }
         state.rollback = find_valid_rollback_snapshot(home, current_version);
         if let Some(record) = record
             && record.pending_show
@@ -490,7 +588,7 @@ impl UpdateUiState {
         }
         if (simulate_available || allow_cached_available)
             && let Ok(staged) = weir_updater::load_staged_update(home)
-            && version_is_newer(&staged.version, current_version)
+            && cached_release_is_relevant(&staged.version, current_version)
             && load_skipped_version(home).as_deref() != Some(staged.version.as_str())
         {
             let cached = pending_notes(home, &staged.version);
@@ -507,7 +605,7 @@ impl UpdateUiState {
         }
         if (simulate_available || allow_cached_available)
             && let Some(pending) = load_pending_release(home)
-            && version_is_newer(&pending.version, current_version)
+            && cached_release_is_relevant(&pending.version, current_version)
             && load_skipped_version(home).as_deref() != Some(pending.version.as_str())
         {
             state.card = UpdateCardState::Available {
@@ -972,24 +1070,15 @@ pub(crate) fn download_status_line(
         return weir_text!("正在校验签名...", "Verifying signature...").to_string();
     }
     if let Some(percent) = downloaded.saturating_mul(100).checked_div(total) {
-        let percent = percent.min(100);
-        format!(
-            weir_text!(
-                "正在下载开发版 v{} · {}%",
-                "Downloading dev build v{} · {}%"
-            ),
-            version, percent
-        )
-    } else if downloaded == 0 && total == 0 {
+        return crate::update::update_downloading_status(version, Some(percent.min(100)));
+    }
+    if downloaded == 0 && total == 0 {
         format!(
             weir_text!("正在准备下载 v{}", "Preparing download v{}"),
             version
         )
     } else {
-        format!(
-            weir_text!("正在下载开发版 v{}", "Downloading dev build v{}"),
-            version
-        )
+        crate::update::update_downloading_status(version, None)
     }
 }
 
@@ -1109,11 +1198,13 @@ impl WeirApp {
             live.map(|(_, port)| port),
             &home,
         );
+        let track = crate::update::resolved_update_track(&home);
         crate::update::spawn_update_download(
             home,
             exe,
             weir_contract::build_info::DISPLAY_VERSION,
             version,
+            track,
             proxy_port,
             self.updater_tx.clone(),
         );
@@ -1206,9 +1297,8 @@ impl WeirApp {
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(p.muted)
-                                                        .child(weir_text!(
-                                                            "开发版更新日志",
-                                                            "Dev release notes"
+                                                        .child(crate::update::update_notes_caption(
+                                                            &modal.version,
                                                         )),
                                                 ),
                                         ),
@@ -1739,10 +1829,7 @@ impl WeirApp {
             ),
             UpdateCardState::Available { version, .. } => (
                 IconName::Bell,
-                format!(
-                    weir_text!("发现开发版 v{}", "Dev build v{} available"),
-                    version
-                ),
+                crate::update::update_available_status(version, false),
                 Some((
                     "compact-update-available",
                     weir_text!("查看更新", "View update"),
@@ -1773,10 +1860,7 @@ impl WeirApp {
             ),
             UpdateCardState::Ready { version, .. } => (
                 IconName::Check,
-                format!(
-                    weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
-                    version
-                ),
+                crate::update::update_ready_status(version, false),
                 Some((
                     "compact-update-ready",
                     weir_text!("查看更新", "View update"),
@@ -1975,10 +2059,7 @@ impl WeirApp {
                                     .line_height(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.fg)
-                                    .child(format!(
-                                        weir_text!("发现开发版 v{}", "Dev build v{} available"),
-                                        version
-                                    )),
+                                    .child(crate::update::update_available_status(version, false)),
                             ),
                     )
                     .child(
@@ -2198,10 +2279,7 @@ impl WeirApp {
                                     .line_height(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.fg)
-                                    .child(format!(
-                                        weir_text!("开发版 v{} 已就绪", "Dev build v{} is ready"),
-                                        version
-                                    )),
+                                    .child(crate::update::update_ready_status(version, false)),
                             ),
                     )
                     .child(
@@ -2488,7 +2566,7 @@ mod tests {
             format!(
                 weir_text!(
                     "正在下载开发版 v{} · {}%",
-                    "Downloading dev build v{} · {}%"
+                    "Downloading Dev build v{} · {}%"
                 ),
                 "0.3.3-dev-2", 48
             )
@@ -2514,6 +2592,38 @@ mod tests {
         assert!(!state.card_is_visible());
         state.close_modal();
         assert!(state.modal.is_none());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn bundled_current_notes_are_available_without_whats_new_record() {
+        let home = temp_home("bundled-notes");
+        let state = UpdateUiState::load(
+            &home,
+            weir_contract::build_info::BASE_VERSION,
+            false,
+            false,
+            true,
+        );
+        assert!(
+            !state.current_notes.is_empty(),
+            "installed build must expose bundled current release notes"
+        );
+        assert!(
+            state
+                .current_notes
+                .iter()
+                .all(|section| !section.title.is_empty() && !section.items.is_empty()),
+            "bundled notes must contain localized sections with bullet items"
+        );
+        let mut state = state;
+        assert!(state.open_installed_modal());
+        assert!(
+            state
+                .modal
+                .as_ref()
+                .is_some_and(|modal| modal.kind == UpdateModalKind::Installed)
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -2725,6 +2835,46 @@ mod tests {
             false,
             740.
         ));
+    }
+
+    #[test]
+    fn cached_cross_channel_release_survives_restart_in_both_directions() {
+        use weir_updater::version_differs;
+        assert!(version_differs("0.3.5", "0.3.5-dev-53"));
+        assert!(version_differs("0.3.5-dev-53", "0.3.5"));
+        for (cached, current) in [("0.3.5", "0.3.5-dev-53"), ("0.3.5-dev-53", "0.3.5")] {
+            let home = temp_home("cross-channel-cache");
+            weir_updater::save_pending_release(&home, cached, "zh", "notes", &notes())
+                .expect("cache pending cross-channel release");
+            let restored = UpdateUiState::load(&home, current, false, false, true);
+            assert!(
+                matches!(
+                    restored.card,
+                    UpdateCardState::Available { ref version, .. } if version == cached
+                ),
+                "cached {cached} must stay visible while running {current}"
+            );
+            let _ = fs::remove_dir_all(&home);
+        }
+        let source = include_str!("update_ui.rs");
+        let staged_branch = source
+            .split("let Ok(staged) = weir_updater::load_staged_update(home)")
+            .nth(1)
+            .and_then(|tail| tail.split("return state;").next())
+            .expect("staged cache branch");
+        let pending_branch = source
+            .split("let Some(pending) = load_pending_release(home)")
+            .nth(1)
+            .and_then(|tail| tail.split("state.offer").next())
+            .expect("pending cache branch");
+        assert!(
+            staged_branch.contains("cached_release_is_relevant("),
+            "staged cache must use the cross-channel relevance helper"
+        );
+        assert!(
+            pending_branch.contains("cached_release_is_relevant("),
+            "pending cache must use the cross-channel relevance helper"
+        );
     }
 
     #[test]

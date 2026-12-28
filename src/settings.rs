@@ -15,6 +15,7 @@ use weir_contract::{AgentControl, weir_text};
 
 use crate::app::{WeirApp, is_compact};
 use crate::motion_polish::polished_segmented_control;
+use crate::prefs::UpdateChannel;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{caps_label, flat_card, sans_title, status_dot};
 
@@ -377,7 +378,7 @@ impl WeirApp {
         };
         setting_row(
             weir_text!("自动更新", "Auto update"),
-            update_mode_caption().to_string(),
+            update_mode_caption(self.settings.update_channel).to_string(),
             p,
             compact,
             polished_segmented_control(
@@ -813,8 +814,11 @@ impl WeirApp {
     }
 }
 
-fn update_mode_caption() -> &'static str {
-    weir_text!("Dev 开发版滚动更新", "Dev rolling channel")
+pub(crate) fn update_mode_caption(channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => weir_text!("正式版更新", "Stable updates"),
+        UpdateChannel::Dev => weir_text!("开发版滚动更新", "Dev rolling updates"),
+    }
 }
 
 /// Single source of truth for the TUN service status line shared by the main
@@ -850,10 +854,17 @@ pub(crate) fn tun_state_copy(
 
 /// Keeps the update-channel subtitle short once a result exists so it never
 /// crowds the segmented control on the right.
-pub(crate) fn update_channel_subtitle(status: &str) -> String {
+pub(crate) fn update_channel_subtitle(status: &str, channel: UpdateChannel) -> String {
     let status = status.trim();
     if status.is_empty() {
-        return weir_text!("Dev 开发版滚动更新 · 强制验签", "Dev rolling · signed").to_string();
+        return match channel {
+            UpdateChannel::Stable => {
+                weir_text!("正式版更新 · 强制验签", "Stable updates · signed").to_string()
+            }
+            UpdateChannel::Dev => {
+                weir_text!("开发版滚动更新 · 强制验签", "Dev rolling · signed").to_string()
+            }
+        };
     }
     let up_to_date_prefix = weir_text!("已是最新 · ", "Up to date · ");
     if status.starts_with(up_to_date_prefix) {
@@ -968,7 +979,7 @@ fn switch_row(
 }
 
 fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp>) -> AnyElement {
-    let update_subtitle = update_channel_subtitle(&app.update_status);
+    let update_subtitle = update_channel_subtitle(&app.update_status, app.settings.update_channel);
     let update_checking = app.update_checking;
     let update_check_label = if update_checking {
         weir_text!("检查中…", "Checking…")
@@ -976,6 +987,24 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
         weir_text!("检查更新", "Check now")
     };
     let weak_check_button = weak_check.clone();
+    let weak_channel = weak_check.clone();
+    let channel_control = polished_segmented_control(
+        "advanced-update-channel",
+        vec![
+            (weir_text!("稳定版", "Stable"), UpdateChannel::Stable),
+            (weir_text!("开发版", "Dev"), UpdateChannel::Dev),
+        ],
+        app.settings.update_channel,
+        match app.settings.update_channel {
+            UpdateChannel::Stable => 0,
+            UpdateChannel::Dev => 1,
+        },
+        app.reduce_motion_enabled(),
+        p,
+        move |channel, _window, cx| {
+            let _ = weak_channel.update(cx, |app, cx| app.set_update_channel(channel, cx));
+        },
+    );
     let row = h_flex()
         .w_full()
         .items_center()
@@ -1002,10 +1031,11 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
                 ),
         )
         .child(
-            v_flex()
+            h_flex()
                 .flex_shrink_0()
-                .items_end()
-                .gap(px(5.))
+                .items_center()
+                .gap(px(6.))
+                .child(channel_control)
                 .child(
                     Button::new("advanced-check-updates")
                         .small()
@@ -1020,12 +1050,6 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
                                 app.check_updates_now(window, cx);
                             });
                         }),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(p.muted)
-                        .child(weir_text!("Dev 开发版", "Dev build")),
                 ),
         )
         .into_any_element();
@@ -1045,17 +1069,12 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
                 ),
                 entry.version
             ),
-            crate::update_ui::UpdateDrawerStage::Downloading => format!(
-                weir_text!("正在下载开发版 v{}", "Downloading dev build v{}"),
-                entry.version
-            ),
-            crate::update_ui::UpdateDrawerStage::Ready => format!(
-                weir_text!(
-                    "开发版 v{} 已就绪 · 可重启更新",
-                    "Dev build v{} ready · restart to update"
-                ),
-                entry.version
-            ),
+            crate::update_ui::UpdateDrawerStage::Downloading => {
+                crate::update::update_downloading_status(&entry.version, None)
+            }
+            crate::update_ui::UpdateDrawerStage::Ready => {
+                crate::update::update_ready_status(&entry.version, false)
+            }
             crate::update_ui::UpdateDrawerStage::Failed => format!(
                 weir_text!("下载失败 · v{}", "Download failed · v{}"),
                 entry.version
@@ -1530,13 +1549,18 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{tun_state_copy, update_channel_subtitle, update_mode_caption};
+    use crate::prefs::UpdateChannel;
     use weir_contract::{TunSnapshot, weir_text};
 
     #[test]
-    fn auto_update_caption_names_the_single_dev_rolling_channel() {
+    fn auto_update_caption_is_channel_aware() {
         assert_eq!(
-            update_mode_caption(),
-            weir_text!("Dev 开发版滚动更新", "Dev rolling channel")
+            update_mode_caption(UpdateChannel::Stable),
+            weir_text!("正式版更新", "Stable updates")
+        );
+        assert_eq!(
+            update_mode_caption(UpdateChannel::Dev),
+            weir_text!("开发版滚动更新", "Dev rolling updates")
         );
     }
 
@@ -1590,14 +1614,18 @@ mod tests {
     #[test]
     fn update_channel_subtitle_stays_compact_once_a_result_exists() {
         assert_eq!(
-            update_channel_subtitle(""),
-            weir_text!("Dev 开发版滚动更新 · 强制验签", "Dev rolling · signed")
+            update_channel_subtitle("", UpdateChannel::Stable),
+            weir_text!("正式版更新 · 强制验签", "Stable updates · signed")
+        );
+        assert_eq!(
+            update_channel_subtitle("", UpdateChannel::Dev),
+            weir_text!("开发版滚动更新 · 强制验签", "Dev rolling · signed")
         );
         let up_to_date = update_outcome_status(format!(
             weir_text!("已是最新 · v{}", "Up to date · v{}"),
             "0.3.0-preview.3"
         ));
-        let compact = update_channel_subtitle(&up_to_date);
+        let compact = update_channel_subtitle(&up_to_date, UpdateChannel::Dev);
         assert_eq!(
             compact,
             format!(
@@ -1612,9 +1640,12 @@ mod tests {
         assert!(!compact.contains(" / "));
         let failure =
             crate::update::update_failure_status(weir_updater::CheckErrorKind::ProxyUnavailable);
-        assert_eq!(update_channel_subtitle(failure), failure);
         assert_eq!(
-            update_channel_subtitle(weir_text!("检查中…", "Checking…")),
+            update_channel_subtitle(failure, UpdateChannel::Dev),
+            failure
+        );
+        assert_eq!(
+            update_channel_subtitle(weir_text!("检查中…", "Checking…"), UpdateChannel::Stable),
             weir_text!("检查中…", "Checking…")
         );
     }

@@ -758,6 +758,19 @@ mod platform {
             }
         }
     }
+
+    pub fn shell_instance_active(home: &Path) -> bool {
+        let name = wide(&shell_instance_name(home));
+        unsafe {
+            let mutex = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+            if mutex.is_null() {
+                false
+            } else {
+                CloseHandle(mutex);
+                true
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -791,10 +804,21 @@ mod platform {
     pub fn legacy_shell_active() -> bool {
         false
     }
+
+    pub fn shell_instance_active(_home: &Path) -> bool {
+        false
+    }
 }
 
 pub use platform::ControlPlaneGuard;
 pub use platform::{loopback_listener_pid, process_image_path};
+
+/// Best-effort probe for a live shell single-instance mutex. The L1 tray uses
+/// this before spawning `Weir.exe` so rapid activations never launch a second
+/// UI process while the first one is still starting or busy.
+pub fn shell_instance_active(home: &Path) -> bool {
+    platform::shell_instance_active(home)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlEndpointError {

@@ -9,9 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::boot_guard::{StartupOutcome, load_state as load_guard, startup_check_with_replacer};
 use crate::handoff::{
     ApplyLimits, ApplyPlatform, acknowledge_whats_new, apply_staged_update_with_platform,
-    find_valid_rollback_snapshot, load_pending_release, load_skipped_version, load_staged_update,
-    load_whats_new, perform_manual_rollback_with_platform, stage_package, staged_manifest_path,
-    whats_new_should_show,
+    cleanup_incomplete_updates, find_valid_rollback_snapshot, load_pending_release,
+    load_skipped_version, load_staged_update, load_whats_new,
+    perform_manual_rollback_with_platform, stage_package, stage_package_with_notes,
+    staged_manifest_path, whats_new_should_show,
 };
 use crate::model::{
     ReleaseNoteSection, StageProgress, UPDATE_CONTRACT_VERSION, UPDATE_MANIFEST_SCHEMA,
@@ -1126,6 +1127,53 @@ fn stage_package_rejects_digest_mismatch_and_unsafe_version() {
     let correct = sha256_hex(&zip);
     assert!(stage_package(&home, "../0.3.3", "zh", &zip, &correct).is_err());
     assert!(!staged_manifest_path(&home).exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn interrupted_update_preserves_staged_ready_and_removes_partial_residue() {
+    let root = temp_root("interrupted-update");
+    let home = root.join("runtime");
+    fs::create_dir_all(&home).expect("runtime");
+    let ready_zip = valid_package_bytes(b"ui-ready", b"core-ready", &[]);
+    let ready_sha = sha256_hex(&ready_zip);
+    let staged =
+        stage_package(&home, "0.3.4", "zh", &ready_zip, &ready_sha).expect("stage ready update");
+    assert_eq!(staged.version, "0.3.4");
+
+    let invalid_zip = b"interrupted-restage-not-a-zip".to_vec();
+    let invalid_sha = sha256_hex(&invalid_zip);
+    assert!(
+        stage_package_with_notes(&home, "0.3.4", "zh", &invalid_zip, &invalid_sha, &[]).is_err(),
+        "broken restage must fail"
+    );
+    assert_eq!(
+        load_staged_update(&home)
+            .expect("existing Ready state must survive an interrupted restage")
+            .version,
+        "0.3.4"
+    );
+
+    let updater_dir = home.join("updater");
+    let part_path = updater_dir.join("package-0.3.5-zh-1234567890ab.part");
+    fs::create_dir_all(&updater_dir).expect("updater dir");
+    fs::write(&part_path, b"truncated partial package").expect("write partial fixture");
+    let temp_staging = updater_dir.join("staging").join(".tmp-0.3.5-interrupted");
+    fs::create_dir_all(&temp_staging).expect("temp staging dir");
+    fs::write(temp_staging.join("partial.bin"), b"partial").expect("write staging fixture");
+
+    cleanup_incomplete_updates(&home);
+    assert_eq!(
+        load_staged_update(&home)
+            .expect("cleanup must preserve the valid Ready package")
+            .version,
+        "0.3.4"
+    );
+    assert!(!part_path.exists(), "partial .part file must be removed");
+    assert!(
+        !temp_staging.exists(),
+        "incomplete staging directory must be removed"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

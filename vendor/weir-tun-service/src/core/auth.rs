@@ -259,6 +259,16 @@ fn authenticate_synthetic_test_owner(
 }
 
 #[cfg(windows)]
+pub(super) fn validate_declared_owner_sid(sid: &str) -> Result<(), ServiceError> {
+    if !crate::core::owner_sid::is_interactive_user_sid_text(sid) {
+        return Err(ServiceError::unauthorized(
+            "owner identity must be an interactive Windows user SID",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(super) fn validate_open_file_owner(
     file: &std::fs::File,
     sid: &str,
@@ -331,11 +341,7 @@ mod windows_auth {
                 "owner identity does not match the Windows transport",
             ));
         };
-        if !sid.starts_with("S-1-5-21-") {
-            return Err(unauthorized(
-                "owner identity must be a personal Windows user SID",
-            ));
-        }
+        super::validate_declared_owner_sid(sid)?;
         let request_token = credentials
             .token
             .as_deref()
@@ -1273,5 +1279,39 @@ mod windows_tests {
 
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod sid_policy_tests {
+    use super::{ServiceErrorCode, validate_declared_owner_sid};
+
+    #[test]
+    fn windows_auth_owner_sid_policy_accepts_administrator_and_entra_users() {
+        for sid in [
+            "S-1-5-21-1-2-3-500",
+            "S-1-5-21-1-2-3-1001",
+            "S-1-12-1-1149615907-1436706399-1653414123-2242089501",
+        ] {
+            assert!(validate_declared_owner_sid(sid).is_ok(), "{sid}");
+        }
+    }
+
+    #[test]
+    fn windows_auth_owner_sid_policy_rejects_system_and_non_interactive_sids() {
+        for sid in [
+            "S-1-5-18",
+            "S-1-5-19",
+            "S-1-5-20",
+            "S-1-5-32-544",
+            "S-1-1-0",
+            "S-1-5-21-1-2-3-501",
+            "S-1-5-21-1-2-3-503",
+            "S-1-12-1-",
+            "S-1-12-1-x",
+        ] {
+            let error = validate_declared_owner_sid(sid).expect_err(sid);
+            assert_eq!(error.code, ServiceErrorCode::UnauthorizedOwner, "{sid}");
+        }
     }
 }

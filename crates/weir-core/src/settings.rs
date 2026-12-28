@@ -85,12 +85,20 @@ pub fn atomic_write_json(path: &Path, value: &Value) -> Result<(), String> {
 fn build_default_update_channel() -> &'static str {
     if weir_contract::build_info::BUILD_CHANNEL
         .trim()
-        .eq_ignore_ascii_case("preview")
+        .eq_ignore_ascii_case("stable")
     {
-        "preview"
-    } else {
         "stable"
+    } else {
+        "dev"
     }
+}
+
+fn normalize_update_channel(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "preview" | "nightly") {
+        return Some("dev".to_string());
+    }
+    config_schema::normalize_enum(raw, &["stable", "dev"])
 }
 
 /// Effective value for a key, applying the v0.2.0 legacy migrations
@@ -115,9 +123,10 @@ pub fn effective_value(map: &Map<String, Value>, spec: &SettingSpec) -> Value {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if let Some(raw) = map.get("update_channel").and_then(Value::as_str)
-                && let Some(normalized) = config_schema::normalize_enum(raw, &["stable", "preview"])
+                && let Some(normalized) = normalize_update_channel(raw)
             {
-                if normalized == "preview" || explicit {
+                let lower = raw.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "preview" | "nightly") || explicit {
                     return Value::String(normalized);
                 }
                 return Value::String(build_default_update_channel().into());
@@ -131,11 +140,11 @@ pub fn effective_value(map: &Map<String, Value>, spec: &SettingSpec) -> Value {
                 .is_some_and(|track| {
                     matches!(
                         track.trim().to_ascii_lowercase().as_str(),
-                        "nightly" | "preview"
+                        "nightly" | "preview" | "dev"
                     )
                 })
             {
-                return Value::String("preview".into());
+                return Value::String("dev".into());
             }
             Value::String(build_default_update_channel().into())
         }
@@ -218,11 +227,7 @@ pub fn set_value(home: &Path, key: &str, value: Value) -> Result<(Value, Value),
             map.insert("launch_at_login".into(), Value::Bool(enabled));
         }
         "update_channel" => {
-            let track = if normalized.as_str() == Some("preview") {
-                "nightly"
-            } else {
-                "stable"
-            };
+            let track = normalized.as_str().unwrap_or("dev");
             map.insert("update_track".into(), Value::String(track.to_string()));
             map.insert("update_channel_explicit".into(), Value::Bool(true));
         }
@@ -364,9 +369,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(get(&home, "autostart_mode").unwrap()["value"], "user");
-        assert_eq!(get(&home, "update_channel").unwrap()["value"], "preview");
+        assert_eq!(
+            get(&home, "update_channel").unwrap()["value"],
+            "dev",
+            "retired nightly track migrates to the dev channel"
+        );
         // Unknown keys are rejected with BAD_PARAM.
         assert_eq!(get(&home, "nope").unwrap_err().code, "BAD_PARAM");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn preview_channel_reads_migrate_to_dev_but_explicit_choices_survive() {
+        let home = temp_home("channel-migration");
+        fs::write(
+            settings_path(&home),
+            br#"{"update_channel":"preview","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        assert_eq!(get(&home, "update_channel").unwrap()["value"], "dev");
+        fs::write(
+            settings_path(&home),
+            br#"{"update_channel":"stable","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        assert_eq!(get(&home, "update_channel").unwrap()["value"], "stable");
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -380,7 +407,7 @@ mod tests {
         .unwrap();
         let (previous, value) = set_cli(&home, "update_channel", "preview").unwrap();
         assert_eq!(previous, build_default_update_channel());
-        assert_eq!(value, "preview");
+        assert_eq!(value, "dev");
         let (_, level) = set_cli(&home, "log_level", "info").unwrap();
         assert_eq!(level, "info");
         let (_, concurrency) = set_cli(&home, "speed_test_concurrency", "16").unwrap();
@@ -388,8 +415,8 @@ mod tests {
         let map = read_map(&home).unwrap();
         assert_eq!(map["dark"], true);
         assert_eq!(map["future_key"], json!({"keep": 1}));
-        assert_eq!(map["update_channel"], "preview");
-        assert_eq!(map["update_track"], "nightly");
+        assert_eq!(map["update_channel"], "dev");
+        assert_eq!(map["update_track"], "dev");
         assert_eq!(map["update_channel_explicit"], true);
         assert_eq!(map["log_level"], "info");
         assert_eq!(map["speed_test_concurrency"], 16);
@@ -440,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn update_channel_cli_choice_sets_explicit_marker_and_survives_preview_migration() {
+    fn update_channel_cli_choice_sets_explicit_marker_and_survives_default_migration() {
         let home = temp_home("channel-explicit");
         fs::write(
             settings_path(&home),
