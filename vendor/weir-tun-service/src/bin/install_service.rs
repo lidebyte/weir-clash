@@ -468,6 +468,21 @@ fn core_file_name(stem: &str) -> String {
     }
 }
 
+fn canonical_core_name(source_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let name = source_name.to_string_lossy();
+    for (alias, canonical) in [
+        ("mihomo.exe", "weir-mihomo"),
+        ("mihomo", "weir-mihomo"),
+        ("mihomo-alpha.exe", "weir-mihomo-alpha"),
+        ("mihomo-alpha", "weir-mihomo-alpha"),
+    ] {
+        if name.eq_ignore_ascii_case(alias) {
+            return std::ffi::OsString::from(core_file_name(canonical));
+        }
+    }
+    source_name.to_os_string()
+}
+
 fn validate_core_candidate(
     source: &Path,
     name: &std::ffi::OsStr,
@@ -613,8 +628,8 @@ fn parse_install_arguments(
             let source = PathBuf::from(value);
             let name = source
                 .file_name()
-                .context("--install-core path has no file name")?
-                .to_owned();
+                .context("--install-core path has no file name")?;
+            let name = canonical_core_name(name);
             requested.push(CoreInstallRequest {
                 source,
                 name,
@@ -1568,6 +1583,29 @@ mod install_core_tests {
         assert_eq!(installed.len(), 2);
         assert_eq!(std::fs::read(&installed[0])?, b"stable core");
         assert_eq!(std::fs::read(&installed[1])?, b"alpha core");
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_mihomo_source_publishes_canonical_weir_mihomo_name() -> anyhow::Result<()> {
+        let root = scratch("canonical-core-name")?;
+        let source = root.join(super::core_file_name("mihomo"));
+        std::fs::write(&source, b"mihomo core")?;
+        let mut options = combined_options(std::slice::from_ref(&source))?;
+        assert_eq!(options.cores.len(), 1);
+        let expected_name = std::ffi::OsString::from(super::core_file_name("weir-mihomo"));
+        assert_eq!(
+            options.cores[0].name, expected_name,
+            "a mihomo.exe source must be normalised to the approved weir-mihomo.exe name"
+        );
+        super::prepare_requested_cores(&mut options.cores)?;
+        let installed = super::publish_requested_cores(&root.join("cores"), &options.cores)?;
+        assert_eq!(
+            installed[0].file_name().unwrap().to_os_string(),
+            expected_name
+        );
+        assert_eq!(std::fs::read(&installed[0])?, b"mihomo core");
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

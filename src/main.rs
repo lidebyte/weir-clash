@@ -16,6 +16,7 @@ mod config;
 mod console;
 mod console_ui;
 mod dot_matrix_loader;
+mod error_copy;
 mod feedback;
 mod live_rates;
 mod local_import;

@@ -463,4 +463,31 @@ mod tests {
         assert!(!validate_rollback_path("Uninstall.exe"));
         assert!(!validate_rollback_path("bin/nested/file.exe"));
     }
+
+    #[test]
+    fn package_extraction_contains_all_tun_service_binaries() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-updater-tun-package-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let zip = crate::test_zip::valid_package_bytes(b"ui-fixture", b"core-fixture", &[]);
+        let payload = base.join("payload");
+        let files = extract_package_zip(&zip, &payload).expect("extract valid package");
+        for name in [
+            "bin/weir-tun-service.exe",
+            "bin/weir-tun-service-install.exe",
+            "bin/weir-tun-service-uninstall.exe",
+        ] {
+            assert!(
+                files.iter().any(|file| file.path == name),
+                "package file list must contain {name}: {files:?}"
+            );
+            assert!(payload.join(name).is_file(), "missing extracted {name}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }

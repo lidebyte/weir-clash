@@ -15,6 +15,13 @@ use sha2::{Digest, Sha256};
 use weir_contract::{RuntimePaths, TunSnapshot, weir_text};
 
 pub const SERVICE_NAME: &str = "weir_tun_service";
+pub const REQUIRED_TUN_COMPONENTS: [&str; 3] = [
+    "weir-tun-service.exe",
+    "weir-tun-service-install.exe",
+    "weir-tun-service-uninstall.exe",
+];
+const TUN_COMPONENT_DISPLAY_DIR: &str = "bin";
+const INSTALLED_CORE_FILE_NAME: &str = "weir-mihomo.exe";
 pub const PIPE_PATH: &str = r"\\.\pipe\weir-tun-service";
 pub const TOKEN_FILE_NAME: &str = ".weir-tun-service-owner-token";
 pub const SESSION_FILE_NAME: &str = "tun-session.json";
@@ -69,8 +76,30 @@ pub fn service_upgrade_required_error() -> TunError {
     )
 }
 
+fn service_core_missing_message() -> String {
+    weir_text!(
+        "TUN 服务未找到受信任的内核文件，请点击“更新服务”重新安装服务组件后再开启",
+        "TUN service could not find its approved core; click \"Update service\" to reinstall the service component before enabling"
+    )
+    .to_string()
+}
+
+pub fn service_core_missing_error() -> TunError {
+    TunError::new("TUN_SERVICE_UNAVAILABLE", service_core_missing_message())
+}
+
 pub fn is_service_upgrade_required_error(err: &TunError) -> bool {
-    err.code == "TUN_SERVICE_UNAVAILABLE" && err.message == service_upgrade_required_message()
+    err.code == "TUN_SERVICE_UNAVAILABLE"
+        && (err.message == service_upgrade_required_message()
+            || err.message == service_core_missing_message())
+}
+
+fn is_missing_core_service_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("failed to canonicalize core")
+        || lower.contains("approved copy of")
+        || lower.contains("failed to canonicalize approved core")
+        || lower.contains("core is unavailable")
 }
 
 fn legacy_service_error_message(message: &str) -> bool {
@@ -254,7 +283,7 @@ pub fn installed_core_path() -> PathBuf {
     program_data()
         .join("weir-tun-service")
         .join("cores")
-        .join("weir-mihomo.exe")
+        .join(INSTALLED_CORE_FILE_NAME)
 }
 
 pub fn session_path(paths: &RuntimePaths) -> PathBuf {
@@ -1388,6 +1417,9 @@ fn parse_envelope<T: DeserializeOwned>(response: &PipeHttpResponse) -> Result<T,
     {
         return Err(service_upgrade_required_error());
     }
+    if is_missing_core_service_error(&envelope.message) {
+        return Err(service_core_missing_error());
+    }
     let message = if envelope.message.is_empty() {
         format!("HTTP {}", response.status)
     } else {
@@ -2408,6 +2440,103 @@ fn sibling_binary_for(exe: &Path, name: &str) -> Option<PathBuf> {
     weir_contract::resolve_bin_tool_for(exe, name)
 }
 
+fn missing_tun_component_error(code: &'static str, file_name: &str) -> TunError {
+    let display = format!("{TUN_COMPONENT_DISPLAY_DIR}/{file_name}");
+    TunError::new(
+        code,
+        format!(
+            weir_text!(
+                "缺少 TUN 组件 {display}。请检查杀毒软件隔离区，或重新解压完整便携包/重新安装完整安装版后再试。",
+                "Missing TUN component {display}. Check your antivirus quarantine, or re-extract the full portable package / reinstall the full installer and try again."
+            ),
+            display = display
+        ),
+    )
+}
+
+fn missing_bundled_tun_components_for(exe: &Path) -> Vec<&'static str> {
+    REQUIRED_TUN_COMPONENTS
+        .into_iter()
+        .filter(|name| sibling_binary_for(exe, name).is_none())
+        .collect()
+}
+
+pub fn ensure_bundled_tun_components() -> Result<(), TunError> {
+    let exe = std::env::current_exe().map_err(|err| {
+        TunError::new(
+            "TUN_COMPONENT_MISSING",
+            format!(
+                weir_text!(
+                    "无法定位当前程序路径，无法校验 TUN 组件: {err}",
+                    "Cannot locate the current executable path to verify TUN components: {err}"
+                ),
+                err = err
+            ),
+        )
+    })?;
+    if let Some(name) = missing_bundled_tun_components_for(&exe).first() {
+        return Err(missing_tun_component_error("TUN_COMPONENT_MISSING", name));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct StagedInstallerCore {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl Drop for StagedInstallerCore {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn stage_installer_core(
+    core_bin: &Path,
+    expected_sha256: &str,
+) -> Result<StagedInstallerCore, TunError> {
+    let nonce = random_hex32().map_err(|err| TunError::new("TUN_INSTALL_FAILED", err.message))?;
+    let dir = std::env::temp_dir().join(format!("weir-tun-install-{}", &nonce[..16]));
+    fs::create_dir(&dir).map_err(|err| {
+        TunError::new(
+            "TUN_INSTALL_FAILED",
+            format!(
+                weir_text!(
+                    "无法创建 TUN 内核安装暂存目录: {err}",
+                    "Cannot create the TUN core installation staging directory: {err}"
+                ),
+                err = err
+            ),
+        )
+    })?;
+    let path = dir.join(INSTALLED_CORE_FILE_NAME);
+    let staged = (|| -> Result<(), String> {
+        fs::copy(core_bin, &path).map_err(|err| err.to_string())?;
+        let actual = sha256_file(&path)?;
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(format!(
+                "sha256 mismatch: expected {expected_sha256}, got {actual}"
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(detail) = staged {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(TunError::new(
+            "TUN_INSTALL_FAILED",
+            format!(
+                weir_text!(
+                    "无法准备 TUN 内核安装副本: {detail}",
+                    "Cannot prepare the TUN core installation copy: {detail}"
+                ),
+                detail = detail
+            ),
+        ));
+    }
+    Ok(StagedInstallerCore { dir, path })
+}
+
 fn install_service_args(core_bin: &Path, anchor: &str) -> String {
     format!(
         "--install-service --install-core \"{}\" --sha256 {}",
@@ -2469,46 +2598,31 @@ fn install_or_update(paths: &RuntimePaths, core_bin: &Path) -> Result<String, Tu
         ));
     }
     let installer = sibling_binary("weir-tun-service-install.exe").ok_or_else(|| {
-        TunError::new(
-            "TUN_INSTALL_FAILED",
-            weir_text!(
-                "缺少 weir-tun-service-install.exe（应与 weir.exe 位于同一目录）",
-                "Missing weir-tun-service-install.exe (must be in the same directory as weir.exe)"
-            ),
-        )
+        missing_tun_component_error("TUN_INSTALL_FAILED", "weir-tun-service-install.exe")
     })?;
-    let service_binary = sibling_binary("weir-tun-service.exe").ok_or_else(|| {
-        TunError::new(
-            "TUN_INSTALL_FAILED",
-            weir_text!(
-                "缺少 weir-tun-service.exe（应与 weir.exe 位于同一目录）",
-                "Missing weir-tun-service.exe (must be in the same directory as weir.exe)"
-            ),
-        )
-    })?;
-    let _uninstaller_binary = sibling_binary("weir-tun-service-uninstall.exe").ok_or_else(|| {
-        TunError::new(
-            "TUN_INSTALL_FAILED",
-            weir_text!(
-                "缺少 weir-tun-service-uninstall.exe（应与 weir.exe 位于同一目录）",
-                "Missing weir-tun-service-uninstall.exe (must be in the same directory as weir.exe)"
-            ),
-        )
-    })?;
+    let service_binary = sibling_binary("weir-tun-service.exe")
+        .ok_or_else(|| missing_tun_component_error("TUN_INSTALL_FAILED", "weir-tun-service.exe"))?;
+    let _uninstaller_binary =
+        sibling_binary("weir-tun-service-uninstall.exe").ok_or_else(|| {
+            missing_tun_component_error("TUN_INSTALL_FAILED", "weir-tun-service-uninstall.exe")
+        })?;
     verify_release_support_binaries(&service_binary, Some(core_bin))?;
     let anchor = BUILT_MIHOMO_SHA256
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(PINNED_CORE_SHA256);
-    let args = install_service_args(core_bin, anchor);
-    let result = run_elevated(
-        &installer,
-        &args,
-        Duration::from_secs(180),
-        BUILT_INSTALLER_SHA256,
-        None,
-        "TUN installer",
-    );
+    let result = {
+        let staged = stage_installer_core(core_bin, anchor)?;
+        let args = install_service_args(&staged.path, anchor);
+        run_elevated(
+            &installer,
+            &args,
+            Duration::from_secs(180),
+            BUILT_INSTALLER_SHA256,
+            None,
+            "TUN installer",
+        )
+    };
     result?;
     // Wait for the service to come up and answer /version.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -2535,31 +2649,13 @@ pub fn uninstall_service(paths: &RuntimePaths) -> Result<String, TunError> {
         return Ok(weir_text!("服务未安装", "Service not installed").to_string());
     }
     let uninstaller = sibling_binary("weir-tun-service-uninstall.exe").ok_or_else(|| {
-        TunError::new(
-            "TUN_UNINSTALL_FAILED",
-            weir_text!(
-                "缺少 weir-tun-service-uninstall.exe（应与 weir.exe 位于同一目录）",
-                "Missing weir-tun-service-uninstall.exe (must be in the same directory as weir.exe)"
-            ),
-        )
+        missing_tun_component_error("TUN_UNINSTALL_FAILED", "weir-tun-service-uninstall.exe")
     })?;
     let _installer = sibling_binary("weir-tun-service-install.exe").ok_or_else(|| {
-        TunError::new(
-            "TUN_UNINSTALL_FAILED",
-            weir_text!(
-                "缺少 weir-tun-service-install.exe（应与 weir.exe 位于同一目录）",
-                "Missing weir-tun-service-install.exe (must be in the same directory as weir.exe)"
-            ),
-        )
+        missing_tun_component_error("TUN_UNINSTALL_FAILED", "weir-tun-service-install.exe")
     })?;
     let service_binary = sibling_binary("weir-tun-service.exe").ok_or_else(|| {
-        TunError::new(
-            "TUN_UNINSTALL_FAILED",
-            weir_text!(
-                "缺少 weir-tun-service.exe（应与 weir.exe 位于同一目录）",
-                "Missing weir-tun-service.exe (must be in the same directory as weir.exe)"
-            ),
-        )
+        missing_tun_component_error("TUN_UNINSTALL_FAILED", "weir-tun-service.exe")
     })?;
     verify_release_support_binaries(&service_binary, None)?;
     let result = run_elevated(
@@ -2888,6 +2984,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_core_service_error_maps_to_actionable_upgrade_guidance() {
+        for message in [
+            "failed to canonicalize core: 系统找不到指定的文件。 (os error 2)",
+            "no approved copy of \"weir-mihomo.exe\" is installed in \"C:\\\\ProgramData\\\\weir-tun-service\\\\cores\" (系统找不到指定的文件。 (os error 2)); run the elevated service installer with --install-core to stage it",
+        ] {
+            let body = serde_json::json!({ "code": 1004, "message": message }).to_string();
+            let response = PipeHttpResponse {
+                status: 422,
+                body: body.into_bytes(),
+            };
+            let err = parse_envelope::<Value>(&response).unwrap_err();
+            assert_eq!(err.code, "TUN_SERVICE_UNAVAILABLE");
+            assert!(
+                err.message
+                    .contains(weir_text!("更新服务", "Update service")),
+                "{}",
+                err.message
+            );
+            assert!(!err.message.contains("canonicalize"), "{}", err.message);
+            assert!(!err.message.contains("os error 2"), "{}", err.message);
+        }
+    }
+
+    #[test]
     fn app_data_root_not_owned_maps_to_actionable_bilingual_error() {
         let response = PipeHttpResponse {
             status: 401,
@@ -3180,6 +3300,106 @@ mod tests {
             "non-portable runtime state must stay in the user data directory"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installer_core_stage_uses_canonical_weir_mihomo_name_and_verifies_digest() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tun-stage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("mihomo.exe");
+        fs::write(&source, b"core-bytes").unwrap();
+        let digest = sha256_file(&source).unwrap();
+        let staged = stage_installer_core(&source, &digest).unwrap();
+        assert_eq!(
+            staged.path.file_name().unwrap().to_string_lossy(),
+            INSTALLED_CORE_FILE_NAME
+        );
+        assert_eq!(
+            staged.path.file_name(),
+            installed_core_path().file_name(),
+            "staged core name must match the path requested by TUN start"
+        );
+        assert_eq!(fs::read(&staged.path).unwrap(), b"core-bytes");
+        let staged_dir = staged.dir.clone();
+        drop(staged);
+        assert!(
+            !staged_dir.exists(),
+            "staged core directory must be removed after installer handoff"
+        );
+        let mismatch = stage_installer_core(&source, &"0".repeat(64)).unwrap_err();
+        assert_eq!(mismatch.code, "TUN_INSTALL_FAILED");
+        assert!(
+            mismatch
+                .message
+                .contains(weir_text!("无法准备", "Cannot prepare")),
+            "{}",
+            mismatch.message
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn missing_bundled_tun_components_report_actionable_relative_names() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tun-components-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bin = base.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = base.join("Weir.exe");
+        fs::write(&exe, b"stub-ui").unwrap();
+        fs::write(bin.join("weir-tun-service.exe"), b"stub-service").unwrap();
+        assert_eq!(
+            missing_bundled_tun_components_for(&exe),
+            vec![
+                "weir-tun-service-install.exe",
+                "weir-tun-service-uninstall.exe"
+            ]
+        );
+        let err =
+            missing_tun_component_error("TUN_COMPONENT_MISSING", "weir-tun-service-install.exe");
+        assert_eq!(err.code, "TUN_COMPONENT_MISSING");
+        assert!(
+            err.message.contains("bin/weir-tun-service-install.exe"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains(weir_text!("杀毒软件隔离区", "antivirus quarantine")),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains(weir_text!("便携包", "portable package")),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(weir_text!("安装版", "installer")),
+            "{}",
+            err.message
+        );
+        for name in [
+            "weir-tun-service-install.exe",
+            "weir-tun-service-uninstall.exe",
+        ] {
+            fs::write(bin.join(name), b"stub").unwrap();
+        }
+        assert!(missing_bundled_tun_components_for(&exe).is_empty());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

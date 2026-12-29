@@ -984,10 +984,21 @@ impl WeirApp {
             }
             Err(err) => {
                 tracing::warn!(target: "weir::diagnostics", %err, "diagnostics export failed");
+                let title = weir_text!("诊断导出失败", "Diagnostics export failed");
+                let copy = crate::error_copy::format_error_copy(
+                    title,
+                    &err,
+                    None,
+                    "DIAGNOSTICS_EXPORT_FAILED",
+                );
                 window.push_notification(
-                    Notification::new()
-                        .title(weir_text!("诊断导出失败", "Diagnostics export failed"))
-                        .message(err)
+                    Notification::error(err)
+                        .title(title)
+                        .copyable(
+                            copy,
+                            weir_text!("点击复制", "Click to copy"),
+                            weir_text!("已复制", "Copied"),
+                        )
                         .autohide(true),
                     cx,
                 );
@@ -1162,6 +1173,8 @@ impl WeirApp {
 
         if let Some(notice) = &self.rollback_notice {
             let weak_close = cx.weak_entity();
+            let weak_copy = cx.weak_entity();
+            let copied = self.capsule_copied("rollback");
             let message = format!(
                 weir_text!(
                     "安全回滚 · {} · 已恢复上一健康版本并屏蔽问题版本",
@@ -1169,6 +1182,7 @@ impl WeirApp {
                 ),
                 notice
             );
+            let copy_message = message.clone();
             let tooltip = crate::update_ui::capsule_tooltip_text(&message);
             return Some(
                 h_flex()
@@ -1192,19 +1206,56 @@ impl WeirApp {
                             .child(Icon::new(IconName::TriangleAlert)),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .id("rollback-capsule-message")
                             .flex_1()
                             .min_w_0()
-                            .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
-                            .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
-                            .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.fg)
+                            .gap(px(6.))
+                            .items_center()
+                            .cursor_pointer()
                             .aria_label(tooltip.clone())
                             .tooltip(crate::widgets::tip(tooltip))
-                            .child(message),
+                            .on_click(move |_, _window, cx| {
+                                let _ = weak_copy.update(cx, |app, cx| {
+                                    app.copy_capsule_error(
+                                        "rollback",
+                                        weir_text!("安全回滚", "Safe rollback"),
+                                        &copy_message,
+                                        None,
+                                        "SAFE_ROLLBACK",
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_height(px(
+                                        crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT,
+                                    ))
+                                    .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                                    .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(message),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .text_size(px(10.))
+                                    .text_color(if copied { p.green } else { p.muted })
+                                    .child(Icon::new(if copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    }))
+                                    .child(crate::error_copy::copy_hint_label(copied)),
+                            ),
                     )
                     .child(
                         div()

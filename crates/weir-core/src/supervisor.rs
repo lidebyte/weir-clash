@@ -4358,6 +4358,7 @@ impl Supervisor {
         let scm = tun::scm_state();
         let alignment = tun::probe_alignment(scm.installed, scm.running);
         self.guard_tun_service_for_enable(scm, &alignment)?;
+        tun::ensure_bundled_tun_components()?;
         let (ready, detail) = tun::wintun_self_check(&self.slot_bin_path());
         self.tun_wintun_ready = ready;
         self.tun_wintun_detail = detail.clone();
@@ -8943,6 +8944,37 @@ mod tests {
         assert!(snapshot.subscriptions.has_profile);
         stop_api.store(true, Ordering::Release);
         api_thread.join().expect("join fake api");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn service_not_installed_guard_is_actionable_blocks_pipe_probe() {
+        let home = unique_test_home("tun-not-installed-guard");
+        let mut sup = build_stress_supervisor(&home, 1, 1);
+        let scm = tun::ScmState::default();
+        let alignment = tun::evaluate_alignment(
+            false,
+            false,
+            None,
+            None,
+            None,
+            tun::BUNDLED_TUN_SERVICE_VERSION,
+        );
+        let err = sup
+            .guard_tun_service_for_enable(scm, &alignment)
+            .expect_err("missing service must be rejected before any pipe probe");
+        assert_eq!(err.code, "TUN_SERVICE_NOT_INSTALLED");
+        assert!(
+            err.message.contains(weir_text!("安装", "install")),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("设置") || err.message.contains("Settings"),
+            "{}",
+            err.message
+        );
+        assert!(!sup.tun_enabled);
         let _ = fs::remove_dir_all(&home);
     }
 

@@ -2164,4 +2164,105 @@ mod tests {
             "notification bounds must cap visible toasts"
         );
     }
+
+    #[test]
+    fn smoke_41_error_toast_and_capsule_click_copy_redacted_in_place() {
+        use crate::error_copy::{CopyFeedbackState, copy_hint_label, format_error_copy};
+
+        let fake_user_home = ["C:", "Users", "alice", "runtime", "config.yaml"].join("\\");
+        let raw_message = format!(
+            "无法读取 {fake_user_home}; S-1-5-21-1-2-3-500; https://example.test/sub?token=abc123"
+        );
+        let text = format_error_copy("TUN 操作失败", &raw_message, None, "TUN_START_FAILED");
+        assert!(text.contains("TUN_START_FAILED"), "{text}");
+        assert!(!text.contains("alice"), "{text}");
+        assert!(!text.contains("C:"), "{text}");
+        assert!(!text.contains("S-1-5-21"), "{text}");
+        assert!(!text.contains("example.test"), "{text}");
+        assert!(!text.contains("abc123"), "{text}");
+        assert_eq!(
+            copy_hint_label(false),
+            weir_text!("点击复制", "Click to copy")
+        );
+        assert_eq!(copy_hint_label(true), weir_text!("已复制", "Copied"));
+
+        let now = std::time::Instant::now();
+        let mut feedback = CopyFeedbackState::default();
+        let generation = feedback.mark("tun", now);
+        assert!(feedback.is_copied("tun", now));
+        assert!(!feedback.is_copied("config", now));
+        assert!(feedback.clear_if("tun", generation));
+        assert!(!feedback.is_copied("tun", now));
+
+        let app = include_str!("app/mod.rs");
+        let copy_fn = app
+            .find("fn copy_capsule_error")
+            .expect("capsule copy helper must exist");
+        let copy_tail = &app[copy_fn..(copy_fn + 1600).min(app.len())];
+        assert!(
+            copy_tail.contains("write_to_clipboard"),
+            "capsule copy must write the clipboard"
+        );
+        assert!(
+            !copy_tail.contains("push_notification"),
+            "copying a capsule must not push a new toast"
+        );
+        assert!(
+            app.contains("tun_error_code_text"),
+            "TUN capsule copy must include the standardized error code"
+        );
+        for (name, source) in [
+            ("view", include_str!("app/view.rs")),
+            ("config", include_str!("config.rs")),
+            ("update", include_str!("update.rs")),
+            ("local_import", include_str!("local_import.rs")),
+        ] {
+            assert!(
+                source.contains("copy_capsule_error"),
+                "{name} must wire capsule click-to-copy"
+            );
+            assert!(
+                source.contains("copy_hint_label"),
+                "{name} must render the in-place copy hint"
+            );
+            assert!(
+                source.contains("cursor_pointer"),
+                "{name} must show a pointer cursor on the copy target"
+            );
+        }
+        let view = include_str!("app/view.rs");
+        assert!(view.contains("tun-capsule-update-service"));
+        assert!(view.contains("tun-capsule-close"));
+
+        let notification = include_str!("../vendor/gpui-kit/crates/component/src/notification.rs");
+        for needle in [
+            "fn copyable",
+            "fn copy_to_clipboard",
+            "cx.stop_propagation()",
+            "write_to_clipboard",
+            "notification-copy-body",
+            "notification-action",
+        ] {
+            assert!(
+                notification.contains(needle),
+                "notification must contain {needle}"
+            );
+        }
+        assert!(
+            include_str!("app/settings.rs").contains("Notification::error(message)"),
+            "autostart failure toast must be an error toast"
+        );
+        assert!(
+            include_str!("app/settings.rs").contains("copyable("),
+            "autostart failure toast must be click-to-copy"
+        );
+        assert!(
+            include_str!("update.rs").contains("Notification::error(err)"),
+            "diagnostics export failure toast must be an error toast"
+        );
+        assert!(
+            include_str!("update.rs").contains("copyable("),
+            "diagnostics export failure toast must be click-to-copy"
+        );
+    }
 }

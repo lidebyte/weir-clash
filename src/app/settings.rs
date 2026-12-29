@@ -469,6 +469,7 @@ impl WeirApp {
             Ok(port) => self.send_preferred_mixed_port(port, cx),
             Err(message) => {
                 self.tun_notice = None;
+                self.tun_error_code = Some((message.clone(), "PORT_REJECTED".to_string()));
                 self.tun_error = Some(message);
                 cx.notify();
             }
@@ -544,6 +545,7 @@ impl WeirApp {
             }
             Err(error) => {
                 self.tun_notice = None;
+                self.tun_error_code = Some((error.clone(), "PORT_APPLY_FAILED".to_string()));
                 self.tun_error = Some(error);
             }
         }
@@ -859,10 +861,22 @@ impl WeirApp {
                             message = %failure.message,
                             "autostart update failed"
                         );
+                        let title = weir_text!("自启设置未更改", "Autostart was not changed");
+                        let message = Self::autostart_failure_message(&failure);
+                        let copy = crate::error_copy::format_error_copy(
+                            title,
+                            &message,
+                            Some(&failure.message),
+                            failure.code,
+                        );
                         window.push_notification(
-                            Notification::new()
-                                .title(weir_text!("自启设置未更改", "Autostart was not changed"))
-                                .message(Self::autostart_failure_message(&failure))
+                            Notification::error(message)
+                                .title(title)
+                                .copyable(
+                                    copy,
+                                    weir_text!("点击复制", "Click to copy"),
+                                    weir_text!("已复制", "Copied"),
+                                )
                                 .autohide(true),
                             cx,
                         );

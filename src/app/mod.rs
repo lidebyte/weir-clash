@@ -436,9 +436,11 @@ pub struct WeirApp {
     pub(crate) tun_notice: Option<String>,
     pub(crate) takeover_notice: Option<String>,
     pub(crate) tun_error: Option<String>,
+    pub(crate) tun_error_code: Option<(String, String)>,
     pub(crate) external_notice: Option<String>,
     external_notice_fp: Option<String>,
     pub(crate) version_notice: Option<String>,
+    pub(crate) notice_copy: crate::error_copy::CopyFeedbackState,
     pub(crate) console: Option<crate::console::ConsoleState>,
     pub(crate) console_sandbox: Option<String>,
     pub(crate) about_copied: bool,
@@ -1083,9 +1085,11 @@ impl WeirApp {
             tun_notice: None,
             takeover_notice: None,
             tun_error: qa_mock_long_error,
+            tun_error_code: None,
             external_notice: None,
             external_notice_fp: None,
             version_notice: None,
+            notice_copy: crate::error_copy::CopyFeedbackState::default(),
             console: launch
                 .open_console
                 .then(|| crate::console::ConsoleState::new(launch.console_sandbox.clone())),
@@ -1187,8 +1191,13 @@ impl WeirApp {
                                 }
                                 cx.notify();
                             }
-                            BridgeEvent::ActionResult { op, ok, message } => {
-                                app.apply_bridge_action(op, ok, message, cx);
+                            BridgeEvent::ActionResult {
+                                op,
+                                ok,
+                                message,
+                                code,
+                            } => {
+                                app.apply_bridge_action(op, ok, message, code, cx);
                             }
                             BridgeEvent::Data {
                                 op,
@@ -1598,6 +1607,7 @@ impl WeirApp {
 
     pub(crate) fn dismiss_status_capsule(&mut self, cx: &mut Context<Self>) {
         self.tun_error = None;
+        self.tun_error_code = None;
         self.tun_notice = None;
         self.takeover_notice = None;
         self.external_notice = None;
@@ -1607,6 +1617,44 @@ impl WeirApp {
             &mut self.port_conflict_notice_fp,
         );
         cx.notify();
+    }
+
+    pub(crate) fn copy_capsule_error(
+        &mut self,
+        key: &'static str,
+        title: &str,
+        message: &str,
+        detail: Option<&str>,
+        code: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = crate::error_copy::format_error_copy(title, message, detail, code);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let generation = self.notice_copy.mark(key, Instant::now());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(crate::error_copy::COPIED_FEEDBACK_MS))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.notice_copy.clear_if(key, generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn capsule_copied(&self, key: &str) -> bool {
+        self.notice_copy.is_copied(key, Instant::now())
+    }
+
+    pub(crate) fn tun_error_code_text(&self) -> &str {
+        self.tun_error_code
+            .as_ref()
+            .filter(|(message, _)| self.tun_error.as_deref() == Some(message.as_str()))
+            .map(|(_, code)| code.as_str())
+            .unwrap_or("TUN_OPERATION_FAILED")
     }
 
     pub(crate) fn palette_nodes_caption(&self) -> String {
@@ -1828,8 +1876,15 @@ impl WeirApp {
         op: &'static str,
         ok: bool,
         message: String,
+        code: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if !ok {
+            self.tun_error_code = Some((
+                message.clone(),
+                code.unwrap_or_else(|| "TUN_ACTION_FAILED".to_string()),
+            ));
+        }
         match op {
             "set_core_enabled" => {
                 self.core_pending = false;

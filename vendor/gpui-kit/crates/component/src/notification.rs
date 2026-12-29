@@ -8,7 +8,7 @@ use std::{
 
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent,
-    Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Global,
+    ClipboardItem, Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Global,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Rems, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Subscription, SystemNotification,
     SystemNotificationResponse, WeakEntity, Window, WindowId, div, prelude::FluentBuilder, px,
@@ -33,6 +33,7 @@ const NOTIFICATION_TRANSITION_OFFSET: Pixels = px(96.);
 const DEFAULT_NOTIFICATION_WIDTH: Pixels = px(382.);
 const DEFAULT_MAX_VISIBLE_NOTIFICATIONS: usize = 1;
 const NOTIFICATION_ADVANCE_INTERVAL: Duration = Duration::from_millis(50);
+const NOTIFICATION_COPIED_FEEDBACK_MS: Duration = Duration::from_millis(1600);
 struct DismissRequest;
 
 struct NotificationTitleKey;
@@ -139,6 +140,11 @@ pub struct Notification {
     content_builder: Option<Rc<dyn Fn(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement>>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     on_close: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    copy_text: Option<SharedString>,
+    copy_idle_hint: Option<SharedString>,
+    copy_copied_hint: Option<SharedString>,
+    copied: bool,
+    copy_generation: u64,
     transition_status: ToastTransitionStatus,
 }
 
@@ -200,6 +206,11 @@ impl Notification {
             content_builder: None,
             on_click: None,
             on_close: None,
+            copy_text: None,
+            copy_idle_hint: None,
+            copy_copied_hint: None,
+            copied: false,
+            copy_generation: 0,
             transition_status: ToastTransitionStatus::Starting,
         }
     }
@@ -363,6 +374,21 @@ impl Notification {
         self
     }
 
+    /// Make the toast body click-to-copy. Clicking copies `text` to the
+    /// clipboard and switches the in-place hint from `idle_hint` to
+    /// `copied_hint` without dismissing the toast or pushing another one.
+    pub fn copyable(
+        mut self,
+        text: impl Into<SharedString>,
+        idle_hint: impl Into<SharedString>,
+        copied_hint: impl Into<SharedString>,
+    ) -> Self {
+        self.copy_text = Some(text.into());
+        self.copy_idle_hint = Some(idle_hint.into());
+        self.copy_copied_hint = Some(copied_hint.into());
+        self
+    }
+
     /// Set the action button of the notification.
     ///
     /// When an action is set, the notification will not autohide.
@@ -402,6 +428,29 @@ impl Notification {
         }
     }
 
+    fn copy_to_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.copy_text.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.copied = true;
+        self.copy_generation = self.copy_generation.wrapping_add(1);
+        let generation = self.copy_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(NOTIFICATION_COPIED_FEEDBACK_MS)
+                .await;
+            let _ = this.update(cx, |note, cx| {
+                if note.copy_generation == generation {
+                    note.copied = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Set the content of the notification.
     pub fn content(
         mut self,
@@ -438,6 +487,19 @@ impl Render for Notification {
             .action_builder
             .clone()
             .map(|builder| builder(self, window, cx).small().me(rems(0.875), cx));
+
+        let copyable = self.copy_text.is_some();
+        let copied = self.copied;
+        let copy_hint = if copied {
+            self.copy_copied_hint.clone().unwrap_or_default()
+        } else {
+            self.copy_idle_hint.clone().unwrap_or_default()
+        };
+        let copy_color = if copied {
+            cx.theme().success
+        } else {
+            cx.theme().muted_foreground
+        };
 
         let transition_status = self.transition_status;
         let closing = transition_status == ToastTransitionStatus::Ending;
@@ -477,8 +539,18 @@ impl Render for Notification {
             })
             .child(
                 v_flex()
+                    .id("notification-copy-body")
+                    .debug_selector(|| "notification-copy-body".into())
                     .flex_1()
+                    .min_w_0()
                     .overflow_hidden()
+                    .when(copyable, |this| {
+                        this.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_to_clipboard(cx);
+                            }))
+                    })
                     .when_some(self.title.clone(), |this, title| {
                         this.child(
                             div()
@@ -496,9 +568,37 @@ impl Render for Notification {
                                 .child(message),
                         )
                     })
-                    .when_some(content, |this, content| this.child(content)),
+                    .when_some(content, |this, content| this.child(content))
+                    .when(copyable, |this| {
+                        this.child(
+                            div()
+                                .mt(px(5.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .line_height(rems(1.1))
+                                .text_color(copy_color)
+                                .child(
+                                    Icon::new(if copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    })
+                                    .text_color(copy_color),
+                                )
+                                .child(copy_hint),
+                        )
+                    }),
             )
-            .when_some(action, |this, action| this.child(action))
+            .when_some(action, |this, action| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "notification-action".into())
+                        .child(action),
+                )
+            })
             .when(self.closable, |this| {
                 this.child(
                     div()
@@ -507,6 +607,7 @@ impl Render for Notification {
                         .inset_e(rems(0.25), cx)
                         .invisible()
                         .group_hover("", |this| this.visible())
+                        .debug_selector(|| "notification-close".into())
                         .child(
                             Button::new("close")
                                 .icon(IconName::Close)
@@ -2013,5 +2114,121 @@ mod tests {
                 "the notification pushed from on_close should be mounted: {remaining:?}"
             );
         });
+    }
+
+    #[gpui::test]
+    fn clicking_copyable_error_body_copies_in_place_without_new_toast(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            init(cx);
+        });
+        let (root, cx) = cx.add_window_view(|window, cx| TestRoot {
+            list: cx.new(|cx| NotificationList::new(window, cx)),
+            other_focus: cx.focus_handle(),
+        });
+        let list = root.read_with(cx, |root, _| root.list.clone());
+        let root_clicks = Rc::new(std::cell::Cell::new(0usize));
+        let root_click_flag = root_clicks.clone();
+        list.update_in(cx, |list, window, cx| {
+            list.push(
+                Notification::error("Connection failed: os error 2")
+                    .title("TUN failed")
+                    .copyable("full redacted payload", "Click to copy", "Copied")
+                    .autohide(false)
+                    .on_click(move |_, _, _| root_click_flag.set(root_click_flag.get() + 1)),
+                window,
+                cx,
+            );
+        });
+        cx.update(|window, cx| crate::test_redraw(window, cx));
+
+        let bounds = cx
+            .debug_bounds("notification-copy-body")
+            .expect("copyable toast body bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("full redacted payload".into())
+        );
+        assert_eq!(
+            root_clicks.get(),
+            0,
+            "copy click must stop propagation instead of dismissing via root on_click"
+        );
+        let (mounted, visible, copied) = list.read_with(cx, |list, cx| {
+            let notes = list.notifications();
+            let mounted = notes.len();
+            let visible: usize = list
+                .grouped(cx)
+                .into_iter()
+                .map(|(_, _, items)| items.len())
+                .sum();
+            let copied = notes.first().is_some_and(|note| note.read(cx).copied);
+            (mounted, visible, copied)
+        });
+        assert_eq!(mounted, 1, "copying must not push another toast");
+        assert_eq!(visible, 1, "visible toast stack must remain single");
+        assert!(copied, "the original toast must switch to Copied in place");
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(1700));
+        cx.run_until_parked();
+        let copied_after_reset = list.read_with(cx, |list, cx| {
+            list.notifications()
+                .first()
+                .is_some_and(|note| note.read(cx).copied)
+        });
+        assert!(!copied_after_reset, "Copied feedback must reset in place");
+    }
+
+    #[gpui::test]
+    fn clicking_toast_action_button_does_not_trigger_copy(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::default());
+            init(cx);
+        });
+        let (root, cx) = cx.add_window_view(|window, cx| TestRoot {
+            list: cx.new(|cx| NotificationList::new(window, cx)),
+            other_focus: cx.focus_handle(),
+        });
+        let list = root.read_with(cx, |root, _| root.list.clone());
+        let action_clicks = Rc::new(std::cell::Cell::new(0usize));
+        let action_flag = action_clicks.clone();
+        list.update_in(cx, |list, window, cx| {
+            list.push(
+                Notification::error("Connection failed")
+                    .title("TUN failed")
+                    .copyable("full redacted payload", "Click to copy", "Copied")
+                    .autohide(false)
+                    .action(move |_, _, _| {
+                        let action_flag = action_flag.clone();
+                        Button::new("toast-action")
+                            .label("Retry")
+                            .on_click(move |_, _, _| action_flag.set(action_flag.get() + 1))
+                    }),
+                window,
+                cx,
+            );
+        });
+        cx.update(|window, cx| crate::test_redraw(window, cx));
+
+        let bounds = cx
+            .debug_bounds("notification-action")
+            .expect("toast action bounds");
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            action_clicks.get(),
+            1,
+            "action button must still receive its click"
+        );
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            None,
+            "clicking an action button must not trigger copy"
+        );
     }
 }

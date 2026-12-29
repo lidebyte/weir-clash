@@ -639,7 +639,11 @@ impl WeirApp {
         let p = palette(self.dark);
         let weak_fix = cx.weak_entity();
         let weak_close = cx.weak_entity();
+        let weak_copy = cx.weak_entity();
+        let copied = self.capsule_copied("config");
         let summary = format!("{} · {}", issue.location(), issue.summary);
+        let copy_summary = summary.clone();
+        let copy_detail = issue.detail.clone();
         let tooltip =
             crate::update_ui::capsule_tooltip_text(&format!("{summary}\n{}", issue.detail));
         Some(
@@ -664,19 +668,54 @@ impl WeirApp {
                         .child(Icon::new(IconName::TriangleAlert)),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .id("config-capsule-message")
                         .flex_1()
                         .min_w_0()
-                        .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
-                        .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
-                        .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
+                        .gap(px(6.))
+                        .items_center()
+                        .cursor_pointer()
                         .aria_label(tooltip.clone())
                         .tooltip(crate::widgets::tip(tooltip))
-                        .child(summary),
+                        .on_click(move |_, _window, cx| {
+                            let _ = weak_copy.update(cx, |app, cx| {
+                                app.copy_capsule_error(
+                                    "config",
+                                    weir_text!("配置错误", "Configuration error"),
+                                    &copy_summary,
+                                    Some(&copy_detail),
+                                    "CONFIG_REJECTED",
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
+                                .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                                .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(summary),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_size(px(10.))
+                                .text_color(if copied { p.green } else { p.muted })
+                                .child(Icon::new(if copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                }))
+                                .child(crate::error_copy::copy_hint_label(copied)),
+                        ),
                 )
                 .child(
                     div()

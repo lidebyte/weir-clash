@@ -425,6 +425,7 @@ pub enum BridgeEvent {
         op: &'static str,
         ok: bool,
         message: String,
+        code: Option<String>,
     },
     Data {
         op: &'static str,
@@ -815,14 +816,15 @@ fn run_bridge_command(
                     op: report_op,
                     ok: true,
                     message,
+                    code: None,
                 });
             }
         }
         Ok(response) => {
-            let message = response
+            let (message, code) = response
                 .error
-                .map(|e| e.message)
-                .unwrap_or_else(|| "rejected".to_string());
+                .map(|error| (error.message, Some(error.code)))
+                .unwrap_or_else(|| ("rejected".to_string(), Some("REJECTED".to_string())));
             tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
             if is_data_op {
                 let _ = event_tx.try_send(BridgeEvent::Data {
@@ -836,6 +838,7 @@ fn run_bridge_command(
                     op,
                     ok: false,
                     message,
+                    code,
                 });
             }
         }
@@ -869,6 +872,12 @@ fn run_bridge_command(
                         )
                         .to_string()
                     },
+                    code: Some(if op == "set_tun_enabled" {
+                        "TUN_START_FAILED"
+                    } else {
+                        "BRIDGE_TRANSPORT_FAILED"
+                    }
+                    .to_string()),
                 });
             }
         }
@@ -946,6 +955,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                                     op,
                                     ok: false,
                                     message: offline_action_message(),
+                                    code: Some("SUPERVISOR_OFFLINE".to_string()),
                                 });
                             }
                             continue;
@@ -1177,6 +1187,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                                 op,
                                 ok: false,
                                 message: offline_action_message(),
+                                code: Some("SUPERVISOR_OFFLINE".to_string()),
                             });
                         }
                         if let Some(request_seq) = port_request_seq {
@@ -1453,14 +1464,17 @@ pub fn spawn_bridge() -> BridgeHandle {
                                     op: report_op,
                                     ok: true,
                                     message,
+                                    code: None,
                                 });
                             }
                         }
                         Ok(response) => {
-                            let message = response
+                            let (message, code) = response
                                 .error
-                                .map(|e| e.message)
-                                .unwrap_or_else(|| "rejected".to_string());
+                                .map(|error| (error.message, Some(error.code)))
+                                .unwrap_or_else(|| {
+                                    ("rejected".to_string(), Some("REJECTED".to_string()))
+                                });
                             tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
                             if is_data_op {
                                 let _ = event_tx.try_send(BridgeEvent::Data {
@@ -1474,6 +1488,7 @@ pub fn spawn_bridge() -> BridgeHandle {
                                     op,
                                     ok: false,
                                     message,
+                                    code,
                                 });
                             }
                         }
@@ -1507,6 +1522,12 @@ pub fn spawn_bridge() -> BridgeHandle {
                                         )
                                         .to_string()
                                     },
+                                    code: Some(if op == "set_tun_enabled" {
+                                        "TUN_START_FAILED"
+                                    } else {
+                                        "BRIDGE_TRANSPORT_FAILED"
+                                    }
+                                    .to_string()),
                                 });
                             }
                         }

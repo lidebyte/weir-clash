@@ -278,6 +278,27 @@ impl WeirApp {
         );
         let weak_close = cx.weak_entity();
         let weak_update = cx.weak_entity();
+        let weak_copy = cx.weak_entity();
+        let copied = self.capsule_copied("tun");
+        let copy_title = if self.version_notice.is_some() {
+            weir_text!("版本握手提示", "Version handshake notice")
+        } else if self.tun_error.is_some() {
+            weir_text!("TUN 操作失败", "TUN operation failed")
+        } else if self.takeover_notice.is_some() {
+            weir_text!("接管提示", "Takeover notice")
+        } else {
+            weir_text!("TUN 状态提示", "TUN status notice")
+        };
+        let copy_code = if self.version_notice.is_some() {
+            "VERSION_HANDSHAKE".to_string()
+        } else if self.tun_error.is_some() {
+            self.tun_error_code_text().to_string()
+        } else if self.takeover_notice.is_some() {
+            "TAKEOVER_NOTICE".to_string()
+        } else {
+            "TUN_STATUS_NOTICE".to_string()
+        };
+        let copy_message = text.clone();
         Some(
             h_flex()
                 .id("tun-capsule")
@@ -307,19 +328,54 @@ impl WeirApp {
                         .into_any_element()
                 })
                 .child(
-                    div()
+                    h_flex()
                         .id("tun-capsule-message")
                         .flex_1()
                         .min_w_0()
-                        .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
-                        .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
-                        .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
+                        .gap(px(6.))
+                        .items_center()
+                        .cursor_pointer()
                         .aria_label(tooltip.clone())
                         .tooltip(crate::widgets::tip(tooltip))
-                        .child(text),
+                        .on_click(move |_, _window, cx| {
+                            let _ = weak_copy.update(cx, |app, cx| {
+                                app.copy_capsule_error(
+                                    "tun",
+                                    copy_title,
+                                    &copy_message,
+                                    None,
+                                    &copy_code,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_LINE_HEIGHT))
+                                .max_h(px(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_HEIGHT))
+                                .line_clamp(crate::update_ui::BOTTOM_CAPSULE_TEXT_MAX_LINES)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(text),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .text_size(px(10.))
+                                .text_color(if copied { p.green } else { p.muted })
+                                .child(Icon::new(if copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                }))
+                                .child(crate::error_copy::copy_hint_label(copied)),
+                        ),
                 )
                 .when(show_update_service && !self.tun_pending, |this| {
                     this.child(
