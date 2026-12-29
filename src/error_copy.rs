@@ -172,12 +172,18 @@ password=topsecret refresh_token=refresh999"
                 build_info::DISPLAY_VERSION,
                 build_info::COMMIT_LABEL
             )),
-            "{text}"
+            "copy header must include version and commit label"
         );
-        assert!(text.contains(raw_title), "{text}");
-        assert!(text.contains("TUN_START_FAILED"), "{text}");
-        assert!(text.contains(weir_text!("错误码", "Code")), "{text}");
-        for secret in [
+        assert!(text.contains(raw_title), "copy must include the title");
+        assert!(
+            text.contains("TUN_START_FAILED"),
+            "copy must include the error code"
+        );
+        assert!(
+            text.contains(weir_text!("错误码", "Code")),
+            "copy must include the localized code label"
+        );
+        for (idx, forbidden_fixture) in [
             "alice",
             "Program Files",
             "C:",
@@ -191,13 +197,25 @@ password=topsecret refresh_token=refresh999"
             "topsecret",
             "refresh999",
             "apikey777",
-        ] {
-            assert!(!text.contains(secret), "leaked {secret:?} in {text}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !text.contains(forbidden_fixture),
+                "forbidden sample #{idx} was not redacted"
+            );
         }
-        assert!(text.contains("[LOCAL_PATH]"), "{text}");
-        assert!(text.contains("[redacted-url]"), "{text}");
-        assert!(text.contains("[sid-redacted]"), "{text}");
-        assert!(text.contains("[secret-redacted]"), "{text}");
+        assert!(
+            text.contains("[LOCAL_PATH]"),
+            "local path placeholder missing"
+        );
+        assert!(text.contains("[redacted-url]"), "URL placeholder missing");
+        assert!(text.contains("[sid-redacted]"), "SID placeholder missing");
+        assert!(
+            text.contains("[secret-redacted]"),
+            "secret placeholder missing"
+        );
     }
 
     #[test]
