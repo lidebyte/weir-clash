@@ -11,7 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use weir_contract::weir_text;
 
-use crate::app::{Page, TakeoverMemory, WeirApp, master_command_row};
+use crate::app::{Page, StatusCapsuleError, TakeoverMemory, WeirApp, master_command_row};
+use crate::bridge::ActionCategory;
 use crate::mock::ProxyMode;
 use crate::theme::{MONO_FAMILY, palette};
 
@@ -561,13 +562,14 @@ impl WeirApp {
                     .unwrap_or(false);
                 let next = !self.config.system_proxy_on;
                 if next && tun_enabled {
-                    self.tun_error = Some(
+                    self.tun_error = Some(StatusCapsuleError::new(
+                        ActionCategory::SystemProxy,
+                        "TAKEOVER_CONFLICT",
                         weir_text!(
                             "虚拟网卡 (TUN) 已开启；系统代理与 TUN 互斥，请先关闭虚拟网卡 (TUN)",
                             "TUN is on; system proxy and TUN are mutually exclusive, turn off TUN first"
-                        )
-                        .to_string(),
-                    );
+                        ),
+                    ));
                     cx.notify();
                 } else {
                     self.set_system_proxy_enabled(next, window, cx);
@@ -581,13 +583,14 @@ impl WeirApp {
                     .unwrap_or(false);
                 let next = !tun_enabled;
                 if next && self.config.system_proxy_on {
-                    self.tun_error = Some(
+                    self.tun_error = Some(StatusCapsuleError::new(
+                        ActionCategory::Tun,
+                        "TAKEOVER_CONFLICT",
                         weir_text!(
                             "系统代理已开启；系统代理与虚拟网卡 (TUN) 互斥，请先关闭系统代理",
                             "System proxy is on; system proxy and TUN are mutually exclusive, turn off the system proxy first"
-                        )
-                        .to_string(),
-                    );
+                        ),
+                    ));
                     cx.notify();
                 } else {
                     self.start_tun_enable(next, cx);

@@ -621,7 +621,12 @@ impl WeirApp {
         self.testing_generation = None;
         self.test_start_tick = self.snapshot.tick;
         self.begin_delay_testing(vec![name.clone()], cx);
-        self.bridge.send(BridgeCommand::TestDelays(vec![name]));
+        let request_seq = self.next_action_seq();
+        self.test_delays_pending_seq = Some(request_seq);
+        self.bridge.send(BridgeCommand::TestDelays {
+            names: vec![name],
+            request_seq,
+        });
         cx.notify();
     }
 

@@ -288,47 +288,84 @@ pub enum BridgeCommand {
         port: Option<u16>,
         request_seq: u64,
     },
-    SetMode(String),
-    SetSystemProxy(bool),
-    SetCoreEnabled(bool),
+    SetMode {
+        mode: String,
+        request_seq: u64,
+    },
+    SetSystemProxy {
+        enabled: bool,
+        request_seq: u64,
+    },
+    SetCoreEnabled {
+        enabled: bool,
+        request_seq: u64,
+    },
     SelectProxy {
         group: String,
         name: String,
+        request_seq: u64,
     },
-    TestDelays(Vec<String>),
+    TestDelays {
+        names: Vec<String>,
+        request_seq: u64,
+    },
     CloseConnection(String),
-    SetTunEnabled(bool),
-    InstallTunService,
-    UninstallTunService,
-    UpdateTunService,
+    SetTunEnabled {
+        enabled: bool,
+        request_seq: u64,
+    },
+    InstallTunService {
+        request_seq: u64,
+    },
+    UninstallTunService {
+        request_seq: u64,
+    },
+    UpdateTunService {
+        request_seq: u64,
+    },
     ClearPausedTakeover,
     SubscriptionAdd {
         url: String,
         name: Option<String>,
+        request_seq: u64,
     },
     SubscriptionImportYaml {
         name: String,
         yaml: String,
+        request_seq: u64,
     },
     LocalNodesImport {
         text: String,
+        request_seq: u64,
     },
-    SubscriptionSelect(String),
-    SubscriptionRefresh(String),
-    SubscriptionDelete(String),
+    SubscriptionSelect {
+        id: String,
+        request_seq: u64,
+    },
+    SubscriptionRefresh {
+        id: String,
+        request_seq: u64,
+    },
+    SubscriptionDelete {
+        id: String,
+        request_seq: u64,
+    },
     SubscriptionSetSchedule {
         id: String,
         hours: u16,
+        request_seq: u64,
     },
     SubscriptionEdit {
         id: String,
         remark: Option<String>,
         url: Option<String>,
+        request_seq: u64,
     },
     SetAppWhitelist {
         enabled: bool,
         target_group: String,
         apps: Vec<(String, String)>,
+        request_seq: u64,
     },
     NodeDetail {
         name: String,
@@ -344,67 +381,522 @@ pub enum BridgeCommand {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BridgeLane {
+pub(crate) enum BridgeLane {
     Fast,
     Slow,
 }
 
-impl BridgeCommand {
-    fn lane(&self) -> BridgeLane {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActionCategory {
+    Tun,
+    Core,
+    Mode,
+    SystemProxy,
+    NodeSelection,
+    LatencyTest,
+    Subscription,
+    Whitelist,
+    Port,
+    Config,
+    NodeDetail,
+    Uwp,
+    Connection,
+    General,
+}
+
+impl ActionCategory {
+    pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::RevalidateConfig
-            | Self::NodeDetail { .. }
-            | Self::UwpList
-            | Self::UwpExempt { .. }
-            | Self::UwpClear
-            | Self::SubscriptionAdd { .. }
-            | Self::SubscriptionImportYaml { .. }
-            | Self::LocalNodesImport { .. }
-            | Self::SubscriptionSelect(_)
-            | Self::SubscriptionRefresh(_)
-            | Self::SubscriptionDelete(_)
-            | Self::SubscriptionSetSchedule { .. }
-            | Self::SubscriptionEdit { .. }
-            | Self::SetAppWhitelist { .. }
-            | Self::InstallTunService
-            | Self::UninstallTunService
-            | Self::UpdateTunService => BridgeLane::Slow,
-            Self::SetDataNeeds { .. }
-            | Self::SetPreferredMixedPort { .. }
-            | Self::SetMode(_)
-            | Self::SetSystemProxy(_)
-            | Self::SetCoreEnabled(_)
-            | Self::SelectProxy { .. }
-            | Self::TestDelays(_)
-            | Self::CloseConnection(_)
-            | Self::SetTunEnabled(_)
-            | Self::ClearPausedTakeover => BridgeLane::Fast,
+            Self::Tun => weir_contract::weir_text!("TUN 操作失败", "TUN operation failed"),
+            Self::Core => weir_contract::weir_text!("核心操作失败", "Core operation failed"),
+            Self::Mode => weir_contract::weir_text!("模式切换失败", "Mode switch failed"),
+            Self::SystemProxy => {
+                weir_contract::weir_text!("系统代理切换失败", "System proxy switch failed")
+            }
+            Self::NodeSelection => weir_contract::weir_text!("节点切换失败", "Node switch failed"),
+            Self::LatencyTest => weir_contract::weir_text!("测速失败", "Speed test failed"),
+            Self::Subscription => {
+                weir_contract::weir_text!("订阅操作失败", "Subscription operation failed")
+            }
+            Self::Whitelist => {
+                weir_contract::weir_text!("白名单操作失败", "App whitelist operation failed")
+            }
+            Self::Port => {
+                weir_contract::weir_text!("本地端口设置失败", "Local port setting failed")
+            }
+            Self::Config => {
+                weir_contract::weir_text!("配置校验失败", "Configuration check failed")
+            }
+            Self::NodeDetail => {
+                weir_contract::weir_text!("节点详情加载失败", "Node details failed")
+            }
+            Self::Uwp => weir_contract::weir_text!("UWP 操作失败", "UWP operation failed"),
+            Self::Connection => {
+                weir_contract::weir_text!("关闭连接失败", "Connection close failed")
+            }
+            Self::General => weir_contract::weir_text!("操作失败", "Operation failed"),
+        }
+    }
+
+    pub(crate) fn default_code(self) -> &'static str {
+        match self {
+            Self::Tun => "TUN_ACTION_FAILED",
+            Self::Core => "CORE_ACTION_FAILED",
+            Self::Mode => "MODE_SWITCH_FAILED",
+            Self::SystemProxy => "SYSTEM_PROXY_SWITCH_FAILED",
+            Self::NodeSelection => "NODE_SWITCH_FAILED",
+            Self::LatencyTest => "DELAY_TEST_FAILED",
+            Self::Subscription => "SUBSCRIPTION_ACTION_FAILED",
+            Self::Whitelist => "WHITELIST_ACTION_FAILED",
+            Self::Port => "PORT_APPLY_FAILED",
+            Self::Config => "CONFIG_ACTION_FAILED",
+            Self::NodeDetail => "NODE_DETAIL_FAILED",
+            Self::Uwp => "UWP_ACTION_FAILED",
+            Self::Connection => "CONNECTION_CLOSE_FAILED",
+            Self::General => "ACTION_FAILED",
         }
     }
 }
 
-fn command_op_and_report(command: &BridgeCommand) -> Option<(&'static str, bool)> {
-    match command {
-        BridgeCommand::SelectProxy { .. } => Some(("select_proxy", true)),
-        BridgeCommand::SubscriptionRefresh(_) => Some(("subscription_refresh", true)),
-        BridgeCommand::SubscriptionDelete(_) => Some(("subscription_delete", true)),
-        BridgeCommand::SubscriptionSetSchedule { .. } => Some(("subscription_set_auto", true)),
-        BridgeCommand::SubscriptionEdit { .. } => Some(("subscription_edit", true)),
-        BridgeCommand::SubscriptionSelect(_) => Some(("subscription_select", true)),
-        BridgeCommand::SubscriptionAdd { .. } => Some(("subscription_add", true)),
-        BridgeCommand::SubscriptionImportYaml { .. } => Some(("subscription_import_yaml", true)),
-        BridgeCommand::LocalNodesImport { .. } => Some(("local_nodes_import", true)),
-        BridgeCommand::SetMode(_) => Some(("set_mode", true)),
-        BridgeCommand::SetSystemProxy(_) => Some(("set_system_proxy", true)),
-        BridgeCommand::SetCoreEnabled(_) => Some(("set_core_enabled", true)),
-        BridgeCommand::SetTunEnabled(_) => Some(("set_tun_enabled", true)),
-        BridgeCommand::InstallTunService => Some(("install_tun_service", true)),
-        BridgeCommand::UninstallTunService => Some(("uninstall_tun_service", true)),
-        BridgeCommand::UpdateTunService => Some(("update_tun_service", true)),
-        BridgeCommand::SetPreferredMixedPort { .. } => Some(("set_preferred_mixed_port", true)),
-        BridgeCommand::SetAppWhitelist { .. } => Some(("set_app_whitelist", true)),
-        BridgeCommand::TestDelays(_) => Some(("test_delays", true)),
-        _ => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BridgeTransportError {
+    TunTimeout,
+    Unreachable,
+}
+
+impl BridgeTransportError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::TunTimeout => "TUN_START_FAILED",
+            Self::Unreachable => "BRIDGE_TRANSPORT_FAILED",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::TunTimeout => weir_contract::weir_text!(
+                "操作超时：请稍后在界面确认虚拟网卡状态",
+                "Operation timed out. Check the virtual adapter status in the app later."
+            ),
+            Self::Unreachable => weir_contract::weir_text!(
+                "与后台核心通信失败，请重试",
+                "Could not reach the background core. Please retry."
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BridgeReceipt {
+    None,
+    Data,
+    Action,
+    Port,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BridgeCommandSpec {
+    pub(crate) op: &'static str,
+    pub(crate) report_op: &'static str,
+    pub(crate) lane: BridgeLane,
+    pub(crate) timeout_ms: u64,
+    pub(crate) mutating: bool,
+    pub(crate) receipt: BridgeReceipt,
+    pub(crate) category: ActionCategory,
+    pub(crate) transport_error: BridgeTransportError,
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn command_spec(
+    op: &'static str,
+    report_op: &'static str,
+    lane: BridgeLane,
+    timeout_ms: u64,
+    mutating: bool,
+    receipt: BridgeReceipt,
+    category: ActionCategory,
+    transport_error: BridgeTransportError,
+) -> BridgeCommandSpec {
+    BridgeCommandSpec {
+        op,
+        report_op,
+        lane,
+        timeout_ms,
+        mutating,
+        receipt,
+        category,
+        transport_error,
+    }
+}
+
+impl BridgeCommand {
+    pub(crate) fn spec(&self) -> BridgeCommandSpec {
+        use ActionCategory::*;
+        use BridgeLane::{Fast, Slow};
+        use BridgeReceipt::{Action, Data, None as NoReceipt};
+        use BridgeTransportError::{TunTimeout, Unreachable};
+        match self {
+            Self::RevalidateConfig => command_spec(
+                "revalidate_config",
+                "revalidate_config",
+                Slow,
+                6_000,
+                false,
+                NoReceipt,
+                Config,
+                Unreachable,
+            ),
+            Self::SetDataNeeds { .. } => command_spec(
+                "set_data_needs",
+                "set_data_needs",
+                Fast,
+                0,
+                false,
+                NoReceipt,
+                General,
+                Unreachable,
+            ),
+            Self::SetPreferredMixedPort { .. } => command_spec(
+                "set_preferred_mixed_port",
+                "set_preferred_mixed_port",
+                Fast,
+                30_000,
+                true,
+                BridgeReceipt::Port,
+                ActionCategory::Port,
+                Unreachable,
+            ),
+            Self::SetMode { .. } => command_spec(
+                "set_mode",
+                "set_mode",
+                Fast,
+                4_000,
+                true,
+                Action,
+                Mode,
+                Unreachable,
+            ),
+            Self::SetSystemProxy { .. } => command_spec(
+                "set_system_proxy",
+                "set_system_proxy",
+                Fast,
+                10_000,
+                true,
+                Action,
+                SystemProxy,
+                Unreachable,
+            ),
+            Self::SetCoreEnabled { .. } => command_spec(
+                "set_core_enabled",
+                "set_core_enabled",
+                Fast,
+                60_000,
+                true,
+                Action,
+                Core,
+                Unreachable,
+            ),
+            Self::SelectProxy { .. } => command_spec(
+                "select_proxy",
+                "select_proxy",
+                Fast,
+                4_000,
+                true,
+                Action,
+                NodeSelection,
+                Unreachable,
+            ),
+            Self::TestDelays { .. } => command_spec(
+                "test_delays",
+                "test_delays_accepted",
+                Fast,
+                4_000,
+                true,
+                Action,
+                LatencyTest,
+                Unreachable,
+            ),
+            Self::CloseConnection(_) => command_spec(
+                "connection_close",
+                "connection_close",
+                Fast,
+                3_000,
+                true,
+                NoReceipt,
+                Connection,
+                Unreachable,
+            ),
+            Self::SetTunEnabled { .. } => command_spec(
+                "set_tun_enabled",
+                "set_tun_enabled",
+                Fast,
+                60_000,
+                true,
+                Action,
+                Tun,
+                TunTimeout,
+            ),
+            Self::InstallTunService { .. } => command_spec(
+                "install_tun_service",
+                "install_tun_service",
+                Slow,
+                200_000,
+                true,
+                Action,
+                Tun,
+                Unreachable,
+            ),
+            Self::UninstallTunService { .. } => command_spec(
+                "uninstall_tun_service",
+                "uninstall_tun_service",
+                Slow,
+                200_000,
+                true,
+                Action,
+                Tun,
+                Unreachable,
+            ),
+            Self::UpdateTunService { .. } => command_spec(
+                "update_tun_service",
+                "update_tun_service",
+                Slow,
+                200_000,
+                true,
+                Action,
+                Tun,
+                Unreachable,
+            ),
+            Self::ClearPausedTakeover => command_spec(
+                "clear_paused_takeover",
+                "clear_paused_takeover",
+                Fast,
+                4_000,
+                true,
+                NoReceipt,
+                General,
+                Unreachable,
+            ),
+            Self::SubscriptionAdd { .. } => command_spec(
+                "subscription_add",
+                "subscription_add",
+                Slow,
+                8_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SubscriptionImportYaml { .. } => command_spec(
+                "subscription_import_yaml",
+                "subscription_import_yaml",
+                Slow,
+                30_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::LocalNodesImport { .. } => command_spec(
+                "local_nodes_import",
+                "local_nodes_import",
+                Slow,
+                30_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SubscriptionSelect { .. } => command_spec(
+                "subscription_select",
+                "subscription_select",
+                Slow,
+                30_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SubscriptionRefresh { .. } => command_spec(
+                "subscription_refresh",
+                "subscription_refresh",
+                Slow,
+                4_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SubscriptionDelete { .. } => command_spec(
+                "subscription_delete",
+                "subscription_delete",
+                Slow,
+                30_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SubscriptionSetSchedule { .. } => command_spec(
+                "subscription_set_auto",
+                "subscription_set_auto",
+                Slow,
+                4_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SubscriptionEdit { .. } => command_spec(
+                "subscription_edit",
+                "subscription_edit",
+                Slow,
+                8_000,
+                true,
+                Action,
+                Subscription,
+                Unreachable,
+            ),
+            Self::SetAppWhitelist { .. } => command_spec(
+                "app_whitelist_set",
+                "app_whitelist_set",
+                Slow,
+                30_000,
+                true,
+                Action,
+                Whitelist,
+                Unreachable,
+            ),
+            Self::NodeDetail { .. } => command_spec(
+                "node_detail",
+                "node_detail",
+                Slow,
+                5_000,
+                false,
+                Data,
+                NodeDetail,
+                Unreachable,
+            ),
+            Self::UwpList => command_spec(
+                "uwp_list",
+                "uwp_list",
+                Slow,
+                25_000,
+                false,
+                Data,
+                Uwp,
+                Unreachable,
+            ),
+            Self::UwpExempt { .. } => command_spec(
+                "uwp_exempt",
+                "uwp_exempt",
+                Slow,
+                180_000,
+                true,
+                Data,
+                Uwp,
+                Unreachable,
+            ),
+            Self::UwpClear => command_spec(
+                "uwp_clear",
+                "uwp_clear",
+                Slow,
+                90_000,
+                true,
+                Data,
+                Uwp,
+                Unreachable,
+            ),
+        }
+    }
+
+    pub(crate) fn lane(&self) -> BridgeLane {
+        self.spec().lane
+    }
+
+    pub(crate) fn request_seq(&self) -> Option<u64> {
+        match self {
+            Self::SetPreferredMixedPort { request_seq, .. }
+            | Self::SetMode { request_seq, .. }
+            | Self::SetSystemProxy { request_seq, .. }
+            | Self::SetCoreEnabled { request_seq, .. }
+            | Self::SelectProxy { request_seq, .. }
+            | Self::TestDelays { request_seq, .. }
+            | Self::SetTunEnabled { request_seq, .. }
+            | Self::InstallTunService { request_seq }
+            | Self::UninstallTunService { request_seq }
+            | Self::UpdateTunService { request_seq }
+            | Self::SubscriptionAdd { request_seq, .. }
+            | Self::SubscriptionImportYaml { request_seq, .. }
+            | Self::LocalNodesImport { request_seq, .. }
+            | Self::SubscriptionSelect { request_seq, .. }
+            | Self::SubscriptionRefresh { request_seq, .. }
+            | Self::SubscriptionDelete { request_seq, .. }
+            | Self::SubscriptionSetSchedule { request_seq, .. }
+            | Self::SubscriptionEdit { request_seq, .. }
+            | Self::SetAppWhitelist { request_seq, .. } => Some(*request_seq),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_params(self) -> serde_json::Value {
+        match self {
+            Self::RevalidateConfig
+            | Self::SetDataNeeds { .. }
+            | Self::InstallTunService { .. }
+            | Self::UninstallTunService { .. }
+            | Self::UpdateTunService { .. }
+            | Self::ClearPausedTakeover
+            | Self::UwpList
+            | Self::UwpClear => json!({}),
+            Self::SetPreferredMixedPort { port, .. } => json!({ "port": port }),
+            Self::SetMode { mode, .. } => json!({ "mode": mode }),
+            Self::SetSystemProxy { enabled, .. } => json!({ "enabled": enabled }),
+            Self::SetCoreEnabled { enabled, .. } => json!({ "enabled": enabled }),
+            Self::SelectProxy { group, name, .. } => json!({ "group": group, "name": name }),
+            Self::TestDelays { names, .. } => json!({ "names": names }),
+            Self::CloseConnection(id) => json!({ "id": id }),
+            Self::SetTunEnabled { enabled, .. } => json!({ "enabled": enabled }),
+            Self::SubscriptionAdd { url, name, .. } => json!({ "url": url, "name": name }),
+            Self::SubscriptionImportYaml { name, yaml, .. } => {
+                json!({ "name": name, "yaml": yaml })
+            }
+            Self::LocalNodesImport { text, .. } => json!({ "text": text }),
+            Self::SubscriptionSelect { id, .. } => json!({ "id": id }),
+            Self::SubscriptionRefresh { id, .. } => json!({ "id": id }),
+            Self::SubscriptionDelete { id, .. } => json!({ "id": id }),
+            Self::SubscriptionSetSchedule { id, hours, .. } => json!({
+                "id": id,
+                "auto_update": hours > 0,
+                "auto_interval_hours": hours,
+            }),
+            Self::SubscriptionEdit {
+                id, remark, url, ..
+            } => {
+                json!({ "id": id, "remark": remark, "url": url })
+            }
+            Self::SetAppWhitelist {
+                enabled,
+                target_group,
+                apps,
+                ..
+            } => {
+                let apps: Vec<serde_json::Value> = apps
+                    .into_iter()
+                    .map(|(kind, value)| json!({ "kind": kind, "value": value }))
+                    .collect();
+                json!({
+                    "enabled": enabled,
+                    "target_group": target_group,
+                    "apps": apps,
+                })
+            }
+            Self::NodeDetail { name, group } => json!({ "name": name, "group": group }),
+            Self::UwpExempt {
+                target,
+                all,
+                exempt,
+            } => json!({ "target": target, "all": all, "exempt": exempt }),
+        }
     }
 }
 
@@ -422,7 +914,9 @@ pub enum BridgeEvent {
     Offline(String),
     HandshakeNotice(String),
     ActionResult {
+        request_seq: u64,
         op: &'static str,
+        category: ActionCategory,
         ok: bool,
         message: String,
         code: Option<String>,
@@ -593,149 +1087,14 @@ fn call_ui_shared(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_bridge_command(
-    info: &ControlInfo,
-    shared: &Arc<BridgeShared>,
-    paths: &RuntimePaths,
-    expected_exe: Option<&str>,
-    seq: u64,
-    command: BridgeCommand,
+fn dispatch_bridge_command_outcome(
+    spec: BridgeCommandSpec,
+    request_seq: Option<u64>,
+    outcome: Result<RpcResponse, String>,
     event_tx: &SyncSender<BridgeEvent>,
 ) {
-    let port_request_seq = match &command {
-        BridgeCommand::SetPreferredMixedPort { request_seq, .. } => Some(*request_seq),
-        _ => None,
-    };
-    let (op, params, timeout_ms, report): (&str, serde_json::Value, u64, bool) = match command {
-        BridgeCommand::SetDataNeeds { .. } => return,
-        BridgeCommand::NodeDetail { name, group } => (
-            "node_detail",
-            json!({ "name": name, "group": group }),
-            5_000,
-            false,
-        ),
-        BridgeCommand::UwpList => ("uwp_list", json!({}), 25_000, false),
-        BridgeCommand::UwpExempt {
-            target,
-            all,
-            exempt,
-        } => (
-            "uwp_exempt",
-            json!({ "target": target, "all": all, "exempt": exempt }),
-            180_000,
-            false,
-        ),
-        BridgeCommand::UwpClear => ("uwp_clear", json!({}), 90_000, false),
-        BridgeCommand::RevalidateConfig => ("revalidate_config", json!({}), 6_000, false),
-        BridgeCommand::SetPreferredMixedPort { port, .. } => (
-            "set_preferred_mixed_port",
-            json!({ "port": port }),
-            30_000,
-            false,
-        ),
-        BridgeCommand::SetMode(mode) => ("set_mode", json!({ "mode": mode }), 4_000, true),
-        BridgeCommand::SetSystemProxy(enabled) => (
-            "set_system_proxy",
-            json!({ "enabled": enabled }),
-            10_000,
-            true,
-        ),
-        BridgeCommand::SetCoreEnabled(enabled) => (
-            "set_core_enabled",
-            json!({ "enabled": enabled }),
-            60_000,
-            true,
-        ),
-        BridgeCommand::SelectProxy { group, name } => (
-            "select_proxy",
-            json!({ "group": group, "name": name }),
-            4_000,
-            true,
-        ),
-        BridgeCommand::TestDelays(names) => ("test_delays", json!({ "names": names }), 4_000, true),
-        BridgeCommand::CloseConnection(id) => {
-            ("connection_close", json!({ "id": id }), 3_000, false)
-        }
-        BridgeCommand::SetTunEnabled(enabled) => (
-            "set_tun_enabled",
-            json!({ "enabled": enabled }),
-            60_000,
-            true,
-        ),
-        BridgeCommand::InstallTunService => ("install_tun_service", json!({}), 200_000, true),
-        BridgeCommand::UninstallTunService => ("uninstall_tun_service", json!({}), 200_000, true),
-        BridgeCommand::UpdateTunService => ("update_tun_service", json!({}), 200_000, true),
-        BridgeCommand::ClearPausedTakeover => ("clear_paused_takeover", json!({}), 4_000, false),
-        BridgeCommand::SubscriptionAdd { url, name } => (
-            "subscription_add",
-            json!({ "url": url, "name": name }),
-            8_000,
-            true,
-        ),
-        BridgeCommand::SubscriptionImportYaml { name, yaml } => (
-            "subscription_import_yaml",
-            json!({ "name": name, "yaml": yaml }),
-            30_000,
-            true,
-        ),
-        BridgeCommand::LocalNodesImport { text } => {
-            ("local_nodes_import", json!({ "text": text }), 30_000, true)
-        }
-        BridgeCommand::SubscriptionSelect(id) => {
-            ("subscription_select", json!({ "id": id }), 30_000, true)
-        }
-        BridgeCommand::SubscriptionRefresh(id) => {
-            ("subscription_refresh", json!({ "id": id }), 4_000, true)
-        }
-        BridgeCommand::SubscriptionDelete(id) => {
-            ("subscription_delete", json!({ "id": id }), 30_000, true)
-        }
-        BridgeCommand::SubscriptionSetSchedule { id, hours } => (
-            "subscription_set_auto",
-            json!({ "id": id, "auto_update": hours > 0, "auto_interval_hours": hours }),
-            4_000,
-            true,
-        ),
-        BridgeCommand::SubscriptionEdit { id, remark, url } => (
-            "subscription_edit",
-            json!({ "id": id, "remark": remark, "url": url }),
-            8_000,
-            true,
-        ),
-        BridgeCommand::SetAppWhitelist {
-            enabled,
-            target_group,
-            apps,
-        } => {
-            let apps: Vec<serde_json::Value> = apps
-                .into_iter()
-                .map(|(kind, value)| json!({ "kind": kind, "value": value }))
-                .collect();
-            (
-                "app_whitelist_set",
-                json!({
-                    "enabled": enabled,
-                    "target_group": target_group,
-                    "apps": apps,
-                }),
-                30_000,
-                true,
-            )
-        }
-    };
-    let is_data_op = matches!(op, "node_detail" | "uwp_list" | "uwp_exempt" | "uwp_clear");
-    let outcome = call_ui_shared(
-        info,
-        shared,
-        paths,
-        expected_exe,
-        seq,
-        op,
-        params,
-        Duration::from_millis(timeout_ms),
-    );
-    if let Some(request_seq) = port_request_seq {
+    if spec.receipt == BridgeReceipt::Port {
+        let request_seq = request_seq.unwrap_or(0);
         match outcome {
             Ok(response) if response.ok => {
                 let snapshot = serde_json::from_value::<SupervisorSnapshot>(response.data).ok();
@@ -758,7 +1117,7 @@ fn run_bridge_command(
                     .unwrap_or_else(|| "rejected".to_string());
                 tracing::warn!(
                     target: "weir::bridge",
-                    op = "set_preferred_mixed_port",
+                    op = spec.op,
                     "port command rejected"
                 );
                 let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
@@ -772,7 +1131,7 @@ fn run_bridge_command(
             Err(_) => {
                 tracing::warn!(
                     target: "weir::bridge",
-                    op = "set_preferred_mixed_port",
+                    op = spec.op,
                     "port command transport failed"
                 );
                 let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
@@ -792,32 +1151,33 @@ fn run_bridge_command(
     }
     match outcome {
         Ok(response) if response.ok => {
-            tracing::info!(target: "weir::bridge", op, "command accepted");
-            if is_data_op {
-                let _ = event_tx.try_send(BridgeEvent::Data {
-                    op,
-                    ok: true,
-                    data: response.data,
-                    message: String::new(),
-                });
-            } else if report {
-                let message = response
-                    .data
-                    .get("resume_warning")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let report_op = if op == "test_delays" {
-                    "test_delays_accepted"
-                } else {
-                    op
-                };
-                let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                    op: report_op,
-                    ok: true,
-                    message,
-                    code: None,
-                });
+            tracing::info!(target: "weir::bridge", op = spec.op, mutating = spec.mutating, "command accepted");
+            match spec.receipt {
+                BridgeReceipt::Data => {
+                    let _ = event_tx.try_send(BridgeEvent::Data {
+                        op: spec.op,
+                        ok: true,
+                        data: response.data,
+                        message: String::new(),
+                    });
+                }
+                BridgeReceipt::Action => {
+                    let message = response
+                        .data
+                        .get("resume_warning")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                        request_seq: request_seq.unwrap_or(0),
+                        op: spec.report_op,
+                        category: spec.category,
+                        ok: true,
+                        message,
+                        code: None,
+                    });
+                }
+                BridgeReceipt::None | BridgeReceipt::Port => {}
             }
         }
         Ok(response) => {
@@ -825,62 +1185,111 @@ fn run_bridge_command(
                 .error
                 .map(|error| (error.message, Some(error.code)))
                 .unwrap_or_else(|| ("rejected".to_string(), Some("REJECTED".to_string())));
-            tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
-            if is_data_op {
-                let _ = event_tx.try_send(BridgeEvent::Data {
-                    op,
-                    ok: false,
-                    data: serde_json::Value::Null,
-                    message,
-                });
-            } else if report {
-                let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                    op,
-                    ok: false,
-                    message,
-                    code,
-                });
+            tracing::warn!(target: "weir::bridge", op = spec.op, %message, "command rejected");
+            match spec.receipt {
+                BridgeReceipt::Data => {
+                    let _ = event_tx.try_send(BridgeEvent::Data {
+                        op: spec.op,
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        message,
+                    });
+                }
+                BridgeReceipt::Action => {
+                    let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                        request_seq: request_seq.unwrap_or(0),
+                        op: spec.op,
+                        category: spec.category,
+                        ok: false,
+                        message,
+                        code,
+                    });
+                }
+                BridgeReceipt::None | BridgeReceipt::Port => {}
             }
         }
         Err(err) => {
-            tracing::warn!(target: "weir::bridge", op, %err, "command transport failed");
-            if is_data_op {
-                let _ = event_tx.try_send(BridgeEvent::Data {
-                    op,
-                    ok: false,
-                    data: serde_json::Value::Null,
-                    message: weir_contract::weir_text!(
-                        "与后台核心通信失败，请重试",
-                        "Could not reach the background core. Please retry."
-                    )
-                    .to_string(),
-                });
-            } else if report {
-                let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                    op,
-                    ok: false,
-                    message: if op == "set_tun_enabled" {
-                        weir_contract::weir_text!(
-                            "操作超时：请稍后在界面确认虚拟网卡状态",
-                            "Operation timed out. Check the virtual adapter status in the app later."
-                        )
-                        .to_string()
-                    } else {
-                        weir_contract::weir_text!(
-                            "与后台核心通信失败，请重试",
-                            "Could not reach the background core. Please retry."
-                        )
-                        .to_string()
-                    },
-                    code: Some(if op == "set_tun_enabled" {
-                        "TUN_START_FAILED"
-                    } else {
-                        "BRIDGE_TRANSPORT_FAILED"
-                    }
-                    .to_string()),
-                });
+            tracing::warn!(target: "weir::bridge", op = spec.op, %err, "command transport failed");
+            match spec.receipt {
+                BridgeReceipt::Data => {
+                    let _ = event_tx.try_send(BridgeEvent::Data {
+                        op: spec.op,
+                        ok: false,
+                        data: serde_json::Value::Null,
+                        message: spec.transport_error.message().to_string(),
+                    });
+                }
+                BridgeReceipt::Action => {
+                    let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                        request_seq: request_seq.unwrap_or(0),
+                        op: spec.op,
+                        category: spec.category,
+                        ok: false,
+                        message: spec.transport_error.message().to_string(),
+                        code: Some(spec.transport_error.code().to_string()),
+                    });
+                }
+                BridgeReceipt::None | BridgeReceipt::Port => {}
             }
         }
+    }
+}
+
+fn execute_bridge_command(
+    command: BridgeCommand,
+    _rpc_seq: u64,
+    event_tx: &SyncSender<BridgeEvent>,
+    call: impl FnOnce(&'static str, serde_json::Value, Duration) -> Result<RpcResponse, String>,
+) {
+    if matches!(command, BridgeCommand::SetDataNeeds { .. }) {
+        return;
+    }
+    let spec = command.spec();
+    let request_seq = command.request_seq();
+    let params = command.into_params();
+    let outcome = call(spec.op, params, Duration::from_millis(spec.timeout_ms));
+    dispatch_bridge_command_outcome(spec, request_seq, outcome, event_tx);
+}
+
+fn report_offline_command(
+    command: &BridgeCommand,
+    handshake_blocked: bool,
+    event_tx: &SyncSender<BridgeEvent>,
+) {
+    let spec = command.spec();
+    match spec.receipt {
+        BridgeReceipt::Port => {
+            let request_seq = command.request_seq().unwrap_or(0);
+            let message = if handshake_blocked {
+                weir_contract::weir_text!(
+                    "后台核心版本不兼容，无法应用本地代理端口，请覆盖安装一次",
+                    "Background core version mismatch; cannot apply the local proxy port. Reinstall the package once."
+                )
+            } else {
+                weir_contract::weir_text!(
+                    "后台核心离线，无法应用本地代理端口",
+                    "Background core is offline; cannot apply the local proxy port"
+                )
+            };
+            let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
+                request_seq,
+                ok: false,
+                message: message.to_string(),
+                conflict: None,
+                actual_port: None,
+            });
+        }
+        BridgeReceipt::Action => {
+            let _ = event_tx.try_send(BridgeEvent::ActionResult {
+                request_seq: command.request_seq().unwrap_or(0),
+                op: spec.op,
+                category: spec.category,
+                ok: false,
+                message: offline_action_message(),
+                code: Some("SUPERVISOR_OFFLINE".to_string()),
+            });
+        }
+        BridgeReceipt::Data | BridgeReceipt::None => {}
     }
 }
 
@@ -950,26 +1359,22 @@ pub fn spawn_bridge() -> BridgeHandle {
                                 target: "weir::bridge",
                                 "dropping queued bridge command while supervisor is offline"
                             );
-                            if let Some((op, true)) = command_op_and_report(&command) {
-                                let _ = slow_event_tx.try_send(BridgeEvent::ActionResult {
-                                    op,
-                                    ok: false,
-                                    message: offline_action_message(),
-                                    code: Some("SUPERVISOR_OFFLINE".to_string()),
-                                });
-                            }
+                            report_offline_command(&command, false, &slow_event_tx);
                             continue;
                         };
                         let seq = slow_shared.next_seq();
-                        run_bridge_command(
-                            &info,
-                            &slow_shared,
-                            &slow_paths,
-                            slow_expected.as_deref(),
-                            seq,
-                            command,
-                            &slow_event_tx,
-                        );
+                        execute_bridge_command(command, seq, &slow_event_tx, |op, params, timeout| {
+                            call_ui_shared(
+                                &info,
+                                &slow_shared,
+                                &slow_paths,
+                                slow_expected.as_deref(),
+                                seq,
+                                op,
+                                params,
+                                timeout,
+                            )
+                        });
                     }
                 })
                 .expect("failed to spawn weir slow bridge thread");
@@ -1159,12 +1564,6 @@ pub fn spawn_bridge() -> BridgeHandle {
                         };
                         continue;
                     }
-                    let port_request_seq = match &command {
-                        BridgeCommand::SetPreferredMixedPort { request_seq, .. } => {
-                            Some(*request_seq)
-                        }
-                        _ => None,
-                    };
                     if control.is_none() {
                         control = read_fresh_control(
                             &paths,
@@ -1180,358 +1579,22 @@ pub fn spawn_bridge() -> BridgeHandle {
                             target: "weir::bridge",
                             "dropping command while supervisor is offline"
                         );
-                        if port_request_seq.is_none()
-                            && let Some((op, true)) = command_op_and_report(&command)
-                        {
-                            let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                                op,
-                                ok: false,
-                                message: offline_action_message(),
-                                code: Some("SUPERVISOR_OFFLINE".to_string()),
-                            });
-                        }
-                        if let Some(request_seq) = port_request_seq {
-                            let message = if handshake_blocked {
-                                weir_contract::weir_text!(
-                                    "后台核心版本不兼容，无法应用本地代理端口，请覆盖安装一次",
-                                    "Background core version mismatch; cannot apply the local proxy port. Reinstall the package once."
-                                )
-                            } else {
-                                weir_contract::weir_text!(
-                                    "后台核心离线，无法应用本地代理端口",
-                                    "Background core is offline; cannot apply the local proxy port"
-                                )
-                            };
-                            let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
-                                request_seq,
-                                ok: false,
-                                message: message.to_string(),
-                                conflict: None,
-                                actual_port: None,
-                            });
-                        }
+                        report_offline_command(&command, handshake_blocked, &event_tx);
                         continue;
                     };
                     seq = seq.wrapping_add(1);
-                    let (op, params, timeout_ms, report): (&str, _, u64, bool) = match command {
-                        BridgeCommand::NodeDetail { name, group } => (
-                            "node_detail",
-                            json!({ "name": name, "group": group }),
-                            5_000,
-                            false,
-                        ),
-                        BridgeCommand::UwpList => {
-                            ("uwp_list", json!({}), 25_000, false)
-                        }
-                        BridgeCommand::UwpExempt {
-                            target,
-                            all,
-                            exempt,
-                        } => (
-                            "uwp_exempt",
-                            json!({ "target": target, "all": all, "exempt": exempt }),
-                            180_000,
-                            false,
-                        ),
-                        BridgeCommand::UwpClear => ("uwp_clear", json!({}), 90_000, false),
-                        _ => match command {
-                        BridgeCommand::RevalidateConfig => {
-                            ("revalidate_config", json!({}), 6_000u64, false)
-                        }
-                        BridgeCommand::SetPreferredMixedPort { port, .. } => (
-                            "set_preferred_mixed_port",
-                            json!({ "port": port }),
-                            30_000u64,
-                            false,
-                        ),
-                        BridgeCommand::SetMode(mode) => {
-                            ("set_mode", json!({ "mode": mode }), 4_000, true)
-                        }
-                        BridgeCommand::SetSystemProxy(enabled) => (
-                            "set_system_proxy",
-                            json!({ "enabled": enabled }),
-                            10_000,
-                            true,
-                        ),
-                        BridgeCommand::SetCoreEnabled(enabled) => (
-                            "set_core_enabled",
-                            json!({ "enabled": enabled }),
-                            60_000,
-                            true,
-                        ),
-                        BridgeCommand::SelectProxy { group, name } => (
-                            "select_proxy",
-                            json!({ "group": group, "name": name }),
-                            4_000,
-                            true,
-                        ),
-                        BridgeCommand::TestDelays(names) => (
-                            "test_delays",
-                            json!({ "names": names }),
-                            4_000,
-                            true,
-                        ),
-                        BridgeCommand::CloseConnection(id) => {
-                            ("connection_close", json!({ "id": id }), 3_000, false)
-                        }
-                        BridgeCommand::SetTunEnabled(enabled) => (
-                            "set_tun_enabled",
-                            json!({ "enabled": enabled }),
-                            60_000,
-                            true,
-                        ),
-                        BridgeCommand::InstallTunService => {
-                            ("install_tun_service", json!({}), 200_000, true)
-                        }
-                        BridgeCommand::UninstallTunService => {
-                            ("uninstall_tun_service", json!({}), 200_000, true)
-                        }
-                        BridgeCommand::UpdateTunService => {
-                            ("update_tun_service", json!({}), 200_000, true)
-                        }
-                        BridgeCommand::ClearPausedTakeover => (
-                            "clear_paused_takeover",
-                            json!({}),
-                            4_000,
-                            false,
-                        ),
-                        BridgeCommand::SubscriptionAdd { url, name } => (
-                            "subscription_add",
-                            json!({ "url": url, "name": name }),
-                            8_000,
-                            true,
-                        ),
-                        BridgeCommand::SubscriptionImportYaml { name, yaml } => (
-                            "subscription_import_yaml",
-                            json!({ "name": name, "yaml": yaml }),
-                            30_000,
-                            true,
-                        ),
-                        BridgeCommand::LocalNodesImport { text } => (
-                            "local_nodes_import",
-                            json!({ "text": text }),
-                            30_000,
-                            true,
-                        ),
-                        BridgeCommand::SubscriptionSelect(id) => (
-                            "subscription_select",
-                            json!({ "id": id }),
-                            30_000,
-                            true,
-                        ),
-                        BridgeCommand::SubscriptionRefresh(id) => (
-                            "subscription_refresh",
-                            json!({ "id": id }),
-                            4_000,
-                            true,
-                        ),
-                        BridgeCommand::SubscriptionDelete(id) => (
-                            "subscription_delete",
-                            json!({ "id": id }),
-                            30_000,
-                            true,
-                        ),
-                        BridgeCommand::SubscriptionSetSchedule { id, hours } => (
-                            "subscription_set_auto",
-                            json!({ "id": id, "auto_update": hours > 0, "auto_interval_hours": hours }),
-                            4_000,
-                            true,
-                        ),
-                        BridgeCommand::SubscriptionEdit { id, remark, url } => (
-                            "subscription_edit",
-                            json!({ "id": id, "remark": remark, "url": url }),
-                            8_000,
-                            true,
-                        ),
-                        BridgeCommand::SetAppWhitelist {
-                            enabled,
-                            target_group,
-                            apps,
-                        } => {
-                            let apps: Vec<serde_json::Value> = apps
-                                .into_iter()
-                                .map(|(kind, value)| json!({ "kind": kind, "value": value }))
-                                .collect();
-                            (
-                                "app_whitelist_set",
-                                json!({
-                                    "enabled": enabled,
-                                    "target_group": target_group,
-                                    "apps": apps,
-                                }),
-                                30_000,
-                                true,
-                            )
-                        }
-                        _ => unreachable!("bridge command handled above"),
-                    }
-                    };
-                    let is_data_op = matches!(
-                        op,
-                        "node_detail" | "uwp_list" | "uwp_exempt" | "uwp_clear"
-                    );
-                    let outcome = call_ui(
-                        info,
-                        &mut ui_token,
-                        &paths,
-                        expected_exe.as_deref(),
-                        seq,
-                        op,
-                        params,
-                        Duration::from_millis(timeout_ms),
-                    );
-                    if let Some(request_seq) = port_request_seq {
-                        match outcome {
-                            Ok(response) if response.ok => {
-                                let snapshot = serde_json::from_value::<SupervisorSnapshot>(
-                                    response.data,
-                                )
-                                .ok();
-                                let conflict =
-                                    snapshot.as_ref().and_then(|value| value.mixed_port_conflict);
-                                let actual_port =
-                                    snapshot.as_ref().map(|value| value.mixed_port);
-                                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
-                                    request_seq,
-                                    ok: true,
-                                    message: String::new(),
-                                    conflict,
-                                    actual_port,
-                                });
-                            }
-                            Ok(response) => {
-                                let message = response
-                                    .error
-                                    .map(|error| error.message)
-                                    .unwrap_or_else(|| "rejected".to_string());
-                                tracing::warn!(
-                                    target: "weir::bridge",
-                                    op = "set_preferred_mixed_port",
-                                    "port command rejected"
-                                );
-                                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
-                                    request_seq,
-                                    ok: false,
-                                    message,
-                                    conflict: None,
-                                    actual_port: None,
-                                });
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    target: "weir::bridge",
-                                    op = "set_preferred_mixed_port",
-                                    "port command transport failed"
-                                );
-                                let _ = event_tx.try_send(BridgeEvent::PortApplyResult {
-                                    request_seq,
-                                    ok: false,
-                                    message: weir_contract::weir_text!(
-                                        "与后台核心通信失败，请重试",
-                                        "Could not reach the background core. Please retry."
-                                    )
-                                    .to_string(),
-                                    conflict: None,
-                                    actual_port: None,
-                                });
-                            }
-                        }
-                        continue;
-                    }
-                    match outcome {
-                        Ok(response) if response.ok => {
-                            tracing::info!(target: "weir::bridge", op, "command accepted");
-                            if is_data_op {
-                                let _ = event_tx.try_send(BridgeEvent::Data {
-                                    op,
-                                    ok: true,
-                                    data: response.data,
-                                    message: String::new(),
-                                });
-                            } else if report {
-                                let message = response
-                                    .data
-                                    .get("resume_warning")
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
-                                let report_op = if op == "test_delays" {
-                                    "test_delays_accepted"
-                                } else {
-                                    op
-                                };
-                                let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                                    op: report_op,
-                                    ok: true,
-                                    message,
-                                    code: None,
-                                });
-                            }
-                        }
-                        Ok(response) => {
-                            let (message, code) = response
-                                .error
-                                .map(|error| (error.message, Some(error.code)))
-                                .unwrap_or_else(|| {
-                                    ("rejected".to_string(), Some("REJECTED".to_string()))
-                                });
-                            tracing::warn!(target: "weir::bridge", op, %message, "command rejected");
-                            if is_data_op {
-                                let _ = event_tx.try_send(BridgeEvent::Data {
-                                    op,
-                                    ok: false,
-                                    data: serde_json::Value::Null,
-                                    message,
-                                });
-                            } else if report {
-                                let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                                    op,
-                                    ok: false,
-                                    message,
-                                    code,
-                                });
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(target: "weir::bridge", op, %err, "command transport failed");
-                            if is_data_op {
-                                let _ = event_tx.try_send(BridgeEvent::Data {
-                                    op,
-                                    ok: false,
-                                    data: serde_json::Value::Null,
-                                    message: weir_contract::weir_text!(
-                                        "与后台核心通信失败，请重试",
-                                        "Could not reach the background core. Please retry."
-                                    )
-                                    .to_string(),
-                                });
-                            } else if report {
-                                let _ = event_tx.try_send(BridgeEvent::ActionResult {
-                                    op,
-                                    ok: false,
-                                    message: if op == "set_tun_enabled" {
-                                        weir_contract::weir_text!(
-                                            "操作超时：请稍后在界面确认虚拟网卡状态",
-                                            "Operation timed out. Check the virtual adapter status in the app later."
-                                        )
-                                        .to_string()
-                                    } else {
-                                        weir_contract::weir_text!(
-                                            "与后台核心通信失败，请重试",
-                                            "Could not reach the background core. Please retry."
-                                        )
-                                        .to_string()
-                                    },
-                                    code: Some(if op == "set_tun_enabled" {
-                                        "TUN_START_FAILED"
-                                    } else {
-                                        "BRIDGE_TRANSPORT_FAILED"
-                                    }
-                                    .to_string()),
-                                });
-                            }
-                        }
-                    }
+                    execute_bridge_command(command, seq, &event_tx, |op, params, timeout| {
+                        call_ui(
+                            info,
+                            &mut ui_token,
+                            &paths,
+                            expected_exe.as_deref(),
+                            seq,
+                            op,
+                            params,
+                            timeout,
+                        )
+                    });
                 }
 
                 if control.is_none() {
@@ -1849,22 +1912,35 @@ mod tests {
             BridgeCommand::SelectProxy {
                 group: "Proxy".into(),
                 name: "node".into(),
+                request_seq: 1,
             },
-            BridgeCommand::SubscriptionRefresh("sub-1".into()),
-            BridgeCommand::SubscriptionDelete("sub-1".into()),
+            BridgeCommand::SubscriptionRefresh {
+                id: "sub-1".into(),
+                request_seq: 2,
+            },
+            BridgeCommand::SubscriptionDelete {
+                id: "sub-1".into(),
+                request_seq: 3,
+            },
             BridgeCommand::SubscriptionSetSchedule {
                 id: "sub-1".into(),
                 hours: 24,
+                request_seq: 4,
             },
             BridgeCommand::SubscriptionEdit {
                 id: "sub-1".into(),
                 remark: Some("remark".into()),
                 url: None,
+                request_seq: 5,
             },
         ] {
-            let (_, report) = command_op_and_report(&command)
-                .unwrap_or_else(|| panic!("{command:?} must report failures"));
-            assert!(report, "{command:?} must deliver a failure receipt");
+            let spec = command.spec();
+            assert_eq!(
+                spec.receipt,
+                BridgeReceipt::Action,
+                "{command:?} must deliver a failure receipt"
+            );
+            assert!(spec.mutating, "{command:?} must be marked mutating");
         }
     }
 
@@ -2042,12 +2118,20 @@ mod tests {
     #[test]
     fn bridge_routes_slow_rpcs_and_keeps_test_delays_off_the_slow_lane() {
         assert_eq!(
-            BridgeCommand::TestDelays(vec!["node-a".to_string()]).lane(),
+            BridgeCommand::TestDelays {
+                names: vec!["node-a".to_string()],
+                request_seq: 1,
+            }
+            .lane(),
             BridgeLane::Fast,
             "test_delays only accepts work; probes run in the supervisor worker pool"
         );
         assert_eq!(
-            BridgeCommand::SetMode("rule".into()).lane(),
+            BridgeCommand::SetMode {
+                mode: "rule".into(),
+                request_seq: 2,
+            }
+            .lane(),
             BridgeLane::Fast
         );
         assert_eq!(
@@ -2068,10 +2152,17 @@ mod tests {
             BridgeLane::Slow
         );
         assert_eq!(
-            BridgeCommand::SubscriptionRefresh("sub-1".into()).lane(),
+            BridgeCommand::SubscriptionRefresh {
+                id: "sub-1".into(),
+                request_seq: 3,
+            }
+            .lane(),
             BridgeLane::Slow
         );
-        assert_eq!(BridgeCommand::InstallTunService.lane(), BridgeLane::Slow);
+        assert_eq!(
+            BridgeCommand::InstallTunService { request_seq: 4 }.lane(),
+            BridgeLane::Slow
+        );
         assert_eq!(
             BridgeCommand::NodeDetail {
                 name: "node-a".into(),
@@ -2125,15 +2216,24 @@ mod tests {
     #[test]
     fn bounded_command_channels_reject_when_full() {
         let (tx, rx) = sync_channel::<BridgeCommand>(1);
-        tx.try_send(BridgeCommand::TestDelays(vec!["node-a".to_string()]))
-            .expect("first command fits");
+        tx.try_send(BridgeCommand::TestDelays {
+            names: vec!["node-a".to_string()],
+            request_seq: 1,
+        })
+        .expect("first command fits");
         assert!(matches!(
-            tx.try_send(BridgeCommand::TestDelays(vec!["node-b".to_string()])),
+            tx.try_send(BridgeCommand::TestDelays {
+                names: vec!["node-b".to_string()],
+                request_seq: 2,
+            }),
             Err(TrySendError::Full(_))
         ));
         drop(rx);
         assert!(matches!(
-            tx.try_send(BridgeCommand::SetMode("rule".into())),
+            tx.try_send(BridgeCommand::SetMode {
+                mode: "rule".into(),
+                request_seq: 3,
+            }),
             Err(TrySendError::Disconnected(_))
         ));
     }
@@ -2177,5 +2277,263 @@ mod tests {
             "unexpected error: {error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_commands() -> Vec<BridgeCommand> {
+        vec![
+            BridgeCommand::RevalidateConfig,
+            BridgeCommand::SetDataNeeds {
+                proxies: true,
+                connections: false,
+            },
+            BridgeCommand::SetPreferredMixedPort {
+                port: Some(7890),
+                request_seq: 1,
+            },
+            BridgeCommand::SetMode {
+                mode: "rule".into(),
+                request_seq: 2,
+            },
+            BridgeCommand::SetSystemProxy {
+                enabled: true,
+                request_seq: 3,
+            },
+            BridgeCommand::SetCoreEnabled {
+                enabled: true,
+                request_seq: 4,
+            },
+            BridgeCommand::SelectProxy {
+                group: "PROXY".into(),
+                name: "node".into(),
+                request_seq: 5,
+            },
+            BridgeCommand::TestDelays {
+                names: vec!["node".into()],
+                request_seq: 6,
+            },
+            BridgeCommand::CloseConnection("conn-1".into()),
+            BridgeCommand::SetTunEnabled {
+                enabled: true,
+                request_seq: 7,
+            },
+            BridgeCommand::InstallTunService { request_seq: 8 },
+            BridgeCommand::UninstallTunService { request_seq: 9 },
+            BridgeCommand::UpdateTunService { request_seq: 10 },
+            BridgeCommand::ClearPausedTakeover,
+            BridgeCommand::SubscriptionAdd {
+                url: "https://example.test/sub".into(),
+                name: None,
+                request_seq: 11,
+            },
+            BridgeCommand::SubscriptionImportYaml {
+                name: "Local".into(),
+                yaml: "proxies: []".into(),
+                request_seq: 12,
+            },
+            BridgeCommand::LocalNodesImport {
+                text: "trojan://x".into(),
+                request_seq: 13,
+            },
+            BridgeCommand::SubscriptionSelect {
+                id: "sub-1".into(),
+                request_seq: 14,
+            },
+            BridgeCommand::SubscriptionRefresh {
+                id: "sub-1".into(),
+                request_seq: 15,
+            },
+            BridgeCommand::SubscriptionDelete {
+                id: "sub-1".into(),
+                request_seq: 16,
+            },
+            BridgeCommand::SubscriptionSetSchedule {
+                id: "sub-1".into(),
+                hours: 24,
+                request_seq: 17,
+            },
+            BridgeCommand::SubscriptionEdit {
+                id: "sub-1".into(),
+                remark: Some("remark".into()),
+                url: None,
+                request_seq: 18,
+            },
+            BridgeCommand::SetAppWhitelist {
+                enabled: true,
+                target_group: "PROXY".into(),
+                apps: vec![("name".into(), "app.exe".into())],
+                request_seq: 19,
+            },
+            BridgeCommand::NodeDetail {
+                name: "node".into(),
+                group: "PROXY".into(),
+            },
+            BridgeCommand::UwpList,
+            BridgeCommand::UwpExempt {
+                target: None,
+                all: true,
+                exempt: true,
+            },
+            BridgeCommand::UwpClear,
+        ]
+    }
+
+    #[test]
+    fn command_spec_table_covers_every_command_and_derives_failures_once() {
+        let commands = sample_commands();
+        let mut ops = std::collections::BTreeSet::new();
+        for command in &commands {
+            let spec = command.spec();
+            assert!(!spec.op.is_empty());
+            assert!(
+                ops.insert(spec.op),
+                "duplicate op {} in {command:?}",
+                spec.op
+            );
+            assert_eq!(command.lane(), spec.lane);
+            match spec.receipt {
+                BridgeReceipt::Action | BridgeReceipt::Port => {
+                    assert!(spec.mutating);
+                    assert!(
+                        command.request_seq().is_some(),
+                        "{command:?} must carry request_seq"
+                    );
+                }
+                BridgeReceipt::Data | BridgeReceipt::None => {
+                    assert!(command.request_seq().is_none());
+                }
+            }
+            if spec.op == "set_tun_enabled" {
+                assert_eq!(spec.transport_error, BridgeTransportError::TunTimeout);
+                assert_eq!(spec.transport_error.code(), "TUN_START_FAILED");
+            } else if matches!(spec.receipt, BridgeReceipt::Action | BridgeReceipt::Port) {
+                assert_eq!(spec.transport_error, BridgeTransportError::Unreachable);
+                assert_eq!(spec.transport_error.code(), "BRIDGE_TRANSPORT_FAILED");
+            }
+        }
+        assert_eq!(commands.len(), ops.len());
+        let mode = BridgeCommand::SetMode {
+            mode: "rule".into(),
+            request_seq: 9,
+        };
+        let spec = mode.spec();
+        assert_eq!(spec.op, "set_mode");
+        assert_eq!(spec.report_op, "set_mode");
+        assert_eq!(spec.category, ActionCategory::Mode);
+        assert_eq!(spec.timeout_ms, 4_000);
+        assert_eq!(spec.receipt, BridgeReceipt::Action);
+        let delays = BridgeCommand::TestDelays {
+            names: vec!["node".into()],
+            request_seq: 10,
+        };
+        assert_eq!(delays.spec().report_op, "test_delays_accepted");
+        let whitelist = BridgeCommand::SetAppWhitelist {
+            enabled: true,
+            target_group: "PROXY".into(),
+            apps: vec![("name".into(), "app.exe".into())],
+            request_seq: 11,
+        };
+        assert_eq!(whitelist.spec().category, ActionCategory::Whitelist);
+        assert_eq!(
+            whitelist.into_params(),
+            json!({
+                "enabled": true,
+                "target_group": "PROXY",
+                "apps": [{"kind": "name", "value": "app.exe"}],
+            })
+        );
+    }
+
+    #[test]
+    fn single_dispatch_derives_transport_errors_and_action_events_from_spec() {
+        let (tx, rx) = sync_channel(4);
+        let tun = BridgeCommand::SetTunEnabled {
+            enabled: true,
+            request_seq: 21,
+        };
+        dispatch_bridge_command_outcome(
+            tun.spec(),
+            tun.request_seq(),
+            Err("timed out".into()),
+            &tx,
+        );
+        match rx.try_recv().expect("tun event") {
+            BridgeEvent::ActionResult {
+                request_seq,
+                op,
+                category,
+                ok,
+                message,
+                code,
+            } => {
+                assert_eq!(request_seq, 21);
+                assert_eq!(op, "set_tun_enabled");
+                assert_eq!(category, ActionCategory::Tun);
+                assert!(!ok);
+                assert_eq!(code.as_deref(), Some("TUN_START_FAILED"));
+                assert_eq!(
+                    message,
+                    weir_contract::weir_text!(
+                        "操作超时：请稍后在界面确认虚拟网卡状态",
+                        "Operation timed out. Check the virtual adapter status in the app later."
+                    )
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        let mode = BridgeCommand::SetMode {
+            mode: "global".into(),
+            request_seq: 22,
+        };
+        dispatch_bridge_command_outcome(
+            mode.spec(),
+            mode.request_seq(),
+            Err("connection refused".into()),
+            &tx,
+        );
+        match rx.try_recv().expect("mode event") {
+            BridgeEvent::ActionResult {
+                request_seq,
+                op,
+                category,
+                ok,
+                message,
+                code,
+            } => {
+                assert_eq!(request_seq, 22);
+                assert_eq!(op, "set_mode");
+                assert_eq!(category, ActionCategory::Mode);
+                assert!(!ok);
+                assert_eq!(code.as_deref(), Some("BRIDGE_TRANSPORT_FAILED"));
+                assert_eq!(
+                    message,
+                    weir_contract::weir_text!(
+                        "与后台核心通信失败，请重试",
+                        "Could not reach the background core. Please retry."
+                    )
+                );
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+        let proxy = BridgeCommand::SetSystemProxy {
+            enabled: true,
+            request_seq: 23,
+        };
+        let response = RpcResponse::ok(5, json!({"resume_warning": "warn"}));
+        dispatch_bridge_command_outcome(proxy.spec(), proxy.request_seq(), Ok(response), &tx);
+        match rx.try_recv().expect("ok event") {
+            BridgeEvent::ActionResult {
+                request_seq,
+                op,
+                ok,
+                message,
+                ..
+            } => {
+                assert_eq!(request_seq, 23);
+                assert_eq!(op, "set_system_proxy");
+                assert!(ok);
+                assert_eq!(message, "warn");
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
     }
 }

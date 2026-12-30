@@ -92,7 +92,7 @@ impl NodeInfo {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TrafficPoint {
     pub label: String,
     pub down: f64,

@@ -17,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::bridge::{BridgeCommand, BridgeEvent, BridgeHandle, spawn_bridge};
+use crate::bridge::{ActionCategory, BridgeCommand, BridgeEvent, BridgeHandle, spawn_bridge};
 use crate::config::{ConfigIssue, ConfigUiState};
 use crate::dot_matrix_loader::{DotMatrixEntity, DotMatrixMode};
 use crate::live_rates::{RateReadout, TrafficChart};
@@ -30,7 +30,7 @@ use crate::proxies::{NodeSort, ProxiesDelegate, region_breakdown};
 use crate::radial::RadialEntity;
 use crate::theme::{SANS_FAMILY, SERIF_FAMILY, TITLEBAR_H, palette};
 use crate::traffic::ConnectionsDelegate;
-use crate::ui_diff::{UiDiff, overview_fp, proxies_header_fp, root_notify_needed, traffic_fp};
+use crate::ui_diff::{UiDiff, overview_fp, root_notify_needed, traffic_fp};
 use crate::update::{UpdaterEvent, spawn_update_loop};
 use crate::update_ui::{UpdateCardState, UpdateUiState, update_card_should_float};
 use crate::widgets::{RadialPulseKind, radial_base_state, tip};
@@ -93,14 +93,135 @@ impl TakeoverMemory {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusCapsuleError {
+    pub(crate) category: ActionCategory,
+    pub(crate) title: String,
+    pub(crate) message: String,
+    pub(crate) code: String,
+    pub(crate) detail: Option<String>,
+}
+
+impl StatusCapsuleError {
+    pub(crate) fn new(
+        category: ActionCategory,
+        code: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            category,
+            title: category.title().to_string(),
+            message: message.into(),
+            code: code.into(),
+            detail: None,
+        }
+    }
+
+    pub(crate) fn action_failure(
+        category: ActionCategory,
+        code: Option<String>,
+        message: String,
+    ) -> Self {
+        let code = code
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| category.default_code().to_string());
+        Self::new(category, code, message)
+    }
+}
+
+pub(crate) const IN_FLIGHT_ACTION_TIMEOUT: Duration = Duration::from_secs(35);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InFlightEntry {
+    request_seq: u64,
+    started: Instant,
+    timeout: Duration,
+}
+
+#[derive(Default)]
+pub(crate) struct InFlightActions {
+    entries: std::collections::BTreeMap<&'static str, InFlightEntry>,
+}
+
+impl InFlightActions {
+    pub(crate) fn try_begin(
+        &mut self,
+        op: &'static str,
+        request_seq: u64,
+        now: Instant,
+        timeout: Duration,
+    ) -> bool {
+        self.expire(now);
+        if self.entries.contains_key(op) {
+            return false;
+        }
+        self.entries.insert(
+            op,
+            InFlightEntry {
+                request_seq,
+                started: now,
+                timeout,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn finish(&mut self, op: &'static str, request_seq: u64) -> bool {
+        if self
+            .entries
+            .get(op)
+            .is_some_and(|entry| entry.request_seq == request_seq)
+        {
+            self.entries.remove(op);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_busy(&mut self, op: &str, now: Instant) -> bool {
+        self.expire(now);
+        self.entries.contains_key(op)
+    }
+
+    pub(crate) fn current_seq(&self, op: &str) -> Option<u64> {
+        self.entries.get(op).map(|entry| entry.request_seq)
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.started) < entry.timeout);
+        self.entries.len() != before
+    }
+}
+
+pub(crate) fn take_matching_pending<T>(
+    pending: &mut Option<T>,
+    request_seq: u64,
+    seq_of: impl Fn(&T) -> u64,
+) -> Option<T> {
+    if pending
+        .as_ref()
+        .is_some_and(|slot| seq_of(slot) == request_seq)
+    {
+        pending.take()
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ModePending {
+    request_seq: u64,
     previous: ProxyMode,
     target: ProxyMode,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NodeSelectionPending {
+    pub(crate) request_seq: u64,
     pub(crate) group_index: usize,
     pub(crate) previous_node_id: usize,
     pub(crate) previous_active_node_id: usize,
@@ -109,7 +230,30 @@ pub(crate) struct NodeSelectionPending {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SubscriptionEditPending {
+    pub(crate) request_seq: u64,
     pub(crate) id: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WhitelistPending {
+    pub(crate) request_seq: u64,
+    pub(crate) baseline: AppWhitelistSnapshot,
+    pub(crate) view: AppWhitelistSnapshot,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CorePending {
+    request_seq: u64,
+    previous_proxy_on: bool,
+    previous_system_proxy_on: bool,
+    previous_tun_optimistic: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TunTogglePending {
+    request_seq: u64,
+    previous: bool,
+    target: bool,
 }
 
 pub(crate) fn rollback_node_selection_state(
@@ -139,6 +283,7 @@ pub(crate) fn restore_subscription_edit_after_failure(
 
 #[derive(Clone, Copy, Debug)]
 struct SystemProxyPending {
+    request_seq: u64,
     previous: bool,
     target: bool,
 }
@@ -366,15 +511,22 @@ pub struct WeirApp {
     mode_pending: Option<ModePending>,
     node_selection_pending: Option<NodeSelectionPending>,
     pub(crate) subscription_edit_pending: Option<SubscriptionEditPending>,
-    pub(crate) subscription_delete_pending: Option<String>,
+    pub(crate) subscription_delete_pending: Option<u64>,
     system_proxy_pending: Option<SystemProxyPending>,
     tun_optimistic: Option<bool>,
+    tun_toggle_pending: Option<TunTogglePending>,
+    tun_service_pending_seq: Option<u64>,
+    core_pending_action: Option<CorePending>,
+    pub(crate) action_seq: u64,
+    pub(crate) in_flight_actions: InFlightActions,
+    pub(crate) test_delays_pending_seq: Option<u64>,
     synced_nodes_revision: u64,
     synced_groups_revision: u64,
     synced_connections_rev: u64,
     synced_traffic_history: bool,
     history_rev: u64,
-    pub(crate) proxies_regions: Vec<(&'static str, usize)>,
+    pub(crate) proxies_regions: Arc<[(&'static str, usize)]>,
+    proxies_group_summary: Arc<[(String, usize)]>,
     delay_generation_seen: u64,
     delay_batch_seq_seen: u64,
     delay_results_cache: std::collections::BTreeMap<String, Option<u16>>,
@@ -435,8 +587,7 @@ pub struct WeirApp {
     pub(crate) core_pending: bool,
     pub(crate) tun_notice: Option<String>,
     pub(crate) takeover_notice: Option<String>,
-    pub(crate) tun_error: Option<String>,
-    pub(crate) tun_error_code: Option<(String, String)>,
+    pub(crate) tun_error: Option<StatusCapsuleError>,
     pub(crate) external_notice: Option<String>,
     external_notice_fp: Option<String>,
     pub(crate) version_notice: Option<String>,
@@ -462,7 +613,7 @@ pub struct WeirApp {
     pub(crate) import_notice: Option<String>,
     pub(crate) file_dialog_busy: bool,
     pub(crate) running_apps: Vec<RunningApp>,
-    pub(crate) whitelist_pending_view: Option<AppWhitelistSnapshot>,
+    pub(crate) whitelist_pending: Option<WhitelistPending>,
     pub(crate) node_detail: Option<weir_contract::node_detail::NodeDetail>,
     pub(crate) node_detail_revealed: bool,
     pub(crate) node_detail_loading: bool,
@@ -728,10 +879,16 @@ impl WeirApp {
         } else {
             Vec::new()
         };
-        let initial_regions = groups
+        let initial_regions: Arc<[(&'static str, usize)]> = groups
             .first()
             .map(|group| region_breakdown(&group.nodes))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into();
+        let initial_group_summary: Arc<[(String, usize)]> = groups
+            .iter()
+            .map(|group| (group.name.clone(), group.nodes.len()))
+            .collect::<Vec<_>>()
+            .into();
         let weak_app = cx.weak_entity();
 
         let mut delegate = ProxiesDelegate::new(nodes.clone(), active_node_id, weak_app.clone());
@@ -1016,12 +1173,19 @@ impl WeirApp {
             subscription_delete_pending: None,
             system_proxy_pending: None,
             tun_optimistic: None,
+            tun_toggle_pending: None,
+            tun_service_pending_seq: None,
+            core_pending_action: None,
+            action_seq: 0,
+            in_flight_actions: InFlightActions::default(),
+            test_delays_pending_seq: None,
             synced_nodes_revision: 0,
             synced_groups_revision: 0,
             synced_connections_rev: 0,
             synced_traffic_history: false,
             history_rev: 0,
             proxies_regions: initial_regions,
+            proxies_group_summary: initial_group_summary,
             delay_generation_seen: 0,
             delay_batch_seq_seen: 0,
             delay_results_cache: std::collections::BTreeMap::new(),
@@ -1084,8 +1248,9 @@ impl WeirApp {
             core_pending: false,
             tun_notice: None,
             takeover_notice: None,
-            tun_error: qa_mock_long_error,
-            tun_error_code: None,
+            tun_error: qa_mock_long_error.map(|message| {
+                StatusCapsuleError::new(ActionCategory::Tun, "DEMO_LONG_ERROR", message)
+            }),
             external_notice: None,
             external_notice_fp: None,
             version_notice: None,
@@ -1113,7 +1278,7 @@ impl WeirApp {
             import_notice: None,
             file_dialog_busy: false,
             running_apps: Vec::new(),
-            whitelist_pending_view: None,
+            whitelist_pending: None,
             node_detail: None,
             node_detail_revealed: false,
             node_detail_loading: false,
@@ -1192,12 +1357,22 @@ impl WeirApp {
                                 cx.notify();
                             }
                             BridgeEvent::ActionResult {
+                                request_seq,
                                 op,
+                                category,
                                 ok,
                                 message,
                                 code,
                             } => {
-                                app.apply_bridge_action(op, ok, message, code, cx);
+                                app.apply_bridge_action(
+                                    request_seq,
+                                    op,
+                                    category,
+                                    ok,
+                                    message,
+                                    code,
+                                    cx,
+                                );
                             }
                             BridgeEvent::Data {
                                 op,
@@ -1285,6 +1460,9 @@ impl WeirApp {
                     }
                     app.tick_traffic_freeze(cx);
                     app.tick_port_apply(cx);
+                    if app.in_flight_actions.expire(Instant::now()) {
+                        cx.notify();
+                    }
                     if app.stats_enabled && app.stats_last_log.elapsed() >= Duration::from_secs(6) {
                         let (ticker_spawns, edge_starts, pulse_starts) =
                             crate::radial::debug_counters();
@@ -1607,7 +1785,6 @@ impl WeirApp {
 
     pub(crate) fn dismiss_status_capsule(&mut self, cx: &mut Context<Self>) {
         self.tun_error = None;
-        self.tun_error_code = None;
         self.tun_notice = None;
         self.takeover_notice = None;
         self.external_notice = None;
@@ -1650,11 +1827,22 @@ impl WeirApp {
     }
 
     pub(crate) fn tun_error_code_text(&self) -> &str {
-        self.tun_error_code
+        self.tun_error
             .as_ref()
-            .filter(|(message, _)| self.tun_error.as_deref() == Some(message.as_str()))
-            .map(|(_, code)| code.as_str())
+            .map(|error| error.code.as_str())
             .unwrap_or("TUN_OPERATION_FAILED")
+    }
+
+    pub(crate) fn next_action_seq(&mut self) -> u64 {
+        self.action_seq = self.action_seq.wrapping_add(1);
+        self.action_seq
+    }
+
+    pub(crate) fn begin_in_flight_action(&mut self, op: &'static str) -> Option<u64> {
+        let request_seq = self.next_action_seq();
+        self.in_flight_actions
+            .try_begin(op, request_seq, Instant::now(), IN_FLIGHT_ACTION_TIMEOUT)
+            .then_some(request_seq)
     }
 
     pub(crate) fn palette_nodes_caption(&self) -> String {
@@ -1765,17 +1953,25 @@ impl WeirApp {
             return;
         }
         if self.supervisor.is_none() {
-            self.tun_error = Some(
+            self.tun_error = Some(StatusCapsuleError::new(
+                ActionCategory::Tun,
+                "SUPERVISOR_OFFLINE",
                 weir_text!(
                     "后台核心离线，无法切换虚拟网卡",
                     "Background core offline; cannot toggle the virtual adapter"
-                )
-                .to_string(),
-            );
+                ),
+            ));
             cx.notify();
             return;
         }
+        let previous = self.tun_enabled();
+        let request_seq = self.next_action_seq();
         self.tun_pending = true;
+        self.tun_toggle_pending = Some(TunTogglePending {
+            request_seq,
+            previous,
+            target: enabled,
+        });
         self.tun_optimistic = Some(enabled);
         self.tun_error = None;
         self.takeover_notice = None;
@@ -1792,7 +1988,10 @@ impl WeirApp {
             )
             .to_string()
         });
-        self.bridge.send(BridgeCommand::SetTunEnabled(enabled));
+        self.bridge.send(BridgeCommand::SetTunEnabled {
+            enabled,
+            request_seq,
+        });
         self.trigger_radial_pulse(
             if enabled {
                 RadialPulseKind::TakeoverOn
@@ -1809,7 +2008,9 @@ impl WeirApp {
         if self.tun_pending || self.supervisor.is_none() {
             return;
         }
+        let request_seq = self.next_action_seq();
         self.tun_pending = true;
+        self.tun_service_pending_seq = Some(request_seq);
         self.tun_error = None;
         self.tun_notice = Some(
             weir_text!(
@@ -1818,7 +2019,8 @@ impl WeirApp {
             )
             .to_string(),
         );
-        self.bridge.send(BridgeCommand::InstallTunService);
+        self.bridge
+            .send(BridgeCommand::InstallTunService { request_seq });
         cx.notify();
     }
 
@@ -1826,7 +2028,9 @@ impl WeirApp {
         if self.tun_pending || self.supervisor.is_none() {
             return;
         }
+        let request_seq = self.next_action_seq();
         self.tun_pending = true;
+        self.tun_service_pending_seq = Some(request_seq);
         self.tun_error = None;
         self.tun_notice = Some(
             weir_text!(
@@ -1835,7 +2039,8 @@ impl WeirApp {
             )
             .to_string(),
         );
-        self.bridge.send(BridgeCommand::UpdateTunService);
+        self.bridge
+            .send(BridgeCommand::UpdateTunService { request_seq });
         cx.notify();
     }
 
@@ -1843,7 +2048,9 @@ impl WeirApp {
         if self.tun_pending || self.supervisor.is_none() {
             return;
         }
+        let request_seq = self.next_action_seq();
         self.tun_pending = true;
+        self.tun_service_pending_seq = Some(request_seq);
         self.tun_error = None;
         self.tun_notice = Some(
             weir_text!(
@@ -1852,7 +2059,8 @@ impl WeirApp {
             )
             .to_string(),
         );
-        self.bridge.send(BridgeCommand::UninstallTunService);
+        self.bridge
+            .send(BridgeCommand::UninstallTunService { request_seq });
         cx.notify();
     }
 
@@ -1871,22 +2079,32 @@ impl WeirApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_bridge_action(
         &mut self,
+        request_seq: u64,
         op: &'static str,
+        category: ActionCategory,
         ok: bool,
         message: String,
         code: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !ok {
-            self.tun_error_code = Some((
-                message.clone(),
-                code.unwrap_or_else(|| "TUN_ACTION_FAILED".to_string()),
-            ));
+        if let Some(current_seq) = self.in_flight_actions.current_seq(op) {
+            if current_seq != request_seq {
+                return;
+            }
+            self.in_flight_actions.finish(op, request_seq);
         }
         match op {
             "set_core_enabled" => {
+                let Some(pending) =
+                    take_matching_pending(&mut self.core_pending_action, request_seq, |slot| {
+                        slot.request_seq
+                    })
+                else {
+                    return;
+                };
                 self.core_pending = false;
                 self.tun_notice = None;
                 if ok {
@@ -1900,40 +2118,45 @@ impl WeirApp {
                     tracing::info!(target: "weir::core", "master switch action completed");
                 } else {
                     tracing::warn!(target: "weir::core", "master switch action failed");
-                    self.tun_optimistic = None;
+                    self.tun_optimistic = pending.previous_tun_optimistic;
                     if let Some(supervisor) = self.supervisor.as_ref() {
                         self.proxy_on = supervisor.core_running && supervisor.healthy;
                         self.config.system_proxy_on = supervisor.system_proxy.owned_by_weir;
+                    } else {
+                        self.proxy_on = pending.previous_proxy_on;
+                        self.config.system_proxy_on = pending.previous_system_proxy_on;
                     }
                     self.takeover_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 self.sync_radial(cx);
                 cx.notify();
             }
             "set_mode" => {
-                let pending = self.mode_pending.take();
+                let Some(pending) =
+                    take_matching_pending(&mut self.mode_pending, request_seq, |slot| {
+                        slot.request_seq
+                    })
+                else {
+                    return;
+                };
                 if !ok {
-                    let previous = pending.map(|pending| pending.previous);
-                    if let Some(previous) = previous {
-                        self.mode = previous;
-                        let pulse = match previous {
-                            ProxyMode::Rule => RadialPulseKind::ModeRule,
-                            ProxyMode::Global => RadialPulseKind::ModeGlobal,
-                            ProxyMode::Direct => RadialPulseKind::ModeDirect,
-                        };
-                        self.trigger_radial_pulse(pulse, cx);
-                    } else if let Some(mode) = self
-                        .supervisor
-                        .as_ref()
-                        .and_then(|snapshot| ProxyMode::from_api(&snapshot.mode))
-                    {
-                        self.mode = mode;
-                    }
+                    self.mode = pending.previous;
+                    let pulse = match pending.previous {
+                        ProxyMode::Rule => RadialPulseKind::ModeRule,
+                        ProxyMode::Global => RadialPulseKind::ModeGlobal,
+                        ProxyMode::Direct => RadialPulseKind::ModeDirect,
+                    };
+                    self.trigger_radial_pulse(pulse, cx);
                     self.takeover_notice = None;
-                    self.tun_error = Some(format!(
-                        weir_text!("模式切换失败：{}", "Mode switch failed: {}"),
-                        message
+                    self.tun_error = Some(StatusCapsuleError::action_failure(
+                        category,
+                        code,
+                        format!(
+                            weir_text!("模式切换失败：{}", "Mode switch failed: {}"),
+                            message
+                        ),
                     ));
                     tracing::warn!(target: "weir::core", "mode switch failed: {message}");
                 }
@@ -1941,28 +2164,30 @@ impl WeirApp {
                 cx.notify();
             }
             "set_system_proxy" => {
-                let pending = self.system_proxy_pending.take();
+                let Some(pending) =
+                    take_matching_pending(&mut self.system_proxy_pending, request_seq, |slot| {
+                        slot.request_seq
+                    })
+                else {
+                    return;
+                };
                 self.tun_notice = None;
                 if ok {
                     self.tun_error = None;
                 } else {
-                    let previous = pending
-                        .map(|pending| pending.previous)
-                        .or_else(|| {
-                            self.supervisor
-                                .as_ref()
-                                .map(|snapshot| snapshot.system_proxy.owned_by_weir)
-                        })
-                        .unwrap_or(false);
-                    self.config.system_proxy_on = previous;
+                    self.config.system_proxy_on = pending.previous;
                     self.takeover_notice = None;
-                    self.tun_error = Some(format!(
-                        weir_text!("系统代理切换失败：{}", "System proxy switch failed: {}"),
-                        message
+                    self.tun_error = Some(StatusCapsuleError::action_failure(
+                        category,
+                        code,
+                        format!(
+                            weir_text!("系统代理切换失败：{}", "System proxy switch failed: {}"),
+                            message
+                        ),
                     ));
                     tracing::warn!(target: "weir::core", "system proxy switch failed: {message}");
                     self.trigger_radial_pulse(
-                        if previous {
+                        if pending.previous {
                             RadialPulseKind::TakeoverOn
                         } else {
                             RadialPulseKind::TakeoverOff
@@ -1974,6 +2199,13 @@ impl WeirApp {
                 cx.notify();
             }
             "test_delays" => {
+                if self
+                    .test_delays_pending_seq
+                    .is_some_and(|seq| seq != request_seq)
+                {
+                    return;
+                }
+                self.test_delays_pending_seq = None;
                 if !ok {
                     let was_testing = self.testing_active;
                     self.testing_active = false;
@@ -1982,9 +2214,13 @@ impl WeirApp {
                     self.clear_delay_testing_flags(cx);
                     self.proxies_list.update(cx, |_list, cx| cx.notify());
                     if !message.trim().is_empty() {
-                        self.tun_error = Some(format!(
-                            weir_text!("测速未完成：{}", "Speed test incomplete: {}"),
-                            message
+                        self.tun_error = Some(StatusCapsuleError::action_failure(
+                            category,
+                            code,
+                            format!(
+                                weir_text!("测速未完成：{}", "Speed test incomplete: {}"),
+                                message
+                            ),
                         ));
                     }
                     if was_testing {
@@ -1994,24 +2230,41 @@ impl WeirApp {
                     cx.notify();
                 }
             }
-            "test_delays_accepted" => {}
+            "test_delays_accepted" => {
+                if self.test_delays_pending_seq == Some(request_seq) {
+                    self.test_delays_pending_seq = None;
+                }
+            }
             "set_tun_enabled" => {
+                let Some(pending) =
+                    take_matching_pending(&mut self.tun_toggle_pending, request_seq, |slot| {
+                        slot.request_seq
+                    })
+                else {
+                    return;
+                };
                 self.tun_pending = false;
                 self.tun_notice = None;
                 if ok {
+                    self.tun_optimistic = Some(pending.target);
                     self.tun_error = None;
                     self.takeover_notice = None;
                     tracing::info!(target: "weir::tun", op, "UI action completed");
                 } else {
                     tracing::warn!(target: "weir::tun", op, "UI action failed");
-                    self.tun_optimistic = None;
+                    self.tun_optimistic = Some(pending.previous);
                     self.takeover_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 self.sync_radial(cx);
                 cx.notify();
             }
             "install_tun_service" | "uninstall_tun_service" | "update_tun_service" => {
+                if self.tun_service_pending_seq != Some(request_seq) {
+                    return;
+                }
+                self.tun_service_pending_seq = None;
                 self.tun_pending = false;
                 self.tun_notice = None;
                 if ok {
@@ -2020,7 +2273,8 @@ impl WeirApp {
                     tracing::info!(target: "weir::tun", op, "UI action completed");
                 } else {
                     tracing::warn!(target: "weir::tun", op, "UI action failed");
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 self.sync_radial(cx);
                 cx.notify();
@@ -2032,20 +2286,26 @@ impl WeirApp {
                 if !ok {
                     self.pending_profile_notice_seq = None;
                     self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                     cx.notify();
                 }
             }
             "subscription_delete" => {
-                self.subscription_delete_pending = None;
+                let Some(_pending) = take_matching_pending(
+                    &mut self.subscription_delete_pending,
+                    request_seq,
+                    |slot| *slot,
+                ) else {
+                    return;
+                };
+                self.pending_profile_notice_seq = None;
+                self.tun_notice = None;
                 if ok {
-                    self.pending_profile_notice_seq = None;
-                    self.tun_notice = None;
                     self.tun_error = None;
                 } else {
-                    self.pending_profile_notice_seq = None;
-                    self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 cx.notify();
             }
@@ -2055,33 +2315,45 @@ impl WeirApp {
                     self.tun_notice = None;
                 } else {
                     self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 cx.notify();
             }
             "subscription_edit" => {
-                let pending = self.subscription_edit_pending.take();
+                let Some(pending) = take_matching_pending(
+                    &mut self.subscription_edit_pending,
+                    request_seq,
+                    |slot| slot.request_seq,
+                ) else {
+                    return;
+                };
                 if ok {
                     self.tun_error = None;
                     self.tun_notice = None;
                 } else {
                     restore_subscription_edit_after_failure(
                         &mut self.subscription_edit_id,
-                        pending,
+                        Some(pending),
                     );
                     self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 cx.notify();
             }
             "select_proxy" => {
-                let pending = self.node_selection_pending.take();
+                let Some(pending) =
+                    take_matching_pending(&mut self.node_selection_pending, request_seq, |slot| {
+                        slot.request_seq
+                    })
+                else {
+                    return;
+                };
                 if ok {
                     self.tun_error = None;
                 } else {
-                    if let Some(pending) = pending {
-                        self.rollback_pending_node_selection(pending, cx);
-                    }
+                    self.rollback_pending_node_selection(pending, cx);
                     let detail = if message.trim().is_empty() {
                         weir_text!("节点切换失败", "Node switch failed").to_string()
                     } else {
@@ -2091,7 +2363,8 @@ impl WeirApp {
                         )
                     };
                     self.tun_notice = None;
-                    self.tun_error = Some(detail);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, detail));
                     tracing::warn!(target: "weir::bridge", "proxy selection failed");
                 }
                 cx.notify();
@@ -2104,17 +2377,30 @@ impl WeirApp {
                     self.config.validating = false;
                 } else {
                     self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
                 }
                 cx.notify();
             }
             "set_app_whitelist" => {
-                self.whitelist_pending_view = None;
+                let Some(pending) =
+                    take_matching_pending(&mut self.whitelist_pending, request_seq, |slot| {
+                        slot.request_seq
+                    })
+                else {
+                    return;
+                };
                 if ok {
                     self.tun_error = None;
                 } else {
                     self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error =
+                        Some(StatusCapsuleError::action_failure(category, code, message));
+                    self.whitelist_pending = Some(WhitelistPending {
+                        request_seq: pending.request_seq,
+                        baseline: pending.baseline.clone(),
+                        view: pending.baseline,
+                    });
                 }
                 cx.notify();
             }
@@ -2267,7 +2553,11 @@ impl WeirApp {
                     self.last_subscription_notice = message.clone();
                     if error {
                         self.tun_notice = None;
-                        self.tun_error = Some(message);
+                        self.tun_error = Some(StatusCapsuleError::new(
+                            ActionCategory::Subscription,
+                            "SUBSCRIPTION_FAILED",
+                            message,
+                        ));
                     } else {
                         self.tun_error = None;
                         self.tun_notice = Some(message);
@@ -2279,8 +2569,12 @@ impl WeirApp {
             {
                 self.pending_profile_notice_seq = None;
             }
-            if self.whitelist_pending_view.as_ref() == Some(&supervisor.app_whitelist) {
-                self.whitelist_pending_view = None;
+            if self
+                .whitelist_pending
+                .as_ref()
+                .is_some_and(|pending| pending.view == supervisor.app_whitelist)
+            {
+                self.whitelist_pending = None;
             }
         }
         if self.first_snapshot_at.is_none() {
@@ -2596,7 +2890,14 @@ impl WeirApp {
                 .groups
                 .get(self.selected_group)
                 .map(|group| region_breakdown(&group.nodes))
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into();
+            self.proxies_group_summary = self
+                .groups
+                .iter()
+                .map(|group| (group.name.clone(), group.nodes.len()))
+                .collect::<Vec<_>>()
+                .into();
             self.synced_nodes_revision = nodes_revision;
         }
         let fp = overview_fp(
@@ -2635,6 +2936,12 @@ impl WeirApp {
             self.groups = views;
             self.selected_group = next_selected;
             self.synced_groups_revision = nodes_revision;
+            self.proxies_group_summary = self
+                .groups
+                .iter()
+                .map(|group| (group.name.clone(), group.nodes.len()))
+                .collect::<Vec<_>>()
+                .into();
             if let Some(primary) = self.groups.first() {
                 self.nodes = primary.nodes.clone();
                 self.active_node_id = primary.active_node_id;
@@ -2645,20 +2952,15 @@ impl WeirApp {
             self.synced_nodes_revision = nodes_revision;
             self.push_selected_group_to_delegate(cx);
         }
-        let group_summary: Vec<(String, usize)> = self
-            .groups
-            .iter()
-            .map(|group| (group.name.clone(), group.nodes.len()))
-            .collect();
-        let fp = proxies_header_fp(
-            &group_summary,
+        let changed = self.diff.observe_proxies(
+            Arc::clone(&self.proxies_group_summary),
             self.selected_group,
-            &self.proxies_regions,
+            Arc::clone(&self.proxies_regions),
             self.proxy_region,
             self.testing_all,
         );
         self.supervisor = Some(supervisor);
-        self.diff.observe_proxies(fp)
+        changed
     }
 
     fn sync_traffic_visible(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2736,7 +3038,7 @@ impl WeirApp {
             .get(self.selected_group)
             .map(|group| group.nodes.clone())
             .unwrap_or_default();
-        self.proxies_regions = region_breakdown(&nodes);
+        self.proxies_regions = region_breakdown(&nodes).into();
         let active = self
             .groups
             .get(self.selected_group)
@@ -2772,8 +3074,15 @@ impl WeirApp {
         self.tun_pending = false;
         self.core_pending = false;
         self.mode_pending = None;
+        self.node_selection_pending = None;
         self.system_proxy_pending = None;
         self.tun_optimistic = None;
+        self.tun_toggle_pending = None;
+        self.tun_service_pending_seq = None;
+        self.core_pending_action = None;
+        self.test_delays_pending_seq = None;
+        self.in_flight_actions = InFlightActions::default();
+        self.whitelist_pending = None;
         self.tun_notice = None;
         self.diff.reset();
         if !self.mock_mode {
@@ -2781,7 +3090,8 @@ impl WeirApp {
             self.active_node_id = 0;
             self.proxy_region = None;
             self.groups.clear();
-            self.proxies_regions.clear();
+            self.proxies_regions = Vec::new().into();
+            self.proxies_group_summary = Vec::new().into();
             self.selected_group = 0;
             self.snapshot = Snapshot::empty();
             self.history_rev = self.history_rev.wrapping_add(1);
@@ -2932,7 +3242,9 @@ impl WeirApp {
             let previous_node_id = group.active_node_id;
             let previous_active_node_id = self.active_node_id;
             let group_index = self.selected_group;
+            let request_seq = self.next_action_seq();
             self.node_selection_pending = Some(NodeSelectionPending {
+                request_seq,
                 group_index,
                 previous_node_id,
                 previous_active_node_id,
@@ -2941,6 +3253,7 @@ impl WeirApp {
             self.bridge.send(BridgeCommand::SelectProxy {
                 group: group_name,
                 name: node.name.clone(),
+                request_seq,
             });
             self.apply_active_node(node_id, cx);
         }
@@ -2980,12 +3293,16 @@ impl WeirApp {
         let previous = self.mode;
         self.mode = mode;
         if self.supervisor.is_some() && !self.mock_mode {
+            let request_seq = self.next_action_seq();
             self.mode_pending = Some(ModePending {
+                request_seq,
                 previous,
                 target: mode,
             });
-            self.bridge
-                .send(BridgeCommand::SetMode(mode.api().to_string()));
+            self.bridge.send(BridgeCommand::SetMode {
+                mode: mode.api().to_string(),
+                request_seq,
+            });
         }
         let pulse = match mode {
             ProxyMode::Rule => RadialPulseKind::ModeRule,
@@ -3015,7 +3332,9 @@ impl WeirApp {
         let previous = self.config.system_proxy_on;
         self.config.system_proxy_on = on;
         if self.supervisor.is_some() && !self.mock_mode {
+            let request_seq = self.next_action_seq();
             self.system_proxy_pending = Some(SystemProxyPending {
+                request_seq,
                 previous,
                 target: on,
             });
@@ -3027,7 +3346,10 @@ impl WeirApp {
                 }
                 .to_string(),
             );
-            self.bridge.send(BridgeCommand::SetSystemProxy(on));
+            self.bridge.send(BridgeCommand::SetSystemProxy {
+                enabled: on,
+                request_seq,
+            });
         }
         self.trigger_radial_pulse(
             if on {
@@ -3068,7 +3390,17 @@ impl WeirApp {
         }
         let resuming = !self.proxy_on;
         if self.supervisor.is_some() && !self.mock_mode {
+            let previous_proxy_on = self.proxy_on;
+            let previous_system_proxy_on = self.config.system_proxy_on;
+            let previous_tun_optimistic = self.tun_optimistic;
+            let request_seq = self.next_action_seq();
             self.core_pending = true;
+            self.core_pending_action = Some(CorePending {
+                request_seq,
+                previous_proxy_on,
+                previous_system_proxy_on,
+                previous_tun_optimistic,
+            });
             self.takeover_notice = None;
             self.tun_error = None;
             let tun_on = self.tun_enabled();
@@ -3110,7 +3442,10 @@ impl WeirApp {
                     self.tun_optimistic = Some(false);
                 }
             }
-            self.bridge.send(BridgeCommand::SetCoreEnabled(resuming));
+            self.bridge.send(BridgeCommand::SetCoreEnabled {
+                enabled: resuming,
+                request_seq,
+            });
             self.trigger_radial_pulse(
                 if resuming {
                     RadialPulseKind::TakeoverOn
@@ -3216,8 +3551,12 @@ impl WeirApp {
             self.testing_generation = None;
             self.test_start_tick = self.snapshot.tick;
             self.begin_delay_testing(vec![node.name.clone()], cx);
-            self.bridge
-                .send(BridgeCommand::TestDelays(vec![node.name.clone()]));
+            let request_seq = self.next_action_seq();
+            self.test_delays_pending_seq = Some(request_seq);
+            self.bridge.send(BridgeCommand::TestDelays {
+                names: vec![node.name.clone()],
+                request_seq,
+            });
             self.trigger_radial_pulse(RadialPulseKind::Sonar, cx);
             self.sync_radial(cx);
             cx.notify();
@@ -3345,10 +3684,159 @@ pub(crate) fn _assert_theme_is_installed(cx: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        TakeoverMemory, VisibilityEffect, external_conflict_notice, latency_test_allowed,
-        master_command_row, master_pill_text,
+        InFlightActions, ModePending, NodeSelectionPending, TakeoverMemory, VisibilityEffect,
+        external_conflict_notice, latency_test_allowed, master_command_row, master_pill_text,
+        take_matching_pending,
     };
+    use crate::mock::ProxyMode;
+    use std::time::{Duration, Instant};
     use weir_contract::{SupervisorSnapshot, weir_text};
+
+    #[test]
+    fn structured_errors_copy_real_titles_and_codes_without_tun_fallback() {
+        use super::StatusCapsuleError;
+        use crate::bridge::ActionCategory;
+        use crate::error_copy::format_error_copy;
+
+        let message = match super::parse_preferred_port_input("not-a-port") {
+            Err(message) => message,
+            Ok(_) => panic!("invalid port must fail validation"),
+        };
+        let port_error = StatusCapsuleError::new(ActionCategory::Port, "PORT_REJECTED", message);
+        assert_eq!(port_error.title, ActionCategory::Port.title());
+        assert_eq!(
+            port_error.title,
+            weir_text!("本地端口设置失败", "Local port setting failed")
+        );
+        let copy = format_error_copy(
+            &port_error.title,
+            &port_error.message,
+            port_error.detail.as_deref(),
+            &port_error.code,
+        );
+        assert!(copy.contains("PORT_REJECTED"), "{copy}");
+        assert!(copy.contains(&port_error.title), "{copy}");
+        assert!(!copy.contains("TUN_OPERATION_FAILED"), "{copy}");
+        assert!(!copy.contains("TUN 操作失败"), "{copy}");
+        assert!(!copy.contains("TUN operation failed"), "{copy}");
+
+        let prefixed = format!(
+            weir_text!("模式切换失败：{}", "Mode switch failed: {}"),
+            "bad mode"
+        );
+        let mode_error = StatusCapsuleError::action_failure(
+            ActionCategory::Mode,
+            Some("INVALID_MODE".to_string()),
+            prefixed,
+        );
+        assert_eq!(
+            mode_error.title,
+            weir_text!("模式切换失败", "Mode switch failed")
+        );
+        assert_eq!(mode_error.code, "INVALID_MODE");
+        let copy = format_error_copy(
+            &mode_error.title,
+            &mode_error.message,
+            mode_error.detail.as_deref(),
+            &mode_error.code,
+        );
+        assert!(copy.contains("INVALID_MODE"), "{copy}");
+        assert!(!copy.contains("TUN_OPERATION_FAILED"), "{copy}");
+
+        let fallback = StatusCapsuleError::action_failure(
+            ActionCategory::Whitelist,
+            None,
+            "failed".to_string(),
+        );
+        assert_eq!(fallback.code, "WHITELIST_ACTION_FAILED");
+        assert_eq!(
+            fallback.title,
+            weir_text!("白名单操作失败", "App whitelist operation failed")
+        );
+    }
+
+    #[test]
+    fn in_flight_action_guard_blocks_double_clicks_and_releases_on_result_or_timeout() {
+        let mut guard = InFlightActions::default();
+        let now = Instant::now();
+        assert!(guard.try_begin("subscription_select", 1, now, Duration::from_secs(30)));
+        assert!(
+            !guard.try_begin("subscription_select", 2, now, Duration::from_secs(30)),
+            "second click before the first action settles must be rejected"
+        );
+        assert!(
+            guard.try_begin("app_whitelist_set", 3, now, Duration::from_secs(30)),
+            "distinct operation types keep independent guards"
+        );
+        assert!(!guard.finish("subscription_select", 99));
+        assert!(guard.is_busy("subscription_select", now));
+        assert!(guard.finish("subscription_select", 1));
+        assert!(!guard.is_busy("subscription_select", now));
+        assert!(guard.try_begin("subscription_select", 4, now, Duration::from_secs(30)));
+        assert!(guard.is_busy("app_whitelist_set", now));
+        assert!(guard.finish("app_whitelist_set", 3));
+        assert!(guard.try_begin("app_whitelist_set", 6, now, Duration::from_secs(30)));
+
+        let later = now + Duration::from_secs(31);
+        assert!(
+            !guard.is_busy("subscription_select", later),
+            "timed out actions must release the guard"
+        );
+        assert!(!guard.is_busy("app_whitelist_set", later));
+        assert!(guard.try_begin("subscription_select", 5, later, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn out_of_order_action_results_never_consume_the_newer_pending_baseline() {
+        let mut mode_pending = Some(ModePending {
+            request_seq: 1,
+            previous: ProxyMode::Global,
+            target: ProxyMode::Rule,
+        });
+        assert_eq!(
+            mode_pending.as_ref().expect("first pending").previous,
+            ProxyMode::Global
+        );
+        mode_pending = Some(ModePending {
+            request_seq: 2,
+            previous: ProxyMode::Rule,
+            target: ProxyMode::Direct,
+        });
+        assert!(
+            take_matching_pending(&mut mode_pending, 1, |slot| slot.request_seq).is_none(),
+            "stale result must be dropped instead of rolling back the newer baseline"
+        );
+        let kept = mode_pending.as_ref().expect("newer pending remains");
+        assert_eq!(kept.request_seq, 2);
+        assert_eq!(kept.previous, ProxyMode::Rule);
+        assert_eq!(kept.target, ProxyMode::Direct);
+        let matched = take_matching_pending(&mut mode_pending, 2, |slot| slot.request_seq)
+            .expect("matching result consumes the pending slot");
+        assert_eq!(matched.previous, ProxyMode::Rule);
+        assert!(mode_pending.is_none());
+
+        let mut node_pending = Some(NodeSelectionPending {
+            request_seq: 11,
+            group_index: 0,
+            previous_node_id: 1,
+            previous_active_node_id: 1,
+            target_node_id: 2,
+        });
+        assert!(
+            take_matching_pending(&mut node_pending, 10, |slot| slot.request_seq).is_none(),
+            "stale node result must not roll back the newer node baseline"
+        );
+        assert_eq!(
+            node_pending
+                .as_ref()
+                .map(|slot| (slot.request_seq, slot.previous_node_id)),
+            Some((11, 1))
+        );
+        let matched = take_matching_pending(&mut node_pending, 11, |slot| slot.request_seq)
+            .expect("matching node result consumes the pending slot");
+        assert_eq!(matched.previous_node_id, 1);
+        assert!(node_pending.is_none());
+    }
 
     #[test]
     fn external_proxy_and_tun_conflicts_produce_gentle_bilingual_notice() {

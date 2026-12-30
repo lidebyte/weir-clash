@@ -1,3 +1,4 @@
 [advisories]
-# Linux-only transitive dep via gpui_platform_linux (not in Windows target graph); review on 2027-02-01
-ignore = ["RUSTSEC-2026-0724"]
+# Linux-only transitive deps via gpui_platform_linux (not in Windows target graph);
+# review on 2027-02-01: RUSTSEC-2026-0724, RUSTSEC-2026-0740 (zbus), RUSTSEC-2026-0741 (zvariant)
+ignore = ["RUSTSEC-2026-0724", "RUSTSEC-2026-0740", "RUSTSEC-2026-0741"]

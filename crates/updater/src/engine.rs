@@ -778,7 +778,10 @@ impl UpdateEngine {
             && staged.lang.eq_ignore_ascii_case(release.lang.trim())
             && staged.package_sha256.eq_ignore_ascii_case(&expected_sha)
         {
-            verify_staged_assets(&staged, release)?;
+            if let Err(err) = verify_staged_assets(&self.home, &staged, release, &self.public_key) {
+                clear_staged_update(&self.home);
+                return Err(err);
+            }
             progress(StageProgress::Verifying);
             return Ok(staged);
         }
@@ -851,7 +854,7 @@ impl UpdateEngine {
             &expected_sha,
             release_notes,
         )?;
-        if let Err(err) = verify_staged_assets(&staged, release) {
+        if let Err(err) = verify_staged_assets(&self.home, &staged, release, &self.public_key) {
             clear_staged_update(&self.home);
             return Err(err);
         }
@@ -1101,9 +1104,11 @@ fn validate_release_package(release: &TrackRelease) -> Result<(), String> {
 }
 
 fn verify_staged_asset(
+    payload_dir: &Path,
     staged: &StagedPackage,
     path: &str,
     asset: &UpdateAsset,
+    public_key: &str,
 ) -> Result<(), String> {
     let Some(file) = staged.files.iter().find(|file| file.path == path) else {
         return Err("staged package is missing a manifest-declared binary".to_string());
@@ -1114,13 +1119,54 @@ fn verify_staged_asset(
     if !file.sha256.eq_ignore_ascii_case(asset.sha256.trim()) {
         return Err("staged binary digest does not match the signed manifest".to_string());
     }
-    Ok(())
+    let bytes = fs::read(payload_dir.join(path))
+        .map_err(|err| format!("cannot read staged binary for signature verification: {err}"))?;
+    crate::verify::verify_bytes(&bytes, asset, public_key)
 }
 
-fn verify_staged_assets(staged: &StagedPackage, release: &TrackRelease) -> Result<(), String> {
-    verify_staged_asset(staged, "Weir.exe", &release.ui)?;
+fn verify_staged_package(
+    stage_dir: &Path,
+    staged: &StagedPackage,
+    package: &crate::model::UpdatePackage,
+    public_key: &str,
+) -> Result<(), String> {
+    let signature = package
+        .signature
+        .as_deref()
+        .ok_or_else(|| "package signature field is absent".to_string())?;
+    if !staged
+        .package_sha256
+        .eq_ignore_ascii_case(package.sha256.trim())
+    {
+        return Err("staged package digest does not match the signed manifest".to_string());
+    }
+    let bytes = fs::read(stage_dir.join("package.zip"))
+        .map_err(|err| format!("cannot read staged package for signature verification: {err}"))?;
+    let asset = UpdateAsset {
+        url: package.url.clone(),
+        sha256: package.sha256.clone(),
+        size: package.size,
+        signature: signature.to_string(),
+    };
+    crate::verify::verify_bytes(&bytes, &asset, public_key)
+}
+
+fn verify_staged_assets(
+    home: &Path,
+    staged: &StagedPackage,
+    release: &TrackRelease,
+    public_key: &str,
+) -> Result<(), String> {
+    let stage_dir = crate::handoff::stage_dir_for(home, &staged.version)?;
+    let payload_dir = stage_dir.join("payload");
+    verify_staged_asset(&payload_dir, staged, "Weir.exe", &release.ui, public_key)?;
     if let Some(core) = release.core.as_ref() {
-        verify_staged_asset(staged, "bin/mihomo.exe", core)?;
+        verify_staged_asset(&payload_dir, staged, "bin/mihomo.exe", core, public_key)?;
+    }
+    if let Some(package) = release.package.as_ref()
+        && package.signature.is_some()
+    {
+        verify_staged_package(&stage_dir, staged, package, public_key)?;
     }
     Ok(())
 }
@@ -4246,5 +4292,223 @@ mod tests {
             "part file must disappear when its handle closes or the process exits"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn signed_release_fixture(
+        pair: &minisign::KeyPair,
+        ui: &[u8],
+        core: &[u8],
+        package: &[u8],
+        package_signature: Option<&str>,
+    ) -> TrackRelease {
+        let ui_signature = sign_bytes(pair, ui);
+        let core_signature = sign_bytes(pair, core);
+        let mut package_json = json!({
+            "url": "https://example.test/Weir-zh-portable.zip",
+            "sha256": sha256_hex(package),
+            "size": package.len(),
+        });
+        if let Some(signature) = package_signature {
+            package_json["signature"] = json!(signature);
+        }
+        serde_json::from_value(json!({
+            "version": "0.3.7",
+            "published_at": "2026-12-30T00:00:00Z",
+            "notes": "fixture",
+            "lang": weir_contract::build_info::LANG_CODE,
+            "ui": {
+                "url": "https://example.test/Weir.exe",
+                "sha256": sha256_hex(ui),
+                "size": ui.len(),
+                "signature": ui_signature,
+            },
+            "core": {
+                "url": "https://example.test/mihomo.exe",
+                "sha256": sha256_hex(core),
+                "size": core.len(),
+                "signature": core_signature,
+            },
+            "package": package_json,
+        }))
+        .expect("release fixture")
+    }
+
+    fn stage_signed_fixture(
+        tag: &str,
+    ) -> (
+        PathBuf,
+        minisign::KeyPair,
+        String,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        StagedPackage,
+    ) {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let ui = b"detached-ui-fixture".to_vec();
+        let core = b"detached-core-fixture".to_vec();
+        let package = valid_package_bytes(&ui, &core, &[]);
+        let home = fresh_home(tag);
+        let staged = crate::handoff::stage_package_with_notes(
+            &home,
+            "0.3.7",
+            lang,
+            &package,
+            &sha256_hex(&package),
+            &[],
+        )
+        .expect("stage package");
+        (home, pair, public_key, ui, core, package, staged)
+    }
+
+    #[test]
+    fn verify_staged_assets_enforces_detached_signatures_and_rejects_tampering() {
+        let (home, pair, public_key, ui, core, package, staged) =
+            stage_signed_fixture("detached-signatures");
+        let package_signature = sign_bytes(&pair, &package);
+        let release = signed_release_fixture(&pair, &ui, &core, &package, Some(&package_signature));
+        verify_staged_assets(&home, &staged, &release, &public_key)
+            .expect("valid detached signatures must verify");
+
+        let (other_pair, _) = test_keypair();
+        let wrong_signature = sign_bytes(&other_pair, &package);
+        let bad_signature_release =
+            signed_release_fixture(&pair, &ui, &core, &package, Some(&wrong_signature));
+        let err = verify_staged_assets(&home, &staged, &bad_signature_release, &public_key)
+            .expect_err("wrong detached package signature must be rejected");
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("signature") || lower.contains("minisign"),
+            "{err}"
+        );
+
+        let missing_key_release =
+            signed_release_fixture(&pair, &ui, &core, &package, Some(&package_signature));
+        assert!(
+            verify_staged_assets(&home, &staged, &missing_key_release, "").is_err(),
+            "missing public key must hard-reject signed assets"
+        );
+
+        let stage_dir = crate::handoff::stage_dir_for(&home, "0.3.7").expect("stage dir");
+        let zip_path = stage_dir.join("package.zip");
+        let mut bytes = fs::read(&zip_path).expect("read staged package");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&zip_path, &bytes).expect("tamper staged package");
+        let err = verify_staged_assets(&home, &staged, &release, &public_key)
+            .expect_err("tampered package bytes must be rejected");
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("sha256") || lower.contains("size") || lower.contains("signature"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn staged_cache_verification_failure_clears_staging_and_rejects() {
+        let lang = weir_contract::build_info::LANG_CODE;
+        let (pair, public_key) = test_keypair();
+        let (other_pair, _) = test_keypair();
+        let feed = MockFeed::start(|_| HashMap::new());
+        let ui = b"cache-hit-ui-fixture".to_vec();
+        let core = b"cache-hit-core-fixture".to_vec();
+        let package = valid_package_bytes(&ui, &core, &[]);
+        let package_sha = sha256_hex(&package);
+        let home = fresh_home("cache-hit-verify-failure");
+        let exe = seed_exe(&home, b"old-ui-fixture");
+        crate::handoff::stage_package_with_notes(&home, "0.3.7", lang, &package, &package_sha, &[])
+            .expect("prestage existing package");
+        let wrong_package_signature = sign_bytes(&other_pair, &package);
+        let release =
+            signed_release_fixture(&pair, &ui, &core, &package, Some(&wrong_package_signature));
+        let manifest = serde_json::to_vec(&json!({
+            "schema": UPDATE_MANIFEST_SCHEMA,
+            "min_contract": UPDATE_CONTRACT_VERSION,
+            "core_recommended": "v1.19.35",
+            "channels": { "stable": release },
+        }))
+        .expect("serialize manifest");
+        let manifest_path = format!("/stable/update-manifest-{lang}.json");
+        feed.set_route(&manifest_path, manifest.clone());
+        feed.set_route(
+            &format!("{manifest_path}.minisig"),
+            sign_bytes(&pair, &manifest).into_bytes(),
+        );
+        let engine = engine_for(
+            &feed,
+            lang,
+            &home,
+            &exe,
+            &public_key,
+            "0.3.0",
+            Some(UpdateTrack::Stable),
+        );
+        let outcome = engine.check_with_installer(
+            UpdateTrack::Stable,
+            UpdateMode::Auto,
+            None,
+            simulated_replace(&exe),
+        );
+        match outcome {
+            CheckOutcome::Error(err) => {
+                assert_eq!(err.kind, CheckErrorKind::SignatureRejected, "{err:?}");
+                let lower = err.detail.to_ascii_lowercase();
+                assert!(
+                    lower.contains("signature") || lower.contains("minisign"),
+                    "{err:?}"
+                );
+            }
+            other => panic!("tampered detached signature must fail: {other:?}"),
+        }
+        assert!(
+            load_staged_update(&home).is_err(),
+            "verification failure must clear the staged package instead of leaving it ready"
+        );
+        assert!(!home.join("updater").join("staged.json").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn verify_staged_assets_keeps_legacy_schema2_unsigned_package_compatible() {
+        let (home, pair, public_key, ui, core, package, staged) =
+            stage_signed_fixture("legacy-unsigned-package");
+        let release = signed_release_fixture(&pair, &ui, &core, &package, None);
+        let manifest: UpdateManifest = serde_json::from_value(json!({
+            "schema": 2,
+            "min_contract": 2,
+            "core_recommended": "v1.19.35",
+            "release_notes": [],
+            "channels": { "dev": release },
+        }))
+        .expect("schema=2 manifest without package signature must parse");
+        let parsed_release = manifest
+            .release_for(UpdateTrack::Dev)
+            .expect("dev release")
+            .clone();
+        assert!(
+            parsed_release
+                .package
+                .as_ref()
+                .expect("package")
+                .signature
+                .is_none(),
+            "legacy manifest package must keep a missing signature as None"
+        );
+        verify_staged_assets(&home, &staged, &parsed_release, &public_key)
+            .expect("legacy unsigned package relying on signed manifest digest must pass");
+
+        let (other_pair, _) = test_keypair();
+        let mut bad_asset_release = parsed_release.clone();
+        bad_asset_release.ui.signature = sign_bytes(&other_pair, &ui);
+        let err = verify_staged_assets(&home, &staged, &bad_asset_release, &public_key)
+            .expect_err("tampered asset signature must be rejected by verify_bytes");
+        assert!(
+            err.to_ascii_lowercase().contains("signature")
+                || err.to_ascii_lowercase().contains("minisign"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 }

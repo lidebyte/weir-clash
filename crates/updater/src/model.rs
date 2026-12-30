@@ -83,6 +83,11 @@ pub struct UpdatePackage {
     pub sha256: String,
     #[serde(default)]
     pub size: u64,
+    /// Optional detached Minisign signature over the package ZIP bytes.
+    /// Legacy schema-2 manifests omit this field and rely on the signed
+    /// manifest digest for package integrity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

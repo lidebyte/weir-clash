@@ -137,6 +137,13 @@ impl StoredPrefs {
         Self::load_diag().0
     }
 
+    /// Single loading entry for non-UI consumers that already resolved the
+    /// runtime home. Applies the same legacy migrations and normalization as
+    /// the UI loader.
+    pub(crate) fn load_from_home(home: &Path) -> Self {
+        Self::load_diag_from(&home.join("settings.json")).0
+    }
+
     /// Returns the parsed preferences plus a gentle warning when the file
     /// exists but cannot be parsed. A broken hand-edited file is preserved
     /// before any later save replaces it.

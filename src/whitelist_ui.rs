@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use weir_contract::{AppWhitelistEntry, AppWhitelistSnapshot, weir_text};
 
-use crate::app::WeirApp;
+use crate::app::{WeirApp, WhitelistPending};
 use crate::bridge::BridgeCommand;
 use crate::os_integration::RunningApp;
 use crate::theme::{MONO_FAMILY, palette};
@@ -41,8 +41,9 @@ fn display_running_path(path: &str) -> String {
 
 impl WeirApp {
     pub(crate) fn current_whitelist(&self) -> AppWhitelistSnapshot {
-        self.whitelist_pending_view
-            .clone()
+        self.whitelist_pending
+            .as_ref()
+            .map(|pending| pending.view.clone())
             .or_else(|| {
                 self.supervisor
                     .as_ref()
@@ -51,7 +52,12 @@ impl WeirApp {
             .unwrap_or_default()
     }
 
-    fn send_whitelist(&mut self, next: AppWhitelistSnapshot, cx: &mut Context<Self>) {
+    fn send_whitelist(&mut self, next: AppWhitelistSnapshot, cx: &mut Context<Self>) -> bool {
+        let Some(request_seq) = self.begin_in_flight_action("app_whitelist_set") else {
+            cx.notify();
+            return false;
+        };
+        let baseline = self.current_whitelist();
         let apps: Vec<(String, String)> = next
             .apps
             .iter()
@@ -61,15 +67,21 @@ impl WeirApp {
             enabled: next.enabled,
             target_group: next.target_group.clone(),
             apps,
+            request_seq,
         });
-        self.whitelist_pending_view = Some(next);
+        self.whitelist_pending = Some(WhitelistPending {
+            request_seq,
+            baseline,
+            view: next,
+        });
         cx.notify();
+        true
     }
 
     pub(crate) fn set_whitelist_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let mut next = self.current_whitelist();
         next.enabled = enabled;
-        self.send_whitelist(next, cx);
+        let _ = self.send_whitelist(next, cx);
     }
 
     pub(crate) fn add_whitelist_entry(
@@ -92,15 +104,14 @@ impl WeirApp {
             return false;
         }
         next.apps.push(entry);
-        self.send_whitelist(next, cx);
-        true
+        self.send_whitelist(next, cx)
     }
 
     pub(crate) fn remove_whitelist_entry(&mut self, index: usize, cx: &mut Context<Self>) {
         let mut next = self.current_whitelist();
         if index < next.apps.len() {
             next.apps.remove(index);
-            self.send_whitelist(next, cx);
+            let _ = self.send_whitelist(next, cx);
         }
     }
 

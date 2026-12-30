@@ -1,4 +1,4 @@
-use std::{hash::Hash, rc::Rc};
+use std::{hash::Hash, rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, App, Background, Bounds, ElementId, Hsla, IntoElement, Pixels, Point, SharedString,
@@ -29,7 +29,7 @@ where
     X: Clone + PartialEq + Into<SharedString> + 'static,
     Y: PlotValue,
 {
-    data: Vec<T>,
+    data: Arc<[T]>,
     x: Option<Rc<dyn Fn(&T) -> X>>,
     y: Vec<Rc<dyn Fn(&T) -> Y>>,
     strokes: Vec<Hsla>,
@@ -59,8 +59,16 @@ where
     where
         I: IntoIterator<Item = T>,
     {
+        Self::from_shared(data.into_iter().collect::<Vec<T>>().into())
+    }
+
+    /// Build an area chart over an immutable shared slice. Callers that cache
+    /// the chart data can hand over the same allocation on every paint instead
+    /// of cloning the whole series.
+    #[track_caller]
+    pub fn from_shared(data: Arc<[T]>) -> Self {
         Self {
-            data: data.into_iter().collect(),
+            data,
             curves: vec![],
             strokes: vec![],
             fills: vec![],

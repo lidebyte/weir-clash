@@ -14,7 +14,7 @@ use weir_updater::{
 };
 
 use crate::app::WeirApp;
-use crate::prefs::{UpdateChannel, default_update_channel_for};
+use crate::prefs::StoredPrefs;
 use crate::theme::palette;
 
 #[derive(Clone, Debug)]
@@ -431,6 +431,41 @@ fn update_interval() -> Duration {
     Duration::from_secs(DEFAULT_UPDATE_INTERVAL_SECS)
 }
 
+const DEFAULT_UPDATE_ENGINE_RETRY_SECS: u64 = 30;
+const DEFAULT_UPDATE_ENGINE_RETRY_MAX_SECS: u64 = 600;
+
+#[cfg(any(debug_assertions, test))]
+fn update_engine_retry_initial() -> Duration {
+    Duration::from_secs(
+        env_secs(
+            "WEIR_UPDATE_ENGINE_RETRY_SECS",
+            DEFAULT_UPDATE_ENGINE_RETRY_SECS,
+        )
+        .max(1),
+    )
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn update_engine_retry_initial() -> Duration {
+    Duration::from_secs(DEFAULT_UPDATE_ENGINE_RETRY_SECS)
+}
+
+#[cfg(any(debug_assertions, test))]
+fn update_engine_retry_max() -> Duration {
+    Duration::from_secs(
+        env_secs(
+            "WEIR_UPDATE_ENGINE_RETRY_MAX_SECS",
+            DEFAULT_UPDATE_ENGINE_RETRY_MAX_SECS,
+        )
+        .max(DEFAULT_UPDATE_ENGINE_RETRY_SECS),
+    )
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn update_engine_retry_max() -> Duration {
+    Duration::from_secs(DEFAULT_UPDATE_ENGINE_RETRY_MAX_SECS)
+}
+
 /// Debug/test-only update mode override; release builds always use the
 /// persisted user setting.
 #[cfg(any(debug_assertions, test))]
@@ -477,39 +512,83 @@ pub(crate) fn cancel_inflight_updates() {
     weir_updater::arm_incomplete_part_deletions();
 }
 
+#[derive(Clone, Copy, Debug)]
+struct UpdateLoopConfig {
+    start_delay: Duration,
+    interval: Duration,
+    engine_retry_initial: Duration,
+    engine_retry_max: Duration,
+}
+
 pub fn spawn_update_loop(
     home: PathBuf,
     exe: PathBuf,
     current_version: &'static str,
 ) -> (Receiver<UpdaterEvent>, Sender<UpdaterEvent>) {
+    let config = UpdateLoopConfig {
+        start_delay: update_start_delay(),
+        interval: update_interval(),
+        engine_retry_initial: update_engine_retry_initial(),
+        engine_retry_max: update_engine_retry_max(),
+    };
+    spawn_update_loop_with(home, exe, current_version, config, |home, exe, version| {
+        UpdateEngine::from_env(home.to_path_buf(), exe.to_path_buf(), version)
+    })
+}
+
+fn spawn_update_loop_with<F>(
+    home: PathBuf,
+    exe: PathBuf,
+    current_version: &'static str,
+    config: UpdateLoopConfig,
+    mut create_engine: F,
+) -> (Receiver<UpdaterEvent>, Sender<UpdaterEvent>)
+where
+    F: FnMut(&Path, &Path, &'static str) -> Option<UpdateEngine> + Send + 'static,
+{
     let (tx, rx) = updater_event_channel(32);
     let thread_tx = tx.clone();
     let cancel = update_cancel_token();
     std::thread::Builder::new()
         .name("weir-updater".into())
         .spawn(move || {
-            let start_delay = update_start_delay();
-            let interval = update_interval();
-            let mut wait_for = start_delay;
+            let mut wait_for = config.start_delay;
+            let mut retry_delay = config.engine_retry_initial.min(config.engine_retry_max);
             let mut observed_generation = update_wake_generation();
             let mut engine: Option<UpdateEngine> = None;
+            let mut unavailable_announced = false;
             loop {
+                let before = observed_generation;
                 observed_generation = wait_for_update_tick(observed_generation, wait_for);
+                if observed_generation != before {
+                    retry_delay = config.engine_retry_initial.min(config.engine_retry_max);
+                }
                 if engine.is_none() {
-                    let Some(created) =
-                        UpdateEngine::from_env(home.clone(), exe.clone(), current_version)
-                    else {
-                        let _ = thread_tx.send(UpdaterEvent::Status {
-                            line: weir_text!("未配置更新源", "Update feed not configured")
-                                .to_string(),
-                            last_check: String::new(),
-                            clear_offers: true,
-                        });
-                        return;
-                    };
-                    let current_track =
-                        current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL);
-                    engine = Some(created.with_current_track(current_track));
+                    match create_engine(&home, &exe, current_version) {
+                        Some(created) => {
+                            let current_track = current_track_for_build_channel(
+                                weir_contract::build_info::BUILD_CHANNEL,
+                            );
+                            engine = Some(created.with_current_track(current_track));
+                            unavailable_announced = false;
+                            retry_delay = config.engine_retry_initial.min(config.engine_retry_max);
+                        }
+                        None => {
+                            if !unavailable_announced {
+                                unavailable_announced = true;
+                                let _ = thread_tx.send(UpdaterEvent::Status {
+                                    line: weir_text!("未配置更新源", "Update feed not configured")
+                                        .to_string(),
+                                    last_check: String::new(),
+                                    clear_offers: true,
+                                });
+                            }
+                            wait_for = retry_delay;
+                            retry_delay =
+                                retry_delay.saturating_mul(2).min(config.engine_retry_max);
+                            continue;
+                        }
+                    }
                 }
                 let Some(engine) = engine.as_ref() else {
                     continue;
@@ -581,7 +660,7 @@ pub fn spawn_update_loop(
                         });
                     }
                 }
-                wait_for = interval;
+                wait_for = config.interval;
             }
         })
         .ok();
@@ -731,75 +810,21 @@ pub fn spawn_update_download(
         });
 }
 
-struct SavedUpdatePrefs {
-    update_mode: String,
-    update_channel: String,
-    update_channel_explicit: bool,
+fn read_prefs(home: &std::path::Path) -> StoredPrefs {
+    StoredPrefs::load_from_home(home)
 }
 
-fn read_prefs(home: &std::path::Path) -> SavedUpdatePrefs {
-    let value: Option<Value> = std::fs::read(home.join("settings.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let update_mode = value
-        .as_ref()
-        .and_then(|v| v.get("update_mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("notify")
-        .to_string();
-    let explicit = value
-        .as_ref()
-        .and_then(|v| v.get("update_channel_explicit"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let raw_channel = value
-        .as_ref()
-        .and_then(|v| v.get("update_channel"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(str::to_ascii_lowercase);
-    let raw_track = value
-        .as_ref()
-        .and_then(|v| v.get("update_track"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(str::to_ascii_lowercase);
-    let default_channel = default_update_channel_for(weir_contract::build_info::BUILD_CHANNEL);
-    let update_channel = match raw_channel.as_deref() {
-        Some("stable") => "stable",
-        Some("dev") => "dev",
-        Some("preview") | Some("nightly") => "dev",
-        _ => match raw_track.as_deref() {
-            Some("preview") | Some("nightly") => "dev",
-            Some("stable") => "stable",
-            Some("dev") => "dev",
-            _ => default_channel,
-        },
-    }
-    .to_string();
-    SavedUpdatePrefs {
-        update_mode,
-        update_channel,
-        update_channel_explicit: explicit,
-    }
-}
-
-fn resolve_effective_mode(
-    override_mode: Option<UpdateMode>,
-    prefs: &SavedUpdatePrefs,
-) -> UpdateMode {
+fn resolve_effective_mode(override_mode: Option<UpdateMode>, prefs: &StoredPrefs) -> UpdateMode {
     override_mode.unwrap_or_else(|| UpdateMode::parse(&prefs.update_mode))
 }
 
 fn resolve_effective_track(
     override_track: Option<UpdateTrack>,
-    prefs: &SavedUpdatePrefs,
+    prefs: &StoredPrefs,
 ) -> UpdateTrack {
     override_track.unwrap_or_else(|| {
         if prefs.update_channel_explicit {
-            UpdateChannel::parse(&prefs.update_channel).as_track()
+            prefs.effective_update_channel().as_track()
         } else {
             current_track_for_build_channel(weir_contract::build_info::BUILD_CHANNEL)
         }
@@ -1288,14 +1313,207 @@ impl WeirApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedUpdatePrefs, UpdaterEvent, apply_outcome_view_to_slots,
+        UpdateLoopConfig, UpdaterEvent, apply_outcome_view_to_slots,
         current_track_for_build_channel, mock_update_outcome_view, read_prefs,
         resolve_effective_mode, resolve_effective_track, secs_from_override,
-        update_available_status, update_downloading_status, update_notes_caption,
-        update_outcome_view, update_ready_status, updater_event_channel,
+        spawn_update_loop_with, update_available_status, update_downloading_status,
+        update_notes_caption, update_outcome_view, update_ready_status, updater_event_channel,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
     use weir_contract::weir_text;
-    use weir_updater::{CheckError, CheckErrorKind, CheckOutcome, UpdateMode, UpdateTrack};
+    use weir_updater::{
+        CheckError, CheckErrorKind, CheckOutcome, UpdateEngine, UpdateMode, UpdateTrack,
+    };
+
+    static UPDATE_WAKE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn temp_update_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "weir-update-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn legacy_worker_prefs_matches_ui_loader(tag: &str, raw: &[u8]) {
+        let dir = temp_update_dir(tag);
+        std::fs::write(dir.join("settings.json"), raw).unwrap();
+        let ui = crate::prefs::StoredPrefs::load_from_home(&dir);
+        let worker = read_prefs(&dir);
+        assert_eq!(worker.dark, ui.dark);
+        assert_eq!(worker.reduce_motion, ui.reduce_motion);
+        assert_eq!(worker.launch_at_login, ui.launch_at_login);
+        assert_eq!(worker.start_minimized, ui.start_minimized);
+        assert_eq!(worker.update_mode, ui.update_mode);
+        assert_eq!(worker.update_track, ui.update_track);
+        assert_eq!(worker.autostart_mode, ui.autostart_mode);
+        assert_eq!(worker.update_channel, ui.update_channel);
+        assert_eq!(worker.update_channel_explicit, ui.update_channel_explicit);
+        assert_eq!(worker.agent_control, ui.agent_control);
+        assert_eq!(
+            worker.effective_update_channel(),
+            ui.effective_update_channel()
+        );
+        assert_eq!(
+            worker.effective_autostart_mode(),
+            ui.effective_autostart_mode()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_load_identically_for_ui_and_update_worker() {
+        legacy_worker_prefs_matches_ui_loader(
+            "legacy-explicit",
+            br#"{"launch_at_login":true,"update_mode":"auto","update_channel":"preview","update_track":"nightly","update_channel_explicit":true}"#,
+        );
+        legacy_worker_prefs_matches_ui_loader(
+            "legacy-implicit",
+            br#"{"launch_at_login":false,"update_mode":"notify","update_channel":"nightly","update_track":"preview"}"#,
+        );
+        let dir = temp_update_dir("legacy-expectations");
+        std::fs::write(
+            dir.join("settings.json"),
+            br#"{"launch_at_login":true,"update_mode":"auto","update_channel":"preview","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        let prefs = read_prefs(&dir);
+        assert_eq!(prefs.update_mode, "auto");
+        assert_eq!(prefs.update_channel, "dev");
+        assert_eq!(prefs.update_track, "dev");
+        assert!(prefs.update_channel_explicit);
+        assert_eq!(prefs.autostart_mode, "user");
+        assert!(prefs.launch_at_login);
+        assert_eq!(resolve_effective_mode(None, &prefs), UpdateMode::Auto);
+        assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Dev);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_update_engine(home: &std::path::Path, exe: &std::path::Path) -> UpdateEngine {
+        UpdateEngine {
+            home: home.to_path_buf(),
+            feed_url: "https://example.invalid/update-manifest.json".into(),
+            feed_dev: None,
+            feed_stable: None,
+            feed_nightly: None,
+            current_version: "0.3.0".into(),
+            current_track: Some(UpdateTrack::Stable),
+            public_key: String::new(),
+            exe: exe.to_path_buf(),
+        }
+    }
+
+    fn receive_status_line(
+        rx: &std::sync::mpsc::Receiver<UpdaterEvent>,
+        expected: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining) {
+                Ok(UpdaterEvent::Status { line, .. }) if line == expected => return true,
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn update_worker_retries_missing_engine_with_backoff_and_recovers() {
+        let _guard = UPDATE_WAKE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_update_dir("worker-retry");
+        std::fs::write(dir.join("settings.json"), br#"{"update_mode":"off"}"#).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_worker = Arc::clone(&calls);
+        let exe = dir.join("Weir.exe");
+        let (rx, _tx) = spawn_update_loop_with(
+            dir.clone(),
+            exe,
+            "0.3.0",
+            UpdateLoopConfig {
+                start_delay: Duration::from_millis(5),
+                interval: Duration::from_secs(30),
+                engine_retry_initial: Duration::from_millis(25),
+                engine_retry_max: Duration::from_millis(50),
+            },
+            move |home, exe, _version| {
+                let attempt = calls_for_worker.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    None
+                } else {
+                    Some(fake_update_engine(home, exe))
+                }
+            },
+        );
+        assert!(receive_status_line(
+            &rx,
+            weir_text!("未配置更新源", "Update feed not configured"),
+            Duration::from_secs(2)
+        ));
+        assert!(receive_status_line(
+            &rx,
+            weir_text!("更新已关闭", "Updates off"),
+            Duration::from_secs(2)
+        ));
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_worker_manual_recheck_wakes_long_engine_retry() {
+        let _guard = UPDATE_WAKE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = temp_update_dir("worker-wake");
+        std::fs::write(dir.join("settings.json"), br#"{"update_mode":"off"}"#).unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_for_worker = Arc::clone(&ready);
+        let exe = dir.join("Weir.exe");
+        let (rx, _tx) = spawn_update_loop_with(
+            dir.clone(),
+            exe,
+            "0.3.0",
+            UpdateLoopConfig {
+                start_delay: Duration::from_millis(5),
+                interval: Duration::from_secs(30),
+                engine_retry_initial: Duration::from_secs(30),
+                engine_retry_max: Duration::from_secs(30),
+            },
+            move |home, exe, _version| {
+                ready_for_worker
+                    .load(Ordering::SeqCst)
+                    .then(|| fake_update_engine(home, exe))
+            },
+        );
+        assert!(receive_status_line(
+            &rx,
+            weir_text!("未配置更新源", "Update feed not configured"),
+            Duration::from_secs(2)
+        ));
+        ready.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        super::request_update_recheck();
+        assert!(
+            receive_status_line(
+                &rx,
+                weir_text!("更新已关闭", "Updates off"),
+                Duration::from_secs(2)
+            ),
+            "manual recheck must wake the engine retry immediately"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn terminal_update_events_are_guaranteed_under_queue_pressure() {
@@ -1699,15 +1917,17 @@ mod tests {
                 "build channel {channel:?} must resolve to {expected:?}"
             );
         }
-        let stable = SavedUpdatePrefs {
+        let stable = crate::prefs::StoredPrefs {
             update_mode: "notify".into(),
             update_channel: "stable".into(),
             update_channel_explicit: true,
+            ..crate::prefs::StoredPrefs::default()
         };
-        let dev = SavedUpdatePrefs {
+        let dev = crate::prefs::StoredPrefs {
             update_mode: "notify".into(),
             update_channel: "dev".into(),
             update_channel_explicit: true,
+            ..crate::prefs::StoredPrefs::default()
         };
         assert_eq!(resolve_effective_track(None, &stable), UpdateTrack::Stable);
         assert_eq!(resolve_effective_track(None, &dev), UpdateTrack::Dev);
@@ -1715,10 +1935,11 @@ mod tests {
             resolve_effective_track(Some(UpdateTrack::Dev), &stable),
             UpdateTrack::Dev
         );
-        let auto = SavedUpdatePrefs {
+        let auto = crate::prefs::StoredPrefs {
             update_mode: "notify".into(),
             update_channel: "stable".into(),
             update_channel_explicit: false,
+            ..crate::prefs::StoredPrefs::default()
         };
         assert_eq!(
             resolve_effective_track(None, &auto),
@@ -1770,10 +1991,11 @@ mod tests {
 
     #[test]
     fn env_overrides_are_optional_and_release_path_uses_persisted_mode() {
-        let prefs = SavedUpdatePrefs {
+        let prefs = crate::prefs::StoredPrefs {
             update_mode: "off".into(),
             update_channel: "stable".into(),
             update_channel_explicit: true,
+            ..crate::prefs::StoredPrefs::default()
         };
         assert_eq!(resolve_effective_mode(None, &prefs), UpdateMode::Off);
         assert_eq!(resolve_effective_track(None, &prefs), UpdateTrack::Stable);
@@ -1794,7 +2016,7 @@ mod tests {
             .find("pub fn spawn_update_download(")
             .expect("spawn_update_download definition");
         let end = source[start..]
-            .find("struct SavedUpdatePrefs")
+            .find("fn read_prefs(")
             .map(|offset| start + offset)
             .expect("download function boundary");
         let section = &source[start..end];
@@ -1824,6 +2046,9 @@ mod tests {
 
     #[test]
     fn update_recheck_wake_interrupts_long_sleep() {
+        let _guard = UPDATE_WAKE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         use super::{request_update_recheck, update_wake_generation, wait_for_update_tick};
         use std::time::{Duration, Instant};
 

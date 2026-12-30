@@ -206,6 +206,19 @@ pub fn full_exit_requested() -> bool {
     shell_exit_requested() || quit_marker_present(&RuntimePaths::new(resolve_home()))
 }
 
+pub(crate) const MAIN_WINDOW_CLASS: &str = "Zed::Window";
+
+/// Window identity check used by `/quit` and summon. The localized window
+/// title is intentionally ignored so console titles also match.
+pub(crate) fn target_window_matches(
+    window_pid: u32,
+    target_pid: u32,
+    class_name: &str,
+    _window_title: &str,
+) -> bool {
+    window_pid == target_pid && class_name == MAIN_WINDOW_CLASS
+}
+
 #[cfg(target_os = "windows")]
 fn find_main_window_for_current_process() -> *mut core::ffi::c_void {
     use std::ffi::c_void;
@@ -232,7 +245,12 @@ fn find_main_window_for_current_process() -> *mut core::ffi::c_void {
         let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
         if len > 0 {
             let name = String::from_utf16_lossy(&class[..len as usize]);
-            if name == "Zed::Window" {
+            if target_window_matches(
+                pid,
+                TARGET_PID.load(std::sync::atomic::Ordering::SeqCst),
+                &name,
+                "",
+            ) {
                 FOUND.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
                 return 0;
             }
@@ -335,15 +353,9 @@ fn close_weir_windows() {
     use std::ffi::c_void;
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
         fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
-    let class: Vec<u16> = "Zed::Window"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let title: Vec<u16> = "Weir".encode_utf16().chain(std::iter::once(0)).collect();
-    let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+    let hwnd = find_main_window_for_current_process();
     if !hwnd.is_null() {
         unsafe {
             PostMessageW(hwnd, 0x0010, 0, 0); // WM_CLOSE
@@ -881,6 +893,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn main_window_matching_accepts_localized_console_and_main_titles() {
+        let target_pid = 4242;
+        for title in ["Weir", "Weir 控制台", "Weir Console"] {
+            assert!(
+                target_window_matches(target_pid, target_pid, "Zed::Window", title),
+                "title {title:?} must match by pid and window class"
+            );
+        }
+        assert!(!target_window_matches(
+            target_pid + 1,
+            target_pid,
+            "Zed::Window",
+            "Weir"
+        ));
+        assert!(!target_window_matches(
+            target_pid,
+            target_pid,
+            "OtherClass",
+            "Weir"
+        ));
     }
 
     #[test]

@@ -11,7 +11,8 @@ use weir_contract::autostart::{
 };
 use weir_contract::weir_text;
 
-use super::{Page, WeirApp};
+use super::{Page, StatusCapsuleError, WeirApp};
+use crate::bridge::ActionCategory;
 use crate::prefs::{StoredPrefs, UpdateChannel};
 use crate::theme::apply_theme;
 
@@ -469,8 +470,11 @@ impl WeirApp {
             Ok(port) => self.send_preferred_mixed_port(port, cx),
             Err(message) => {
                 self.tun_notice = None;
-                self.tun_error_code = Some((message.clone(), "PORT_REJECTED".to_string()));
-                self.tun_error = Some(message);
+                self.tun_error = Some(StatusCapsuleError::new(
+                    ActionCategory::Port,
+                    "PORT_REJECTED",
+                    message,
+                ));
                 cx.notify();
             }
         }
@@ -545,8 +549,11 @@ impl WeirApp {
             }
             Err(error) => {
                 self.tun_notice = None;
-                self.tun_error_code = Some((error.clone(), "PORT_APPLY_FAILED".to_string()));
-                self.tun_error = Some(error);
+                self.tun_error = Some(StatusCapsuleError::new(
+                    ActionCategory::Port,
+                    "PORT_APPLY_FAILED",
+                    error,
+                ));
             }
         }
         cx.notify();

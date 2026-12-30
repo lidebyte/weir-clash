@@ -11,8 +11,8 @@ use gpui_kit::*;
 use weir_contract::local_nodes::{self as parser, ImportInput};
 use weir_contract::{register_redacted_url, weir_text};
 
-use crate::app::WeirApp;
-use crate::bridge::BridgeCommand;
+use crate::app::{StatusCapsuleError, WeirApp};
+use crate::bridge::{ActionCategory, BridgeCommand};
 use crate::theme::palette;
 
 #[derive(Clone)]
@@ -173,13 +173,14 @@ impl WeirApp {
     pub(crate) fn smart_import_from_text(&mut self, raw: &str, cx: &mut Context<Self>) {
         if raw.trim().is_empty() {
             self.tun_notice = None;
-            self.tun_error = Some(
+            self.tun_error = Some(StatusCapsuleError::new(
+                ActionCategory::Subscription,
+                "IMPORT_INVALID",
                 weir_text!(
                     "请输入订阅链接、节点 URI 或 YAML",
                     "Enter a subscription URL, node URIs, or YAML"
-                )
-                .to_string(),
-            );
+                ),
+            ));
             cx.notify();
             return;
         }
@@ -192,7 +193,11 @@ impl WeirApp {
             Err(message) => {
                 self.pending_import = None;
                 self.tun_notice = None;
-                self.tun_error = Some(message);
+                self.tun_error = Some(StatusCapsuleError::new(
+                    ActionCategory::Subscription,
+                    "IMPORT_INVALID",
+                    message,
+                ));
                 cx.notify();
             }
         }
@@ -214,8 +219,12 @@ impl WeirApp {
                     )
                     .to_string(),
                 );
-                self.bridge
-                    .send(BridgeCommand::SubscriptionAdd { url, name: None });
+                let request_seq = self.next_action_seq();
+                self.bridge.send(BridgeCommand::SubscriptionAdd {
+                    url,
+                    name: None,
+                    request_seq,
+                });
                 tracing::info!(target: "weir::import", kind = "remote", "subscription import requested");
             }
             PendingImport::Nodes { raw, count, .. } => {
@@ -231,8 +240,11 @@ impl WeirApp {
                     .supervisor
                     .as_ref()
                     .map(|supervisor| supervisor.config.seq);
-                self.bridge
-                    .send(BridgeCommand::LocalNodesImport { text: raw });
+                let request_seq = self.next_action_seq();
+                self.bridge.send(BridgeCommand::LocalNodesImport {
+                    text: raw,
+                    request_seq,
+                });
                 tracing::info!(target: "weir::import", kind = "nodes", nodes = count, "local node import requested");
             }
             PendingImport::Yaml { text, lines } => {
@@ -248,9 +260,11 @@ impl WeirApp {
                     .supervisor
                     .as_ref()
                     .map(|supervisor| supervisor.config.seq);
+                let request_seq = self.next_action_seq();
                 self.bridge.send(BridgeCommand::SubscriptionImportYaml {
                     name: weir_text!("本地 YAML", "Local YAML").to_string(),
                     yaml: text,
+                    request_seq,
                 });
                 tracing::info!(target: "weir::import", kind = "yaml", lines, "local YAML import requested");
             }

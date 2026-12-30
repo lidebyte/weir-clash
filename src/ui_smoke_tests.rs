@@ -1678,6 +1678,7 @@ mod tests {
             &mut groups,
             &mut active_node_id,
             NodeSelectionPending {
+                request_seq: 1,
                 group_index: 0,
                 previous_node_id: 0,
                 previous_active_node_id: 0,
@@ -1692,6 +1693,7 @@ mod tests {
         restore_subscription_edit_after_failure(
             &mut edit_id,
             Some(SubscriptionEditPending {
+                request_seq: 2,
                 id: "sub-pending".into(),
             }),
         );

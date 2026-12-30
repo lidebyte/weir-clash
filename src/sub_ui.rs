@@ -17,8 +17,8 @@ use weir_contract::local_nodes::{
 };
 use weir_contract::{SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage, weir_text};
 
-use crate::app::WeirApp;
-use crate::bridge::BridgeCommand;
+use crate::app::{StatusCapsuleError, WeirApp};
+use crate::bridge::{ActionCategory, BridgeCommand};
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{flat_card, sans_title};
 
@@ -278,8 +278,12 @@ impl WeirApp {
                         )
                         .to_string(),
                     );
-                    self.bridge
-                        .send(BridgeCommand::SubscriptionImportYaml { name, yaml });
+                    let request_seq = self.next_action_seq();
+                    self.bridge.send(BridgeCommand::SubscriptionImportYaml {
+                        name,
+                        yaml,
+                        request_seq,
+                    });
                     cx.notify();
                 }
                 Ok(LocalFileImport::Nodes { text }) => {
@@ -295,18 +299,26 @@ impl WeirApp {
                         .supervisor
                         .as_ref()
                         .map(|supervisor| supervisor.config.seq);
-                    self.bridge.send(BridgeCommand::LocalNodesImport { text });
+                    let request_seq = self.next_action_seq();
+                    self.bridge
+                        .send(BridgeCommand::LocalNodesImport { text, request_seq });
                     cx.notify();
                 }
                 Err(message) => {
                     self.tun_notice = None;
-                    self.tun_error = Some(message);
+                    self.tun_error = Some(StatusCapsuleError::new(
+                        ActionCategory::Subscription,
+                        "LOCAL_IMPORT_INVALID",
+                        message,
+                    ));
                     cx.notify();
                 }
             },
             Err(err) => {
                 self.tun_notice = None;
-                self.tun_error = Some(
+                self.tun_error = Some(StatusCapsuleError::new(
+                    ActionCategory::Subscription,
+                    "LOCAL_IMPORT_FAILED",
                     match err {
                         LocalYamlReadError::TooLarge => {
                             weir_text!("文件过大，最大 4 MiB", "File is too large (max 4 MiB)")
@@ -320,15 +332,18 @@ impl WeirApp {
                         LocalYamlReadError::Unreadable => {
                             weir_text!("无法读取所选文件", "Could not read the selected file")
                         }
-                    }
-                    .to_string(),
-                );
+                    },
+                ));
                 cx.notify();
             }
         }
     }
 
     pub(crate) fn select_subscription(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(request_seq) = self.begin_in_flight_action("subscription_select") else {
+            cx.notify();
+            return;
+        };
         self.tun_error = None;
         self.tun_notice = Some(
             weir_text!(
@@ -337,23 +352,33 @@ impl WeirApp {
             )
             .to_string(),
         );
-        self.bridge.send(BridgeCommand::SubscriptionSelect(id));
+        self.bridge
+            .send(BridgeCommand::SubscriptionSelect { id, request_seq });
         cx.notify();
     }
 
     pub(crate) fn refresh_subscription(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(request_seq) = self.begin_in_flight_action("subscription_refresh") else {
+            cx.notify();
+            return;
+        };
         self.tun_error = None;
         self.tun_notice = Some(weir_text!("正在刷新订阅…", "Refreshing subscription…").to_string());
-        self.bridge.send(BridgeCommand::SubscriptionRefresh(id));
+        self.bridge
+            .send(BridgeCommand::SubscriptionRefresh { id, request_seq });
         cx.notify();
     }
 
     pub(crate) fn delete_subscription(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(request_seq) = self.begin_in_flight_action("subscription_delete") else {
+            cx.notify();
+            return;
+        };
         self.tun_error = None;
-        let notice = weir_text!("正在删除订阅…", "Removing subscription…").to_string();
-        self.tun_notice = Some(notice.clone());
-        self.subscription_delete_pending = Some(notice);
-        self.bridge.send(BridgeCommand::SubscriptionDelete(id));
+        self.tun_notice = Some(weir_text!("正在删除订阅…", "Removing subscription…").to_string());
+        self.subscription_delete_pending = Some(request_seq);
+        self.bridge
+            .send(BridgeCommand::SubscriptionDelete { id, request_seq });
         cx.notify();
     }
 
@@ -367,11 +392,18 @@ impl WeirApp {
             cx.notify();
             return;
         }
+        let Some(request_seq) = self.begin_in_flight_action("subscription_set_auto") else {
+            cx.notify();
+            return;
+        };
         self.tun_error = None;
         self.tun_notice =
             Some(weir_text!("正在更新订阅计划…", "Updating subscription schedule…").to_string());
-        self.bridge
-            .send(BridgeCommand::SubscriptionSetSchedule { id, hours });
+        self.bridge.send(BridgeCommand::SubscriptionSetSchedule {
+            id,
+            hours,
+            request_seq,
+        });
         cx.notify();
     }
 
@@ -396,7 +428,13 @@ impl WeirApp {
     }
 
     pub(crate) fn save_subscription_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(request_seq) = self.begin_in_flight_action("subscription_edit") else {
+            cx.notify();
+            return;
+        };
         let Some(id) = self.subscription_edit_id.take() else {
+            self.in_flight_actions
+                .finish("subscription_edit", request_seq);
             return;
         };
         let remark = self
@@ -416,8 +454,10 @@ impl WeirApp {
         } else {
             Some(url_raw)
         };
-        self.subscription_edit_pending =
-            Some(crate::app::SubscriptionEditPending { id: id.clone() });
+        self.subscription_edit_pending = Some(crate::app::SubscriptionEditPending {
+            request_seq,
+            id: id.clone(),
+        });
         self.tun_error = None;
         self.tun_notice = Some(
             weir_text!(
@@ -430,6 +470,7 @@ impl WeirApp {
             id,
             remark: Some(remark),
             url,
+            request_seq,
         });
         cx.notify();
     }
@@ -632,7 +673,7 @@ impl WeirApp {
             let feedback_error = app
                 .qa_mock_subscription_error
                 .as_deref()
-                .or(app.tun_error.as_deref());
+                .or_else(|| app.tun_error.as_ref().map(|error| error.message.as_str()));
             let feedback = subscription_sheet_feedback(feedback_error, app.tun_notice.as_deref(), busy)
                 .map(|feedback| subscription_feedback_banner(feedback, p));
             let weak_add = weak.clone();

@@ -133,9 +133,26 @@ pub struct SkippedState {
     pub skipped_version: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunServiceStopOutcome {
+    Stopped,
+    NotRunning,
+    NotInstalled,
+    AccessDenied,
+    StopFailed,
+    TimedOut,
+    Unsupported,
+}
+
 pub trait ApplyPlatform {
     fn sync_installed_version(&mut self, install_root: &Path, version: &str) -> Result<(), String>;
     fn launch_new_application(&mut self, exe: &Path, home: &Path) -> Result<(), String>;
+    /// Stops the installed Weir TUN service in order before a package swap.
+    /// Default platforms (tests/headless) skip this hook so they never touch a
+    /// host service.
+    fn stop_tun_service(&mut self) -> TunServiceStopOutcome {
+        TunServiceStopOutcome::Unsupported
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -149,6 +166,202 @@ impl ApplyPlatform for SystemPlatform {
     fn launch_new_application(&mut self, exe: &Path, home: &Path) -> Result<(), String> {
         launch_application_process(exe, home)
     }
+
+    fn stop_tun_service(&mut self) -> TunServiceStopOutcome {
+        #[cfg(target_os = "windows")]
+        {
+            stop_weir_tun_service_best_effort()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            TunServiceStopOutcome::Unsupported
+        }
+    }
+}
+
+fn log_tun_service_stop(outcome: TunServiceStopOutcome) {
+    match outcome {
+        TunServiceStopOutcome::Stopped => {
+            tracing::info!(
+                target: "weir::updater",
+                "weir TUN service stopped before package swap"
+            );
+        }
+        TunServiceStopOutcome::NotRunning
+        | TunServiceStopOutcome::NotInstalled
+        | TunServiceStopOutcome::AccessDenied
+        | TunServiceStopOutcome::Unsupported => {
+            tracing::debug!(
+                target: "weir::updater",
+                ?outcome,
+                "weir TUN service stop skipped"
+            );
+        }
+        other => {
+            tracing::warn!(
+                target: "weir::updater",
+                ?other,
+                "weir TUN service could not be stopped cleanly before package swap"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn stop_weir_tun_service_best_effort() -> TunServiceStopOutcome {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    #[repr(C)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+    }
+    #[repr(C)]
+    struct ServiceStatusProcess {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+        process_id: u32,
+        service_flags: u32,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> Handle;
+        fn OpenServiceW(scm: Handle, name: *const u16, access: u32) -> Handle;
+        fn CloseServiceHandle(handle: Handle) -> i32;
+        fn QueryServiceStatusEx(
+            service: Handle,
+            information_level: i32,
+            buffer: *mut u8,
+            buffer_size: u32,
+            bytes_needed: *mut u32,
+        ) -> i32;
+        fn ControlService(service: Handle, control: u32, status: *mut ServiceStatus) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_STOP: u32 = 0x0020;
+    const SERVICE_CONTROL_STOP: u32 = 0x0000_0001;
+    const SERVICE_STOPPED: u32 = 0x0000_0001;
+    const SERVICE_STOP_PENDING: u32 = 0x0000_0003;
+    const SERVICE_RUNNING: u32 = 0x0000_0004;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+    const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+    const SC_STATUS_PROCESS_INFO: i32 = 0;
+
+    let query_state = |service: Handle| -> Option<u32> {
+        let mut status = ServiceStatusProcess {
+            service_type: 0,
+            current_state: 0,
+            controls_accepted: 0,
+            win32_exit_code: 0,
+            service_specific_exit_code: 0,
+            check_point: 0,
+            wait_hint: 0,
+            process_id: 0,
+            service_flags: 0,
+        };
+        let mut needed = 0u32;
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                (&mut status as *mut ServiceStatusProcess).cast::<u8>(),
+                std::mem::size_of::<ServiceStatusProcess>() as u32,
+                &mut needed,
+            )
+        };
+        (ok != 0).then_some(status.current_state)
+    };
+    let wait_for_stopped = |service: Handle, timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match query_state(service) {
+                Some(SERVICE_STOPPED) => return true,
+                Some(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                _ => return false,
+            }
+        }
+    };
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        let err = unsafe { GetLastError() };
+        return if err == ERROR_ACCESS_DENIED {
+            TunServiceStopOutcome::AccessDenied
+        } else {
+            TunServiceStopOutcome::StopFailed
+        };
+    }
+    let name: Vec<u16> = "weir_tun_service"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let service = unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS | SERVICE_STOP) };
+    if service.is_null() {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            CloseServiceHandle(scm);
+        }
+        return match err {
+            ERROR_SERVICE_DOES_NOT_EXIST => TunServiceStopOutcome::NotInstalled,
+            ERROR_ACCESS_DENIED => TunServiceStopOutcome::AccessDenied,
+            _ => TunServiceStopOutcome::StopFailed,
+        };
+    }
+    let outcome = match query_state(service) {
+        Some(SERVICE_STOPPED) => TunServiceStopOutcome::NotRunning,
+        Some(SERVICE_STOP_PENDING) => {
+            if wait_for_stopped(service, Duration::from_secs(10)) {
+                TunServiceStopOutcome::NotRunning
+            } else {
+                TunServiceStopOutcome::TimedOut
+            }
+        }
+        Some(SERVICE_RUNNING) => {
+            let mut status = ServiceStatus {
+                service_type: 0,
+                current_state: 0,
+                controls_accepted: 0,
+                win32_exit_code: 0,
+                service_specific_exit_code: 0,
+                check_point: 0,
+                wait_hint: 0,
+            };
+            let ok = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                match err {
+                    ERROR_SERVICE_NOT_ACTIVE => TunServiceStopOutcome::NotRunning,
+                    ERROR_ACCESS_DENIED => TunServiceStopOutcome::AccessDenied,
+                    _ => TunServiceStopOutcome::StopFailed,
+                }
+            } else if wait_for_stopped(service, Duration::from_secs(10)) {
+                TunServiceStopOutcome::Stopped
+            } else {
+                TunServiceStopOutcome::TimedOut
+            }
+        }
+        Some(_) => TunServiceStopOutcome::NotRunning,
+        None => TunServiceStopOutcome::StopFailed,
+    };
+    unsafe {
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+    }
+    outcome
 }
 
 #[cfg(target_os = "windows")]
@@ -820,7 +1033,13 @@ fn list_pids() -> Vec<u32> {
 
 fn should_terminate_image(install_root: &Path, image: &str) -> bool {
     let bin = install_root.join("bin");
-    for name in ["weir.exe", "mihomo.exe"] {
+    for name in [
+        "weir.exe",
+        "mihomo.exe",
+        "weir-tun-service.exe",
+        "weir-tun-service-install.exe",
+        "weir-tun-service-uninstall.exe",
+    ] {
         let target = bin.join(name);
         let target_text = target.to_string_lossy();
         if same_process_path(image, &target_text) {
@@ -1101,6 +1320,8 @@ pub fn apply_staged_update_with_platform<P: ApplyPlatform>(
     let mut old_bin_moved = false;
     let mut new_exe_moved = false;
     let mut new_bin_moved = false;
+
+    log_tun_service_stop(platform.stop_tun_service());
 
     let stage_result = (|| -> Result<(), String> {
         move_with_retry(
@@ -1622,6 +1843,7 @@ pub fn perform_manual_rollback_with_platform<P: ApplyPlatform>(
     let mut moved_current_bin = false;
     let mut moved_target_exe = false;
     let mut moved_target_bin = false;
+    log_tun_service_stop(platform.stop_tun_service());
     let swap_result = (|| -> Result<(), String> {
         move_with_retry(
             &install_root.join("Weir.exe"),
@@ -1850,6 +2072,41 @@ pub fn run_apply_rollback_cli(args: &[String]) -> i32 {
                 let _ = launch_application_process(&old_exe, &home);
             }
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_terminate_image;
+    use std::path::Path;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn termination_list_covers_shell_core_and_tun_service_binaries() {
+        let root = Path::new(r"C:\Apps\Weir");
+        for image in [
+            r"C:\Apps\Weir\bin\weir.exe",
+            r"C:\Apps\Weir\bin\mihomo.exe",
+            r"C:\Apps\Weir\bin\weir-tun-service.exe",
+            r"C:\Apps\Weir\bin\weir-tun-service-install.exe",
+            r"C:\Apps\Weir\bin\weir-tun-service-uninstall.exe",
+        ] {
+            assert!(
+                should_terminate_image(root, image),
+                "{image} must be terminated before the package swap"
+            );
+        }
+        for image in [
+            r"C:\Apps\Other\bin\weir.exe",
+            r"C:\Apps\Weir\bin\weir-mihomo.exe",
+            r"C:\Apps\Weir\bin\wintun.dll",
+            r"C:\Windows\System32\svchost.exe",
+        ] {
+            assert!(
+                !should_terminate_image(root, image),
+                "{image} must never be terminated"
+            );
         }
     }
 }

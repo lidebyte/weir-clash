@@ -594,7 +594,10 @@ impl WeirApp {
             self.testing_generation = None;
             self.test_start_tick = self.snapshot.tick;
             self.begin_delay_testing(names.clone(), cx);
-            self.bridge.send(BridgeCommand::TestDelays(names));
+            let request_seq = self.next_action_seq();
+            self.test_delays_pending_seq = Some(request_seq);
+            self.bridge
+                .send(BridgeCommand::TestDelays { names, request_seq });
             self.trigger_radial_pulse(crate::widgets::RadialPulseKind::Sonar, cx);
             self.sync_radial(cx);
             cx.notify();

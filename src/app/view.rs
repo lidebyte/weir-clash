@@ -259,7 +259,7 @@ impl WeirApp {
         let (text, is_error) = if let Some(notice) = self.version_notice.as_ref() {
             (notice.clone(), true)
         } else if let Some(error) = self.tun_error.as_ref() {
-            (error.clone(), true)
+            (error.message.clone(), true)
         } else if let Some(notice) = self.takeover_notice.as_ref() {
             (notice.clone(), false)
         } else {
@@ -274,20 +274,20 @@ impl WeirApp {
             self.supervisor
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.tun.service_upgrade_required),
-            self.tun_error.as_deref(),
+            self.tun_error.as_ref().map(|error| error.message.as_str()),
         );
         let weak_close = cx.weak_entity();
         let weak_update = cx.weak_entity();
         let weak_copy = cx.weak_entity();
         let copied = self.capsule_copied("tun");
         let copy_title = if self.version_notice.is_some() {
-            weir_text!("版本握手提示", "Version handshake notice")
-        } else if self.tun_error.is_some() {
-            weir_text!("TUN 操作失败", "TUN operation failed")
+            weir_text!("版本握手提示", "Version handshake notice").to_string()
+        } else if let Some(error) = self.tun_error.as_ref() {
+            error.title.clone()
         } else if self.takeover_notice.is_some() {
-            weir_text!("接管提示", "Takeover notice")
+            weir_text!("接管提示", "Takeover notice").to_string()
         } else {
-            weir_text!("TUN 状态提示", "TUN status notice")
+            weir_text!("TUN 状态提示", "TUN status notice").to_string()
         };
         let copy_code = if self.version_notice.is_some() {
             "VERSION_HANDSHAKE".to_string()
@@ -298,6 +298,10 @@ impl WeirApp {
         } else {
             "TUN_STATUS_NOTICE".to_string()
         };
+        let copy_detail = self
+            .tun_error
+            .as_ref()
+            .and_then(|error| error.detail.clone());
         let copy_message = text.clone();
         Some(
             h_flex()
@@ -341,9 +345,9 @@ impl WeirApp {
                             let _ = weak_copy.update(cx, |app, cx| {
                                 app.copy_capsule_error(
                                     "tun",
-                                    copy_title,
+                                    &copy_title,
                                     &copy_message,
-                                    None,
+                                    copy_detail.as_deref(),
                                     &copy_code,
                                     cx,
                                 );
