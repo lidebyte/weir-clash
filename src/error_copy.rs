@@ -1,62 +1,11 @@
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use regex::{Captures, Regex};
-use weir_contract::{build_info, weir_text};
+use weir_contract::{build_info, redact_copy_text, weir_text};
 
 pub(crate) const COPIED_FEEDBACK_MS: u64 = 1600;
 
-static URL_SCHEME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).expect("url regex"));
-static SID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bS-1-\d+(?:-\d+){2,}\b"#).expect("sid regex"));
-static SECRET_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b(access_token|refresh_token|api_key|apikey|auth_token|token|password|passwd|secret|authorization)\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)"#,
-    )
-    .expect("secret assignment regex")
-});
-static WINDOWS_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:^|[^A-Za-z0-9])([A-Za-z]:(?:\\+|/)(?:[^\\/\r\n"'<>|:*?()]+(?:\\+|/))*[^\\/\r\n"'<>|:*?()\s]*)"#,
-    )
-    .expect("windows path regex")
-});
-static UNC_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)(?:^|[^A-Za-z0-9])(\\\\[A-Za-z0-9._-]+\\[^\r\n"'<>|:*?()\s]+(?:\\[^\r\n"'<>|:*?()\s]+)*)"#,
-    )
-    .expect("unc path regex")
-});
-static UNIX_HOME_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[^A-Za-z0-9])(/(?:home|Users)/[^\s"'<>]+)"#).expect("unix path regex")
-});
-
-fn replace_preserving_prefix(regex: &Regex, input: &str, replacement: &str) -> String {
-    regex
-        .replace_all(input, |captures: &Captures<'_>| {
-            let whole = captures.get(0).map(|m| m.as_str()).unwrap_or("");
-            let path = captures.get(1).map(|m| m.as_str()).unwrap_or("");
-            let prefix = &whole[..whole.len().saturating_sub(path.len())];
-            format!("{prefix}{replacement}")
-        })
-        .into_owned()
-}
-
 pub(crate) fn redact_error_copy_text(input: &str) -> String {
-    let base = weir_diagnostics::redact_text(input);
-    let without_urls = URL_SCHEME_RE.replace_all(&base, "[redacted-url]");
-    let without_sids = SID_RE.replace_all(&without_urls, "[sid-redacted]");
-    let without_secrets =
-        SECRET_ASSIGNMENT_RE.replace_all(&without_sids, |captures: &Captures<'_>| {
-            let key = captures.get(1).map(|m| m.as_str()).unwrap_or("");
-            let separator = captures.get(2).map(|m| m.as_str()).unwrap_or("");
-            format!("{key}{separator}[secret-redacted]")
-        });
-    let without_windows =
-        replace_preserving_prefix(&WINDOWS_PATH_RE, &without_secrets, "[LOCAL_PATH]");
-    let without_unc = replace_preserving_prefix(&UNC_PATH_RE, &without_windows, "[LOCAL_PATH]");
-    replace_preserving_prefix(&UNIX_HOME_PATH_RE, &without_unc, "[LOCAL_PATH]")
+    redact_copy_text(input)
 }
 
 pub(crate) fn copy_hint_label(copied: bool) -> &'static str {
@@ -225,6 +174,52 @@ password=topsecret refresh_token=refresh999"
         assert!(text.contains("start-"), "{text}");
         assert!(text.contains("-end"), "{text}");
         assert!(text.len() >= 600);
+    }
+
+    #[test]
+    fn copy_redaction_reuses_shared_contract_key_uri_sid_and_path_coverage() {
+        let sample = concat!(
+            r#"{"access_token":"sample-one","private_key":"sample-two","psk":"sample-three","passwd":"sample-four","api_key":"sample-five"}"#,
+            "\nvmess://sample-six@example.test:443 ss://method:sample-seven@example.test:443",
+            "\nsid S-1-5-21-111-222-333-500",
+            "\nC:\\Users\\alice\\AppData\\Weir C:\\Program Files\\Weir\\bin\\weir.exe",
+            "\n\\\\fileserver\\share\\dir\\file.txt /var/lib/weir/state.json /home/alice/.config/weir %USERPROFILE%\\AppData"
+        );
+        let text = format_error_copy("标题", sample, None, "SAMPLE_CODE");
+        for (idx, forbidden) in [
+            "sample-one",
+            "sample-two",
+            "sample-three",
+            "sample-four",
+            "sample-five",
+            "sample-six",
+            "sample-seven",
+            "example.test",
+            "S-1-5-21-111",
+            "alice",
+            "Program Files",
+            "fileserver",
+            "/var/lib/weir",
+            "/home/alice",
+            "%USERPROFILE%",
+            "C:",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !text.contains(forbidden),
+                "copy fixture #{idx} was not redacted"
+            );
+        }
+        for marker in [
+            "[secret-redacted]",
+            "[redacted-url]",
+            "[sid-redacted]",
+            "[LOCAL_PATH]",
+        ] {
+            assert!(text.contains(marker), "copy redaction marker missing");
+        }
     }
 
     #[test]

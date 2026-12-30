@@ -21,8 +21,8 @@ use serde_yaml::Value as YamlValue;
 use serde_yaml::value::{Tag, TaggedValue};
 use sha2::{Digest, Sha256};
 use weir_contract::local_nodes::{
-    ImportError as LocalImportError, TextDecodeError, decode_text_bytes, looks_like_clash_yaml,
-    looks_like_singbox_json, parse_node_list, render_clash_profile,
+    ImportError as LocalImportError, TextDecodeError, decode_base64_strict, decode_text_bytes,
+    looks_like_clash_yaml, looks_like_singbox_json, parse_node_list, render_clash_profile,
 };
 use weir_contract::{
     RuntimePaths, SubscriptionEntry, SubscriptionSnapshot, SubscriptionUsage,
@@ -867,11 +867,10 @@ impl SubscriptionManager {
     /// Applies a locally selected YAML file immediately. The caller preflights
     /// and applies the returned YAML first, then calls `commit_local`.
     pub fn prepare_local(&mut self, name: &str, raw_yaml: &str) -> Result<CleanOutcome, String> {
+        let _ = name;
         let cleaned = clean_local_import(raw_yaml)?;
-        let id = local_id(name, raw_yaml);
         self.pending = None;
         self.busy_action.clear();
-        let _ = id;
         Ok(cleaned)
     }
 
@@ -882,7 +881,8 @@ impl SubscriptionManager {
         cleaned: &CleanOutcome,
     ) -> Result<(), String> {
         let now = timestamp();
-        let id = local_id(name, raw_yaml);
+        let id = local_id(&cleaned.yaml);
+        let legacy_id = legacy_local_id(name, raw_yaml);
         let entry_name = if name.trim().is_empty() {
             weir_text!("本地订阅", "Local profile").to_string()
         } else {
@@ -892,7 +892,44 @@ impl SubscriptionManager {
         let previous_saved = fs::read(&saved).ok();
         write_saved(&self.paths.home, &id, &cleaned.yaml).map_err(|err| err.to_string())?;
         let mut candidate = self.store.clone();
-        if let Some(entry) = candidate.entries.iter_mut().find(|e| e.id == id) {
+        let mut matched_indices: Vec<usize> = Vec::new();
+        for (index, entry) in candidate.entries.iter().enumerate() {
+            if !is_local_subscription_entry(entry) {
+                continue;
+            }
+            let exact = entry.id == id;
+            let legacy_match = entry.id == legacy_id;
+            let content_match = exact
+                || legacy_match
+                || fs::read_to_string(saved_path(&self.paths.home, &entry.id))
+                    .ok()
+                    .is_some_and(|saved_text| local_id(&saved_text) == id);
+            if content_match {
+                matched_indices.push(index);
+            }
+        }
+        if matched_indices.is_empty() {
+            let same_name: Vec<usize> = candidate
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| is_local_subscription_entry(entry) && entry.name == entry_name)
+                .map(|(index, _)| index)
+                .collect();
+            if same_name.len() == 1 {
+                matched_indices.push(same_name[0]);
+            }
+        }
+        let primary_index = matched_indices
+            .iter()
+            .copied()
+            .find(|&index| candidate.entries[index].id == id)
+            .or_else(|| matched_indices.first().copied());
+        let mut old_ids_to_remove: Vec<String> = Vec::new();
+        if let Some(primary) = primary_index {
+            let entry = &mut candidate.entries[primary];
+            let previous_id = entry.id.clone();
+            entry.id = id.clone();
             entry.name = entry_name;
             entry.updated_at = now.clone();
             entry.last_attempt_at = now;
@@ -901,6 +938,9 @@ impl SubscriptionManager {
             entry.skipped_nodes = cleaned.skipped_count();
             entry.total_nodes = cleaned.total_proxies as u32;
             entry.url.clear();
+            if previous_id != id {
+                old_ids_to_remove.push(previous_id);
+            }
         } else {
             candidate.entries.push(StoredSubscription {
                 id: id.clone(),
@@ -921,6 +961,17 @@ impl SubscriptionManager {
                 usage: SubscriptionUsage::default(),
             });
         }
+        let mut duplicate_indices: Vec<usize> = matched_indices
+            .into_iter()
+            .filter(|index| Some(*index) != primary_index)
+            .collect();
+        duplicate_indices.sort_unstable_by(|left, right| right.cmp(left));
+        for index in duplicate_indices {
+            let removed = candidate.entries.remove(index);
+            if removed.id != id {
+                old_ids_to_remove.push(removed.id);
+            }
+        }
         candidate.active_id = id.clone();
         let notice = skipped_notice(cleaned.skipped_count(), cleaned.total_proxies as u32);
         if let Err(err) = save_store(&self.paths.home, &candidate) {
@@ -933,6 +984,13 @@ impl SubscriptionManager {
                 }
             }
             return Err(err);
+        }
+        let unique_old_ids: BTreeSet<String> = old_ids_to_remove
+            .into_iter()
+            .filter(|old_id| old_id != &id)
+            .collect();
+        for old_id in unique_old_ids {
+            let _ = fs::remove_file(saved_path(&self.paths.home, &old_id));
         }
         self.store = candidate;
         self.publish_notice(notice, false);
@@ -1419,7 +1477,32 @@ fn subscription_id(url: &str) -> String {
     digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-fn local_id(name: &str, raw_yaml: &str) -> String {
+fn normalized_local_content(content: &str) -> String {
+    let without_bom = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn local_id(content: &str) -> String {
+    let normalized = normalized_local_content(content);
+    let digest = Sha256::digest(normalized.as_bytes());
+    format!(
+        "local-{}",
+        digest
+            .iter()
+            .take(5)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+fn legacy_local_id(name: &str, raw_yaml: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(name.as_bytes());
     hasher.update(b"\0");
@@ -1433,6 +1516,10 @@ fn local_id(name: &str, raw_yaml: &str) -> String {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     )
+}
+
+fn is_local_subscription_entry(entry: &StoredSubscription) -> bool {
+    entry.url.is_empty() && entry.id.starts_with("local-") && entry.id != "local-nodes"
 }
 
 fn timestamp() -> String {
@@ -1608,63 +1695,6 @@ fn subscription_decode_error(err: TextDecodeError) -> String {
     }
 }
 
-fn base64_symbol(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    }
-}
-
-/// Controlled Base64 decoder for remote subscriptions: standard and URL-safe
-/// alphabets, ASCII whitespace ignored, optional padding, 4 MiB decoded cap
-/// and strict rejection of any other byte.
-fn decode_subscription_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut buffer: u32 = 0;
-    let mut bits: u32 = 0;
-    let mut symbols = 0usize;
-    let mut padding = false;
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' {
-            padding = true;
-            continue;
-        }
-        if padding {
-            return None;
-        }
-        let value = u32::from(base64_symbol(byte)?);
-        symbols += 1;
-        buffer = (buffer << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            if out.len() >= SUBSCRIPTION_MAX_BYTES {
-                return None;
-            }
-            out.push(((buffer >> bits) & 0xFF) as u8);
-            if bits == 0 {
-                buffer = 0;
-            } else {
-                buffer &= (1 << bits) - 1;
-            }
-        }
-    }
-    if symbols == 0 || symbols % 4 == 1 {
-        return None;
-    }
-    if bits > 0 && (buffer & ((1 << bits) - 1)) != 0 {
-        return None;
-    }
-    Some(out)
-}
-
 fn singbox_subscription_error() -> String {
     weir_text!(
         "订阅内容是 Sing-box JSON 配置，暂不支持；请转换为 Clash/mihomo YAML 后再导入；已保留上一份可用配置",
@@ -1712,7 +1742,7 @@ fn clean_remote_subscription(raw: &str) -> Result<CleanOutcome, String> {
             Err(BoundedYamlError::Invalid | BoundedYamlError::Merge) => {}
         }
     }
-    let Some(decoded_bytes) = decode_subscription_base64(stripped) else {
+    let Some(decoded_bytes) = decode_base64_strict(stripped, SUBSCRIPTION_MAX_BYTES) else {
         return Err(weir_text!(
             "订阅内容既不是有效的 Clash YAML，也不是受支持的 Base64 节点列表；已保留上一份可用配置",
             "Subscription content is neither valid Clash YAML nor a supported Base64 node list; the last-good profile was kept"
@@ -1767,22 +1797,7 @@ fn clean_remote_subscription(raw: &str) -> Result<CleanOutcome, String> {
     Err(decoded_base64_unsupported_error())
 }
 
-const SUPPORTED_TYPES: &[&str] = &[
-    "ss",
-    "ssr",
-    "vmess",
-    "vless",
-    "trojan",
-    "hysteria",
-    "hysteria2",
-    "tuic",
-    "wireguard",
-    "socks5",
-    "http",
-    "snell",
-    "mieru",
-    "anytls",
-];
+const SUPPORTED_TYPES: &[&str] = weir_contract::local_nodes::SUPPORTED_PROXY_TYPES;
 
 fn yaml_key(key: &str) -> YamlValue {
     YamlValue::String(key.to_string())
@@ -3500,6 +3515,104 @@ rules:
     }
 
     #[test]
+    fn local_id_is_content_based_and_legacy_entries_migrate_without_duplicates() {
+        let root = temp_home("local-id-rename");
+        let paths = RuntimePaths::new(&root);
+        let mut manager = SubscriptionManager::new(&paths);
+        let raw_a = "proxies:\n  - { name: alpha, type: trojan, server: a.example.test, port: 443, password: p }\n";
+        let cleaned_a = manager.prepare_local("first.yaml", raw_a).unwrap();
+        manager
+            .commit_local("first.yaml", raw_a, &cleaned_a)
+            .unwrap();
+        let first_id = manager.active_id().to_string();
+        assert!(saved_path(&paths.home, &first_id).is_file());
+
+        manager
+            .commit_local("renamed.yaml", raw_a, &cleaned_a)
+            .unwrap();
+        let snapshot = manager.snapshot();
+        assert_eq!(snapshot.entries.len(), 1, "rename must not duplicate");
+        assert_eq!(snapshot.entries[0].name, "renamed.yaml");
+        assert_eq!(
+            snapshot.entries[0].id, first_id,
+            "same content must keep the content-derived id"
+        );
+        assert_eq!(saved_profile_ids(&paths.home).len(), 1);
+
+        let raw_b = "proxies:\n  - { name: beta, type: trojan, server: b.example.test, port: 443, password: p }\n";
+        let cleaned_b = manager.prepare_local("renamed.yaml", raw_b).unwrap();
+        manager
+            .commit_local("renamed.yaml", raw_b, &cleaned_b)
+            .unwrap();
+        let snapshot = manager.snapshot();
+        assert_eq!(
+            snapshot.entries.len(),
+            1,
+            "same-name update must replace in place"
+        );
+        let updated_id = snapshot.entries[0].id.clone();
+        assert_ne!(updated_id, first_id);
+        assert!(
+            !saved_path(&paths.home, &first_id).exists(),
+            "old saved profile must be cleaned"
+        );
+        assert!(saved_path(&paths.home, &updated_id).is_file());
+        assert_eq!(saved_profile_ids(&paths.home).len(), 1);
+
+        let legacy_root = temp_home("local-id-legacy");
+        let legacy_paths = RuntimePaths::new(&legacy_root);
+        let mut legacy_owner = SubscriptionManager::new(&legacy_paths);
+        let legacy_cleaned = legacy_owner.prepare_local("legacy.yaml", raw_a).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"legacy.yaml");
+        hasher.update(b"\0");
+        hasher.update(raw_a.as_bytes());
+        let legacy_digest = hasher.finalize();
+        let legacy_id = format!(
+            "local-{}",
+            legacy_digest
+                .iter()
+                .take(5)
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        write_saved(&legacy_paths.home, &legacy_id, &legacy_cleaned.yaml).unwrap();
+        let legacy_store = SubscriptionStore {
+            version: 1,
+            active_id: legacy_id.clone(),
+            entries: vec![StoredSubscription {
+                id: legacy_id.clone(),
+                name: "legacy.yaml".to_string(),
+                ..StoredSubscription::default()
+            }],
+        };
+        save_store(&legacy_paths.home, &legacy_store).unwrap();
+        let mut legacy_manager = SubscriptionManager::new(&legacy_paths);
+        let migrated_cleaned = legacy_manager.prepare_local("renamed.yaml", raw_a).unwrap();
+        legacy_manager
+            .commit_local("renamed.yaml", raw_a, &migrated_cleaned)
+            .unwrap();
+        let migrated = legacy_manager.snapshot();
+        assert_eq!(
+            migrated.entries.len(),
+            1,
+            "legacy entry must migrate in place"
+        );
+        let migrated_id = migrated.entries[0].id.clone();
+        assert_ne!(migrated_id, legacy_id);
+        assert_eq!(migrated.entries[0].name, "renamed.yaml");
+        assert!(
+            !saved_path(&legacy_paths.home, &legacy_id).exists(),
+            "legacy saved profile must be cleaned"
+        );
+        assert!(saved_path(&legacy_paths.home, &migrated_id).is_file());
+        assert_eq!(saved_profile_ids(&legacy_paths.home).len(), 1);
+        assert_eq!(migrated.active_id, migrated_id);
+        let _ = fs::remove_dir_all(&legacy_root);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn stale_job_tokens_are_discarded_and_never_overwrite_local_import() {
         let root = std::env::temp_dir().join(format!(
             "weir-sub-token-gate-{}-{}",
@@ -3576,7 +3689,7 @@ rules:
         );
         manager.commit_local("local", raw, &cleaned).unwrap();
         assert_eq!(manager.snapshot().entries.len(), 1);
-        assert_eq!(manager.snapshot().entries[0].id, local_id("local", raw));
+        assert_eq!(manager.snapshot().entries[0].id, local_id(&cleaned.yaml));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4806,7 +4919,37 @@ rules:
     }
 
     #[test]
+    fn contract_uri_schemes_align_with_core_supported_types() {
+        use weir_contract::local_nodes::{
+            NODE_URI_SCHEME_TYPES, SUPPORTED_NODE_URI_SCHEMES, SUPPORTED_PROXY_TYPES,
+            node_uri_config_type,
+        };
+        assert_eq!(SUPPORTED_TYPES, SUPPORTED_PROXY_TYPES);
+        assert_eq!(
+            SUPPORTED_NODE_URI_SCHEMES.len(),
+            NODE_URI_SCHEME_TYPES.len()
+        );
+        for (idx, (scheme, canonical)) in NODE_URI_SCHEME_TYPES.iter().enumerate() {
+            assert_eq!(
+                node_uri_config_type(scheme),
+                Some(*canonical),
+                "scheme mapper sample #{idx} drifted"
+            );
+            assert!(
+                SUPPORTED_NODE_URI_SCHEMES.contains(scheme),
+                "scheme list sample #{idx} missing"
+            );
+            assert!(
+                SUPPORTED_TYPES.contains(canonical),
+                "core supported type sample #{idx} missing"
+            );
+        }
+    }
+
+    #[test]
     fn base64_decoder_accepts_standard_url_safe_whitespace_and_rejects_bad_input() {
+        let decode_subscription_base64 =
+            |input: &str| decode_base64_strict(input, SUBSCRIPTION_MAX_BYTES);
         assert_eq!(
             decode_subscription_base64("dHJvamFu").unwrap(),
             b"trojan".to_vec()
@@ -4944,7 +5087,7 @@ rules:
     #[test]
     fn base64_decoded_growth_beyond_limit_is_rejected() {
         let huge = "A".repeat(((SUBSCRIPTION_MAX_BYTES / 3) + 4) * 4);
-        assert!(decode_subscription_base64(&huge).is_none());
+        assert!(decode_base64_strict(&huge, SUBSCRIPTION_MAX_BYTES).is_none());
     }
 
     #[test]
@@ -4998,7 +5141,7 @@ rules:
         let mut manager = SubscriptionManager::new(&paths);
         let yaml = "proxies:\n  - { name: ok, type: trojan, server: a.example.test, port: 443, password: p }\n";
         let cleaned = clean_local_import(yaml).expect("clean local import");
-        let id = local_id("persist.yaml", yaml);
+        let id = local_id(&cleaned.yaml);
         let saved = saved_path(&paths.home, &id);
         if let Some(parent) = saved.parent() {
             fs::create_dir_all(parent).unwrap();

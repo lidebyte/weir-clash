@@ -599,6 +599,39 @@ fn backup_display(home: &Path, sandbox: bool) -> String {
     }
 }
 
+fn backup_name_for(plan: &PlannedFile) -> String {
+    format!(
+        "files/{}__{}.orig",
+        plan.target,
+        plan.rel.replace(['/', '\\'], "_")
+    )
+}
+
+fn same_config_root(current: &Path, recorded: &str) -> bool {
+    let recorded = recorded.trim();
+    if recorded.is_empty() {
+        return false;
+    }
+    let current_resolved = std::fs::canonicalize(current)
+        .unwrap_or_else(|_| std::path::absolute(current).unwrap_or_else(|_| current.to_path_buf()));
+    let recorded_path = PathBuf::from(recorded);
+    let recorded_abs = std::path::absolute(&recorded_path).unwrap_or(recorded_path);
+    let recorded_resolved = std::fs::canonicalize(&recorded_abs).unwrap_or(recorded_abs);
+    let mut left = current_resolved.to_string_lossy().replace('/', "\\");
+    let mut right = recorded_resolved.to_string_lossy().replace('/', "\\");
+    while left.len() > 3 && left.ends_with('\\') {
+        left.pop();
+    }
+    while right.len() > 3 && right.ends_with('\\') {
+        right.pop();
+    }
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
 fn safe_rel_path(rel: &str) -> Option<PathBuf> {
     let path = Path::new(rel);
     if path.is_absolute() {
@@ -752,50 +785,103 @@ pub fn bind(
         plans.iter().filter(|p| p.action != "unchanged").collect();
     let mut applied = false;
     let mut backup_manifest = Value::Null;
-    if !dry_run && !changed_plans.is_empty() {
-        std::fs::create_dir_all(backup_dir.join("files")).map_err(|err| {
-            AgentError::new(
-                "AI_BIND_FAILED",
-                format!(
-                    weir_text!("无法创建备份目录: {}", "Cannot create backup directory: {}"),
-                    sanitize_external(&err.to_string(), 120)
-                ),
-            )
-        })?;
-        let mut manifest = std::fs::read_to_string(&manifest_path)
+    if !dry_run {
+        let existing_manifest: Option<BindManifest> = std::fs::read_to_string(&manifest_path)
             .ok()
-            .and_then(|text| serde_json::from_str::<BindManifest>(&text).ok())
-            .unwrap_or_else(|| BindManifest {
-                schema: 1,
-                bound_at: probe::now_string(),
-                config_root: root.display().to_string(),
-                proxy: proxy.clone(),
-                no_proxy: NO_PROXY_LIST.to_string(),
-                targets: Vec::new(),
-                files: Vec::new(),
-            });
-        manifest.bound_at = probe::now_string();
-        manifest.config_root = root.display().to_string();
-        manifest.proxy = proxy.clone();
-        manifest.no_proxy = NO_PROXY_LIST.to_string();
-        manifest.targets = targets.iter().map(|t| t.to_string()).collect();
-        for plan in &changed_plans {
-            let sha_after = sha256_hex(&plan.after);
-            if let Some(existing) = manifest
+            .and_then(|text| serde_json::from_str::<BindManifest>(&text).ok());
+        let mut manifest = existing_manifest.unwrap_or_else(|| BindManifest {
+            schema: 1,
+            bound_at: probe::now_string(),
+            config_root: root.display().to_string(),
+            proxy: proxy.clone(),
+            no_proxy: NO_PROXY_LIST.to_string(),
+            targets: Vec::new(),
+            files: Vec::new(),
+        });
+        let mut dirty = false;
+        let mut backup_writes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut backup_removals: Vec<String> = Vec::new();
+        for plan in &plans {
+            let Some(existing) = manifest
                 .files
                 .iter_mut()
                 .find(|entry| entry.path == plan.rel && entry.target == plan.target)
+            else {
+                continue;
+            };
+            let previous_after = existing.sha256_after.clone();
+            let after_sha = sha256_hex(&plan.after);
+            let mut changed_entry = false;
+            if !plan.existed {
+                if existing.existed || existing.backup.is_some() || existing.sha256_before.is_some()
+                {
+                    if let Some(old) = existing.backup.take() {
+                        backup_removals.push(old);
+                    }
+                    existing.existed = false;
+                    existing.sha256_before = None;
+                    changed_entry = true;
+                }
+            } else {
+                let current_sha = sha256_hex(&plan.before);
+                let unchanged_since_bound = previous_after == current_sha;
+                let backup_missing = existing.existed && existing.backup.is_none();
+                if !unchanged_since_bound || backup_missing {
+                    let name = backup_name_for(plan);
+                    backup_writes.push((name.clone(), plan.before.clone()));
+                    existing.existed = true;
+                    existing.sha256_before = Some(current_sha);
+                    existing.backup = Some(name);
+                    changed_entry = true;
+                }
+            }
+            if existing.sha256_after != after_sha {
+                existing.sha256_after = after_sha;
+                changed_entry = true;
+            }
+            if changed_entry {
+                dirty = true;
+            }
+        }
+        for plan in &changed_plans {
+            if manifest
+                .files
+                .iter()
+                .any(|entry| entry.path == plan.rel && entry.target == plan.target)
             {
-                existing.sha256_after = sha_after;
                 continue;
             }
-            let (backup, sha_before) = if plan.existed {
-                let name = format!(
-                    "files/{}__{}.orig",
-                    plan.target,
-                    plan.rel.replace(['/', '\\'], "_")
-                );
-                let backup_path = backup_dir.join(&name);
+            let mut entry = ManifestFileEntry {
+                target: plan.target.to_string(),
+                path: plan.rel.clone(),
+                existed: plan.existed,
+                backup: None,
+                sha256_before: None,
+                sha256_after: sha256_hex(&plan.after),
+            };
+            if plan.existed {
+                let name = backup_name_for(plan);
+                backup_writes.push((name.clone(), plan.before.clone()));
+                entry.existed = true;
+                entry.sha256_before = Some(sha256_hex(&plan.before));
+                entry.backup = Some(name);
+            }
+            manifest.files.push(entry);
+            dirty = true;
+        }
+        let must_write_manifest = dirty || !changed_plans.is_empty();
+        if must_write_manifest {
+            std::fs::create_dir_all(backup_dir.join("files")).map_err(|err| {
+                AgentError::new(
+                    "AI_BIND_FAILED",
+                    format!(
+                        weir_text!("无法创建备份目录: {}", "Cannot create backup directory: {}"),
+                        sanitize_external(&err.to_string(), 120)
+                    ),
+                )
+            })?;
+            for (name, bytes) in &backup_writes {
+                let backup_path = backup_dir.join(name);
                 if let Some(parent) = backup_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|err| {
                         AgentError::new(
@@ -807,7 +893,7 @@ pub fn bind(
                         )
                     })?;
                 }
-                write_atomic(&backup_path, &plan.before).map_err(|err| {
+                write_atomic(&backup_path, bytes).map_err(|err| {
                     AgentError::new(
                         "AI_BIND_FAILED",
                         format!(
@@ -816,33 +902,33 @@ pub fn bind(
                         ),
                     )
                 })?;
-                (Some(name), Some(sha256_hex(&plan.before)))
-            } else {
-                (None, None)
-            };
-            manifest.files.push(ManifestFileEntry {
-                target: plan.target.to_string(),
-                path: plan.rel.clone(),
-                existed: plan.existed,
-                backup,
-                sha256_before: sha_before,
-                sha256_after: sha_after,
-            });
-        }
-        let manifest_text = serde_json::to_string_pretty(&manifest)
-            .map_err(|err| AgentError::new("INTERNAL", err.to_string()))?;
-        write_atomic(&manifest_path, manifest_text.as_bytes()).map_err(|err| {
-            AgentError::new(
-                "AI_BIND_FAILED",
-                format!(
-                    weir_text!(
-                        "写入备份清单失败: {}",
-                        "Failed to write backup manifest: {}"
+            }
+            for name in &backup_removals {
+                if let Some(path) = safe_backup_path(&backup_dir, name) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            manifest.bound_at = probe::now_string();
+            manifest.config_root = root.display().to_string();
+            manifest.proxy = proxy.clone();
+            manifest.no_proxy = NO_PROXY_LIST.to_string();
+            manifest.targets = targets.iter().map(|t| t.to_string()).collect();
+            let manifest_text = serde_json::to_string_pretty(&manifest)
+                .map_err(|err| AgentError::new("INTERNAL", err.to_string()))?;
+            write_atomic(&manifest_path, manifest_text.as_bytes()).map_err(|err| {
+                AgentError::new(
+                    "AI_BIND_FAILED",
+                    format!(
+                        weir_text!(
+                            "写入备份清单失败: {}",
+                            "Failed to write backup manifest: {}"
+                        ),
+                        sanitize_external(&err, 120)
                     ),
-                    sanitize_external(&err, 120)
-                ),
-            )
-        })?;
+                )
+            })?;
+            backup_manifest = Value::String(backup_display(home, sandbox));
+        }
         for plan in &changed_plans {
             write_atomic(&plan.path, &plan.after).map_err(|err| {
                 AgentError::new(
@@ -863,9 +949,10 @@ pub fn bind(
                 &format!("{} → {}", plan.rel, plan.action),
             );
         }
-        applied = true;
-        backup_manifest = Value::String(backup_display(home, sandbox));
-    } else if dry_run {
+        if !changed_plans.is_empty() {
+            applied = true;
+        }
+    } else {
         for plan in &plans {
             progress.emit(
                 plan.target,
@@ -963,6 +1050,19 @@ fn run_unbind(
         .ok_or_else(|| {
             AgentError::new("NOT_FOUND", "no ai bind manifest found; nothing to unbind")
         })?;
+    if !same_config_root(&root, &manifest.config_root) {
+        return Err(AgentError::new(
+            "AI_BIND_FAILED",
+            format!(
+                weir_text!(
+                    "解绑根目录与清单记录不一致（当前 {}，清单 {}），已拒绝写入",
+                    "Refusing to unbind: config root mismatch (current {}, manifest {})"
+                ),
+                sanitize_external(&root.display().to_string(), 120),
+                sanitize_external(&manifest.config_root, 120)
+            ),
+        ));
+    }
     let mut restore_entries: Vec<Value> = Vec::new();
     let mut restore_map: Vec<(usize, String, bool)> = Vec::new(); // (manifest idx, rel, existed)
     let mut changed = 0usize;
@@ -1548,6 +1648,151 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "AI_BIND_FAILED");
         assert_eq!(std::fs::read(&outside).unwrap(), b"do not touch");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rebind_refreshes_backup_after_external_edit_and_unbind_restores_latest_user_bytes() {
+        let base = temp_root("rebind-refresh");
+        let home = fake_home("rebind-refresh");
+        let sandbox = base.join("sandbox");
+        let codex_dir = sandbox.join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let target = codex_dir.join("config.toml");
+        let original = b"# original\nmodel = \"a\"\n".to_vec();
+        std::fs::write(&target, &original).unwrap();
+        let bind_args = json!({
+            "targets": "codex",
+            "with_mcp": true,
+            "apply": true,
+            "config_root": sandbox.display().to_string(),
+        });
+        bind(&home, Source::Cli, &bind_args, false).expect("first bind");
+        bind(&home, Source::Cli, &bind_args, false).expect("second bind without edits");
+
+        let backup_dir = sandbox.join(".weir-backup");
+        let manifest_path = backup_dir.join("manifest.json");
+        let read_manifest = || -> BindManifest {
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap()
+        };
+        let backup_bytes = |rel: &str| -> Vec<u8> {
+            let manifest = read_manifest();
+            let entry = manifest
+                .files
+                .iter()
+                .find(|entry| entry.path == rel)
+                .expect("manifest entry");
+            let backup = entry.backup.as_ref().expect("backup path");
+            std::fs::read(backup_dir.join(backup)).unwrap()
+        };
+        assert_eq!(
+            backup_bytes(".codex/config.toml"),
+            original,
+            "unchanged rebind must preserve the original backup"
+        );
+
+        let mut edited = std::fs::read(&target).unwrap();
+        edited.extend_from_slice(b"\n# user edit after first bind\nmodel = \"b\"\n");
+        std::fs::write(&target, &edited).unwrap();
+        bind(&home, Source::Cli, &bind_args, false).expect("third bind after external edit");
+        assert_eq!(
+            backup_bytes(".codex/config.toml"),
+            edited,
+            "external edit must become the refreshed backup baseline"
+        );
+        let manifest = read_manifest();
+        let entry = manifest
+            .files
+            .iter()
+            .find(|entry| entry.path == ".codex/config.toml")
+            .expect("manifest entry");
+        assert!(entry.existed);
+        assert_eq!(
+            entry.sha256_before.as_deref(),
+            Some(sha256_hex(&edited).as_str())
+        );
+
+        bind(
+            &home,
+            Source::Cli,
+            &json!({
+                "unbind": true,
+                "apply": true,
+                "config_root": sandbox.display().to_string(),
+            }),
+            false,
+        )
+        .expect("unbind");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            edited,
+            "unbind must restore the user-edited version captured by the latest bind"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unbind_rejects_manifest_recorded_for_another_config_root() {
+        fn copy_tree(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let target = dst.join(entry.file_name());
+                if entry.path().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let base = temp_root("root-mismatch");
+        let home = fake_home("root-mismatch");
+        let first_root = base.join("first");
+        let second_root = base.join("second");
+        std::fs::create_dir_all(first_root.join(".claude")).unwrap();
+        let original = b"{\n  \"theme\": \"dark\"\n}\n".to_vec();
+        std::fs::write(first_root.join(".claude/settings.json"), &original).unwrap();
+        bind(
+            &home,
+            Source::Cli,
+            &json!({
+                "targets": "claude",
+                "apply": true,
+                "config_root": first_root.display().to_string(),
+            }),
+            false,
+        )
+        .expect("bind into first root");
+        let first_bound = std::fs::read(first_root.join(".claude/settings.json")).unwrap();
+        copy_tree(
+            &first_root.join(".weir-backup"),
+            &second_root.join(".weir-backup"),
+        );
+        let err = bind(
+            &home,
+            Source::Cli,
+            &json!({
+                "unbind": true,
+                "apply": true,
+                "config_root": second_root.display().to_string(),
+            }),
+            false,
+        )
+        .expect_err("mismatched manifest config_root must be rejected");
+        assert_eq!(err.code, "AI_BIND_FAILED");
+        assert!(
+            !second_root.join(".claude/settings.json").exists(),
+            "mismatched unbind must not write into the requested root"
+        );
+        assert!(
+            second_root.join(".weir-backup/manifest.json").is_file(),
+            "rejected unbind must leave the manifest untouched"
+        );
+        assert_eq!(
+            std::fs::read(first_root.join(".claude/settings.json")).unwrap(),
+            first_bound
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -19,6 +19,7 @@ pub mod instance;
 pub mod local_nodes;
 pub mod node_detail;
 pub mod node_filter;
+pub mod redaction;
 pub mod region;
 pub mod trajectory;
 
@@ -54,6 +55,10 @@ macro_rules! weir_text {
 }
 
 pub use node_filter::is_informational_node;
+pub use redaction::{
+    REDACTED_URL_CACHE_CAPACITY, redact_copy_text, redact_sensitive, redact_urls_pass,
+    register_redacted_url, registered_redacted_urls,
+};
 pub use region::{OTHER_REGION, REGION_ORDER, infer_region, normalize_region};
 
 /// Written by the L1 tray before an intentional full quit so the UI never
@@ -1096,6 +1101,32 @@ pub fn rpc_call(
     rpc_call_from(port, token, id, op, params, timeout, "ui")
 }
 
+pub const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn read_bounded_rpc_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|err| err.to_string())?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map(|pos| pos + 1).unwrap_or(available.len());
+        if bytes.len().saturating_add(take) > max_bytes {
+            return Err(format!("RPC response line exceeds {max_bytes} bytes"));
+        }
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
+        }
+    }
+    String::from_utf8(bytes).map_err(|err| err.to_string())
+}
+
 pub fn rpc_call_from(
     port: u16,
     token: &str,
@@ -1124,282 +1155,11 @@ pub fn rpc_call_from(
         .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .map_err(|e| e.to_string())?;
+    let response_line = read_bounded_rpc_line(&mut reader, MAX_RPC_RESPONSE_BYTES)?;
     if response_line.trim().is_empty() {
         return Err("empty response".to_string());
     }
     serde_json::from_str(&response_line).map_err(|e| e.to_string())
-}
-
-pub const REDACTED_URL_CACHE_CAPACITY: usize = 256;
-
-static REGISTERED_URLS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
-    std::sync::OnceLock::new();
-
-/// Registers a subscription URL (or any temporary user-entered URL) so every
-/// log, diagnostics bundle and feedback rendering replaces it with the
-/// canonical `[redacted-url]` marker, including its token/query payload.
-/// The registry is bounded and LRU-ordered: re-registering refreshes recency
-/// and the least recently used entry is evicted at capacity.
-pub fn register_redacted_url(url: &str) {
-    let trimmed = url.trim();
-    if trimmed.len() < 8 {
-        return;
-    }
-    let registry = REGISTERED_URLS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    if let Ok(mut urls) = registry.lock() {
-        if let Some(index) = urls.iter().position(|existing| existing == trimmed) {
-            let existing = urls.remove(index);
-            urls.push(existing);
-            return;
-        }
-        if urls.len() >= REDACTED_URL_CACHE_CAPACITY {
-            urls.remove(0);
-        }
-        urls.push(trimmed.to_string());
-    }
-}
-
-pub fn registered_redacted_urls() -> Vec<String> {
-    REGISTERED_URLS
-        .get()
-        .and_then(|registry| registry.lock().ok().map(|urls| urls.clone()))
-        .unwrap_or_default()
-}
-
-/// Replaces registered URLs and any other `http(s)://` span with
-/// `[redacted-url]` before the credential scanner runs.
-pub fn redact_urls_pass(input: &str) -> String {
-    let mut working = input.to_string();
-    for url in registered_redacted_urls() {
-        if !url.is_empty() {
-            working = working.replace(&url, "[redacted-url]");
-        }
-    }
-    let bytes = working.as_bytes();
-    let len = bytes.len();
-    let lower = working.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    while i < len {
-        let scheme_len = if lower_bytes
-            .get(i..)
-            .is_some_and(|tail| tail.starts_with(b"https://"))
-        {
-            Some(8)
-        } else if lower_bytes
-            .get(i..)
-            .is_some_and(|tail| tail.starts_with(b"http://"))
-        {
-            Some(7)
-        } else {
-            None
-        };
-        if let Some(scheme_len) = scheme_len
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-        {
-            out.push_str("[redacted-url]");
-            let mut j = i + scheme_len;
-            while j < len && !is_url_end(bytes[j]) {
-                j += 1;
-            }
-            i = j;
-            continue;
-        }
-        let ch = working[i..].chars().next().unwrap_or('\0');
-        if ch == '\0' {
-            break;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-pub fn redact_sensitive(input: &str) -> String {
-    let prepared = redact_urls_pass(input);
-    let input = prepared.as_str();
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    while i < len {
-        // UUID (8-4-4-4-12)
-        if i + 36 <= len
-            && let Some(candidate) = input.get(i..i + 36)
-        {
-            let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
-            let end_ok = i + 36 == len || !is_word_byte(bytes[i + 36]);
-            if boundary_ok && end_ok && is_uuid(candidate) {
-                out.push_str("[uuid-redacted]");
-                i += 36;
-                continue;
-            }
-        }
-        // Standalone bearer tokens ("Bearer <token>")
-        let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
-        if boundary_ok
-            && i + 7 <= len
-            && input
-                .get(i..i + 7)
-                .is_some_and(|chunk| chunk.eq_ignore_ascii_case("bearer "))
-        {
-            out.push_str("Bearer [secret-redacted]");
-            let mut j = i + 7;
-            while j < len {
-                let b = bytes[j];
-                if b.is_ascii_whitespace()
-                    || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
-                {
-                    break;
-                }
-                j += 1;
-            }
-            i = j;
-            continue;
-        }
-        // key=value / key: value / JSON "key": "value"
-        if boundary_ok && let Some((value_start, value_end)) = sensitive_value_span(&input[i..]) {
-            let candidate = &input[i + value_start..i + value_end];
-            let already_redacted =
-                candidate.starts_with("[secret-redacted") || candidate.starts_with("[redacted-url");
-            if !already_redacted {
-                out.push_str(&input[i..i + value_start]);
-                out.push_str("[secret-redacted]");
-                i += value_end;
-                continue;
-            }
-        }
-        // Long hex token (secrets, controller tokens)
-        if bytes[i].is_ascii_hexdigit() {
-            let boundary_ok = i == 0 || !is_word_byte(bytes[i - 1]);
-            let mut j = i;
-            while j < len && bytes[j].is_ascii_hexdigit() {
-                j += 1;
-            }
-            let end_ok = j == len || !is_word_byte(bytes[j]);
-            if boundary_ok && end_ok && j - i >= 32 {
-                out.push_str("[secret-redacted]");
-                i = j;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn is_url_end(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
-}
-
-fn is_uuid(s: &str) -> bool {
-    if s.len() != 36 {
-        return false;
-    }
-    for (ix, b) in s.bytes().enumerate() {
-        if matches!(ix, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if !b.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
-fn sensitive_value_span(s: &str) -> Option<(usize, usize)> {
-    const KEYS: &[&str] = &[
-        "subscription-url",
-        "subscription_url",
-        "subscription",
-        "authorization",
-        "password",
-        "secret",
-        "token",
-        "uuid",
-    ];
-    let bytes = s.as_bytes();
-    for key in KEYS {
-        if bytes.len() <= key.len() || !s.is_char_boundary(key.len()) {
-            continue;
-        }
-        if !s[..key.len()].eq_ignore_ascii_case(key) {
-            continue;
-        }
-        let next = bytes[key.len()];
-        if !(next.is_ascii_whitespace() || matches!(next, b'"' | b'\'' | b':' | b'=')) {
-            continue;
-        }
-        let mut j = key.len();
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-            j += 1;
-        }
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j >= bytes.len() || !matches!(bytes[j], b':' | b'=') {
-            continue;
-        }
-        j += 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-            let q = bytes[j];
-            j += 1;
-            Some(q)
-        } else {
-            None
-        };
-        let value_start = j;
-        while j < bytes.len() {
-            if let Some(q) = quote {
-                if bytes[j] == q {
-                    break;
-                }
-            } else if bytes[j].is_ascii_whitespace()
-                || matches!(bytes[j], b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')')
-            {
-                break;
-            }
-            j += 1;
-        }
-        if j > value_start {
-            if quote.is_none() && s[value_start..j].eq_ignore_ascii_case("bearer") {
-                let mut k = j;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                while k < bytes.len() {
-                    let b = bytes[k];
-                    if b.is_ascii_whitespace() || matches!(b, b',' | b';' | b'"' | b'\'') {
-                        break;
-                    }
-                    k += 1;
-                }
-                if k > j {
-                    return Some((value_start, k));
-                }
-            }
-            return Some((value_start, j));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1607,6 +1367,164 @@ mod tests {
         assert_eq!(twice, clean, "redaction must be idempotent");
         let bearer = redact_sensitive("Authorization: Bearer topsecret123");
         assert_eq!(redact_sensitive(&bearer), bearer);
+    }
+
+    #[test]
+    fn redaction_covers_aliases_json_keys_proxy_uris_sids_and_paths() {
+        let raw = concat!(
+            r#"{"access_token":"sample-one","private_key":"sample-two","psk":"sample-three","passwd":"sample-four","api_key":"sample-five","publickey":"sample-six","proxy-auth":"sample-seven","refresh_token":"sample-eight","authorization":"Bearer sample-nine"}"#,
+            "\nproxy vmess://sample-ten@example.test:443 ss://method:sample-eleven@example.test:443 hy2://sample-twelve@example.test:443",
+            "\nsid S-1-5-21-111-222-333-500",
+            "\nuser C:\\Users\\alice\\AppData\\Local\\Weir\\run\\config.json",
+            "\nspace C:\\Program Files\\Weir\\bin\\weir.exe",
+            "\nunc \\\\fileserver\\share\\dir\\file.txt",
+            "\nvar %USERPROFILE%\\AppData\\Local\\Weir",
+            "\nunix /var/lib/weir/state.json /home/alice/.config/weir /Applications/Weir/app",
+            "\nloopback 127.0.0.1:7890"
+        );
+        let clean = redact_sensitive(raw);
+        for (idx, forbidden) in [
+            "sample-one",
+            "sample-two",
+            "sample-three",
+            "sample-four",
+            "sample-five",
+            "sample-six",
+            "sample-seven",
+            "sample-eight",
+            "sample-nine",
+            "sample-ten",
+            "sample-eleven",
+            "sample-twelve",
+            "example.test",
+            "S-1-5-21-111",
+            "alice",
+            "Program Files",
+            "fileserver",
+            "/var/lib/weir",
+            "/home/alice",
+            "/Applications/Weir",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !clean.contains(forbidden),
+                "redaction fixture #{idx} was not redacted"
+            );
+        }
+        for marker in [
+            "[secret-redacted]",
+            "[redacted-url]",
+            "[sid-redacted]",
+            "[user]",
+            "[LOCAL_PATH]",
+            "127.0.0.1:7890",
+        ] {
+            assert!(clean.contains(marker), "redaction marker was not preserved");
+        }
+        assert_eq!(
+            redact_sensitive(&clean),
+            clean,
+            "redaction must be idempotent"
+        );
+
+        let json_line = r#"{"access_token":"sample-thirteen","private_key":"sample-fourteen","psk":"sample-fifteen","note":"ok"}"#;
+        let clean_json = redact_sensitive(json_line);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&clean_json).expect("redacted JSON must stay parseable");
+        assert_eq!(parsed["note"], "ok");
+        for (idx, forbidden) in ["sample-thirteen", "sample-fourteen", "sample-fifteen"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                !clean_json.contains(forbidden),
+                "JSON fixture #{idx} was not redacted"
+            );
+        }
+        assert_eq!(
+            redact_sensitive(&clean_json),
+            clean_json,
+            "JSON redaction must be idempotent"
+        );
+    }
+
+    #[test]
+    fn rpc_response_reader_bounds_line_length_and_keeps_large_valid_responses() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let mut normal = BufReader::new(&b"{\"ok\":true}\nremaining"[..]);
+        let line = super::read_bounded_rpc_line(&mut normal, 64).expect("bounded normal line");
+        assert_eq!(line, "{\"ok\":true}\n");
+        let oversized_data = vec![b'A'; 65];
+        let mut oversized = BufReader::new(oversized_data.as_slice());
+        assert!(
+            super::read_bounded_rpc_line(&mut oversized, 64).is_err(),
+            "unterminated oversized line must be rejected"
+        );
+
+        let auth_sample = format!("sample-{}", std::process::id());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = format!(
+            "{{\"v\":1,\"id\":1,\"ok\":true,\"data\":\"{}\"}}\n",
+            "x".repeat(512 * 1024)
+        );
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = reader.read_line(&mut request);
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+        });
+        let response = super::rpc_call_from(
+            port,
+            auth_sample.as_str(),
+            1,
+            "snapshot",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(3),
+            "ui",
+        )
+        .expect("large valid response must parse");
+        assert!(response.ok);
+        server.join().unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut scratch = [0u8; 1024];
+                let _ = stream.read(&mut scratch);
+                let chunk = vec![b'A'; 64 * 1024];
+                let chunks = (super::MAX_RPC_RESPONSE_BYTES / chunk.len()) + 2;
+                for _ in 0..chunks {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.flush();
+            }
+        });
+        let err = super::rpc_call_from(
+            port,
+            auth_sample.as_str(),
+            2,
+            "snapshot",
+            serde_json::json!({}),
+            std::time::Duration::from_secs(3),
+            "ui",
+        )
+        .expect_err("oversized unterminated response must be rejected");
+        assert!(
+            err.contains("exceeds"),
+            "oversized response must report the protocol limit"
+        );
+        server.join().unwrap();
     }
 
     #[test]

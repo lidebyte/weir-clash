@@ -10,72 +10,10 @@ use weir_contract::{CONTRACT_VERSION, RuntimePaths, redact_sensitive};
 pub const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const LOG_KEEP_FILES: usize = 3;
 
-/// Redacts credentials (via contract) plus Windows user-profile path segments.
+/// Redacts credentials, URLs, UUIDs, SIDs and local paths via the shared
+/// contract scanner.
 pub fn redact_text(input: &str) -> String {
-    let clean = redact_sensitive(input);
-    let mut with_user = redact_windows_users(&clean);
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        let trimmed = profile.trim_end_matches(['\\', '/']);
-        if trimmed.len() > 6 {
-            let forward = trimmed.replace('\\', "/");
-            with_user = with_user.replace(&forward, "C:\\Users\\[user]");
-            with_user = with_user.replace(trimmed, "C:\\Users\\[user]");
-        }
-    }
-    with_user
-}
-
-fn redact_windows_users(input: &str) -> String {
-    const PREFIXES: [&[u8]; 4] = [
-        b"c:\\users\\",
-        b"c:/users/",
-        b"c:\\\\users\\\\",
-        b"c:\\\\Users\\\\",
-    ];
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    while i < len {
-        let mut matched: Option<usize> = None;
-        for prefix in PREFIXES {
-            let plen = prefix.len();
-            if i + plen <= len
-                && bytes[i..i + plen].eq_ignore_ascii_case(prefix)
-                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            {
-                matched = Some(plen);
-                break;
-            }
-        }
-        if let Some(plen) = matched {
-            let mut j = i + plen;
-            while j < len {
-                let b = bytes[j];
-                if b == b'\\'
-                    || b == b'/'
-                    || b.is_ascii_whitespace()
-                    || matches!(b, b'"' | b'\'' | b',' | b')')
-                {
-                    break;
-                }
-                j += 1;
-            }
-            if j > i + plen {
-                out.push_str(&input[i..i + plen]);
-                out.push_str("[user]");
-                i = j;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap_or('\0');
-        if ch == '\0' {
-            break;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    redact_sensitive(input)
 }
 
 struct RollingFileWriter {
@@ -449,6 +387,61 @@ mod tests {
         assert!(!clean.contains("abc123"), "{clean}");
         assert!(!clean.contains("sub.example.com"), "{clean}");
         assert!(!clean.contains("550e8400"), "{clean}");
+    }
+
+    #[test]
+    fn redaction_uses_shared_contract_coverage_for_json_proxy_sid_and_paths() {
+        let raw = concat!(
+            r#"{"access_token":"sample-one","private_key":"sample-two","psk":"sample-three","passwd":"sample-four","note":"ok"}"#,
+            "\nvmess://sample-five@example.test:443",
+            "\nsid S-1-5-21-111-222-333-500",
+            "\nC:\\Users\\alice\\Desktop\\weir C:\\Program Files\\Weir\\bin\\weir.exe",
+            "\n\\\\fileserver\\share\\dir\\file.txt /var/lib/weir/state.json /home/alice/.config/weir",
+            "\n%USERPROFILE%\\AppData\\Local\\Weir 127.0.0.1:47811"
+        );
+        let clean = redact_text(raw);
+        for (idx, forbidden) in [
+            "sample-one",
+            "sample-two",
+            "sample-three",
+            "sample-four",
+            "sample-five",
+            "example.test",
+            "S-1-5-21-111",
+            "alice",
+            "Program Files",
+            "fileserver",
+            "/var/lib/weir",
+            "/home/alice",
+            "%USERPROFILE%",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !clean.contains(forbidden),
+                "diagnostics fixture #{idx} was not redacted"
+            );
+        }
+        for marker in [
+            "[secret-redacted]",
+            "[redacted-url]",
+            "[sid-redacted]",
+            "[user]",
+            "[LOCAL_PATH]",
+            "127.0.0.1:47811",
+        ] {
+            assert!(
+                clean.contains(marker),
+                "diagnostics redaction marker missing"
+            );
+        }
+        let json_line = r#"{"access_token":"sample-six","private_key":"sample-seven","note":"ok"}"#;
+        let parsed: Value = serde_json::from_str(&redact_text(json_line))
+            .expect("redacted diagnostics JSON must stay parseable");
+        assert_eq!(parsed["note"], "ok");
+        assert!(!redact_text(json_line).contains("sample-six"));
+        assert!(!redact_text(json_line).contains("sample-seven"));
     }
 
     #[test]

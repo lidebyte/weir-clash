@@ -194,17 +194,62 @@ pub fn detect_import(raw: &str) -> Result<ImportInput, ImportError> {
     Err(ImportError::Unsupported)
 }
 
+macro_rules! define_node_uri_schemes {
+    ($(($scheme:literal, $kind:literal)),+ $(,)?) => {
+        pub const NODE_URI_SCHEME_TYPES: &[(&str, &str)] = &[$(($scheme, $kind)),+];
+        pub const SUPPORTED_NODE_URI_SCHEMES: &[&str] = &[$($scheme),+];
+    };
+}
+
+define_node_uri_schemes![
+    ("vless", "vless"),
+    ("vmess", "vmess"),
+    ("trojan", "trojan"),
+    ("ss", "ss"),
+    ("hysteria2", "hysteria2"),
+    ("hy2", "hysteria2"),
+    ("tuic", "tuic"),
+    ("anytls", "anytls"),
+];
+
+macro_rules! define_proxy_types {
+    (uri: [$($uri:literal),* $(,)?], config_only: [$($config_only:literal),* $(,)?]) => {
+        pub const URI_IMPORT_PROTOCOL_TYPES: &[&str] = &[$($uri),*];
+        pub const CONFIG_ONLY_PROTOCOL_TYPES: &[&str] = &[$($config_only),*];
+        pub const SUPPORTED_PROXY_TYPES: &[&str] = &[$($uri,)* $($config_only),*];
+    };
+}
+
+define_proxy_types!(
+    uri: ["ss", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls"],
+    config_only: ["ssr", "hysteria", "wireguard", "socks5", "http", "snell", "mieru"]
+);
+
+pub fn node_uri_config_type(scheme: &str) -> Option<&'static str> {
+    NODE_URI_SCHEME_TYPES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(scheme))
+        .map(|(_, kind)| *kind)
+}
+
+pub fn is_supported_proxy_type(kind: &str) -> bool {
+    SUPPORTED_PROXY_TYPES
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(kind))
+}
+
 pub fn parse_node_uri(uri: &str) -> Result<Value, NodeError> {
     let trimmed = uri.trim();
     let (scheme, rest) = trimmed
         .split_once("://")
         .ok_or(NodeError::UnsupportedScheme)?;
-    match scheme.to_ascii_lowercase().as_str() {
+    let kind = node_uri_config_type(scheme).ok_or(NodeError::UnsupportedScheme)?;
+    match kind {
         "vless" => parse_vless(rest),
         "vmess" => parse_vmess(rest),
         "trojan" => parse_trojan(rest),
         "ss" => parse_ss(rest),
-        "hysteria2" | "hy2" => parse_hysteria2(rest),
+        "hysteria2" => parse_hysteria2(rest),
         "tuic" => parse_tuic(rest),
         "anytls" => parse_anytls(rest),
         _ => Err(NodeError::UnsupportedScheme),
@@ -552,16 +597,7 @@ fn parse_uri_block(text: &str) -> Option<Result<Vec<Value>, ImportError>> {
 
 fn scheme_of(uri: &str) -> Option<&'static str> {
     let (scheme, _) = uri.split_once("://")?;
-    match scheme.to_ascii_lowercase().as_str() {
-        "vless" => Some("vless"),
-        "vmess" => Some("vmess"),
-        "trojan" => Some("trojan"),
-        "ss" => Some("ss"),
-        "hysteria2" | "hy2" => Some("hysteria2"),
-        "tuic" => Some("tuic"),
-        "anytls" => Some("anytls"),
-        _ => None,
-    }
+    node_uri_config_type(scheme)
 }
 
 fn ensure_unique_names(mut nodes: Vec<Value>) -> Vec<Value> {
@@ -727,18 +763,40 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
-    if clean.is_empty() {
-        return None;
-    }
-    let mut vals: Vec<u8> = Vec::with_capacity(clean.len());
-    for byte in clean {
-        if byte == b'=' {
+pub fn decode_base64_lenient(input: &str) -> Option<Vec<u8>> {
+    decode_base64_mode(input, false, usize::MAX)
+}
+
+pub fn decode_base64_strict(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    decode_base64_mode(input, true, max_bytes)
+}
+
+fn decode_base64_mode(input: &str, strict: bool, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut symbols = 0usize;
+    let mut padding = 0usize;
+    let mut saw_padding = false;
+    let mut non_ws_chars = 0usize;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
             continue;
+        }
+        non_ws_chars += 1;
+        if byte == b'=' {
+            if !strict {
+                continue;
+            }
+            saw_padding = true;
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if strict && saw_padding {
+            return None;
         }
         let val = match byte {
             b'A'..=b'Z' => byte - b'A',
@@ -748,32 +806,45 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => 63,
             _ => return None,
         };
-        vals.push(val);
+        symbols += 1;
+        buffer = (buffer << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if out.len() >= max_bytes {
+                return None;
+            }
+            out.push(((buffer >> bits) & 0xFF) as u8);
+            if bits == 0 {
+                buffer = 0;
+            } else {
+                buffer &= (1 << bits) - 1;
+            }
+        }
     }
-    if vals.is_empty() || vals.len() % 4 == 1 {
+    if symbols == 0 || symbols % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        match chunk {
-            [a, b, c, d] => {
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-                out.push((c << 6) | d);
+    if strict {
+        if saw_padding {
+            if !non_ws_chars.is_multiple_of(4) {
+                return None;
             }
-            [a, b, c] => {
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
+            let rem = symbols % 4;
+            let valid_padding = matches!((padding, rem), (1, 3) | (2, 2));
+            if !valid_padding {
+                return None;
             }
-            [a, b] => out.push((a << 2) | (b >> 4)),
-            _ => {}
+        }
+        if bits > 0 && (buffer & ((1 << bits) - 1)) != 0 {
+            return None;
         }
     }
     Some(out)
 }
 
 fn decode_base64_text(input: &str) -> Option<String> {
-    String::from_utf8(decode_base64(input)?).ok()
+    String::from_utf8(decode_base64_lenient(input)?).ok()
 }
 
 fn alpn_value(query: &[(String, String)]) -> Option<Value> {
@@ -1416,6 +1487,103 @@ mod tests {
         assert_eq!(anytls["type"], "anytls");
         assert_eq!(anytls["password"], "any-pass");
         assert_eq!(anytls["skip-cert-verify"], true);
+    }
+
+    #[test]
+    fn protocol_scheme_fact_source_is_single_and_aligned() {
+        let expected = [
+            ("vless", "vless"),
+            ("vmess", "vmess"),
+            ("trojan", "trojan"),
+            ("ss", "ss"),
+            ("hysteria2", "hysteria2"),
+            ("hy2", "hysteria2"),
+            ("tuic", "tuic"),
+            ("anytls", "anytls"),
+        ];
+        assert_eq!(super::NODE_URI_SCHEME_TYPES, &expected);
+        assert_eq!(super::SUPPORTED_NODE_URI_SCHEMES.len(), expected.len());
+        for (idx, (scheme, kind)) in expected.into_iter().enumerate() {
+            let uri = format!("{scheme}://example.test:443");
+            assert_eq!(
+                super::scheme_of(&uri),
+                Some(kind),
+                "scheme parser sample #{idx} drifted"
+            );
+            assert_eq!(
+                super::node_uri_config_type(scheme),
+                Some(kind),
+                "scheme mapper sample #{idx} drifted"
+            );
+            assert!(
+                super::SUPPORTED_NODE_URI_SCHEMES.contains(&scheme),
+                "scheme list sample #{idx} missing"
+            );
+            assert!(
+                super::URI_IMPORT_PROTOCOL_TYPES.contains(&kind),
+                "import type sample #{idx} missing"
+            );
+            assert!(
+                super::SUPPORTED_PROXY_TYPES.contains(&kind),
+                "supported type sample #{idx} missing"
+            );
+        }
+        assert_eq!(
+            super::SUPPORTED_PROXY_TYPES.len(),
+            super::URI_IMPORT_PROTOCOL_TYPES.len() + super::CONFIG_ONLY_PROTOCOL_TYPES.len()
+        );
+        assert!(super::is_supported_proxy_type("ssr"));
+        assert!(!super::is_supported_proxy_type("ftp"));
+    }
+
+    #[test]
+    fn shared_base64_decoder_separates_strict_padding_and_tail_bits_from_lenient_uri_mode() {
+        assert_eq!(
+            super::decode_base64_lenient("dHJvamFu").unwrap(),
+            b"trojan".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_lenient("dHJv\namFu\r\n").unwrap(),
+            b"trojan".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_lenient("Pz8/").unwrap(),
+            b"???".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_lenient("Pz8_").unwrap(),
+            b"???".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_strict("dHJvamFu", 64).unwrap(),
+            b"trojan".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_strict("Pz8_", 64).unwrap(),
+            b"???".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_strict("Pz8=", 64).unwrap(),
+            b"??".to_vec()
+        );
+        assert_eq!(
+            super::decode_base64_strict("Pz8", 64).unwrap(),
+            b"??".to_vec()
+        );
+        for (idx, bad) in ["", "A", "====", "AB", "Pz8_*", "Pz8_=A", "dHJv=", "Pz8=="]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                super::decode_base64_strict(bad, 64).is_none(),
+                "strict base64 fixture #{idx} was accepted"
+            );
+        }
+        assert!(super::decode_base64_strict("Pz8/", 2).is_none());
+        assert_eq!(
+            super::decode_base64_strict("Pz8/", 3).unwrap(),
+            b"???".to_vec()
+        );
     }
 
     #[test]

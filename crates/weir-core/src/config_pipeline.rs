@@ -136,6 +136,9 @@ pub struct PipelineResult {
     /// `overrides.mixed-port` from the validated override document that was
     /// applied with this pipeline run, when one was parsed.
     pub mixed_port: Option<u16>,
+    /// Non-fatal warning from the live reload path (for example a failed mode
+    /// patch after a successful config reload); retried by the next sync.
+    pub config_warning: Option<String>,
 }
 
 /// A preflighted composition plus the validated override's effective port.
@@ -579,16 +582,22 @@ fn commit_composed_named(
     let _ = crate::tun::protect_private_file(&paths.effective_config);
 
     let mut hot_reloaded = false;
+    let mut config_warning: Option<String> = None;
     if cfg.core_running {
         let effective = paths.effective_config.to_string_lossy().to_string();
         match mihomo_api::put_configs(cfg.api_port, &cfg.secret, &effective) {
             Ok(_) => {
                 hot_reloaded = true;
-                let _ = mihomo_api::patch_configs(
+                if let Err(err) = mihomo_api::patch_configs(
                     cfg.api_port,
                     &cfg.secret,
                     &json!({ "mode": cfg.mode }),
-                );
+                ) {
+                    let detail = sanitize_hot_reload_detail(&err, &cfg.secret);
+                    let warning = format!("hot reload mode sync failed: {detail}");
+                    log_config_warning(paths, &warning);
+                    config_warning = Some(warning);
+                }
             }
             Err(err) => {
                 // Restore the previous healthy effective file byte-for-byte;
@@ -638,6 +647,7 @@ fn commit_composed_named(
         duration_ms: 0,
         hot_reloaded,
         mixed_port: None,
+        config_warning,
     }
 }
 
@@ -1285,6 +1295,7 @@ fn failed(issue: ConfigIssueSnapshot) -> PipelineResult {
         duration_ms: 0,
         hot_reloaded: false,
         mixed_port: None,
+        config_warning: None,
     }
 }
 
@@ -2981,6 +2992,46 @@ mod tests {
         }
     }
 
+    fn read_test_request_method_path_body(
+        stream: &mut TcpStream,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).ok()? == 0 {
+            return None;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+        let mut header_bytes = request_line.len();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).ok()?;
+            header_bytes += read;
+            if header_bytes > MAX_REQUEST_HEADER_BYTES {
+                return None;
+            }
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<usize>().ok()?;
+                if content_length > MAX_REQUEST_BODY_BYTES {
+                    return None;
+                }
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).ok()?;
+        }
+        Some((method, path, body))
+    }
+
     fn spawn_fake_api(status_line: &'static str, body: String) -> (u16, JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake core API");
         listener
@@ -3006,6 +3057,137 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn hot_reload_mode_patch_failure_is_logged_redacted_and_retried_by_next_sync() {
+        use std::sync::{Arc, Mutex};
+
+        let root = unique_test_dir("hotreload-mode-patch");
+        let paths = RuntimePaths::new(&root);
+        paths.ensure_dirs().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mode patch API");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking mode patch API");
+        let port = listener.local_addr().expect("mode patch API addr").port();
+        let cfg = fake_cfg(port);
+        let sensitive_marker = cfg.secret.clone();
+        let server_marker = sensitive_marker.clone();
+        let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded_server = Arc::clone(&recorded);
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut requests = 0usize;
+            let mut patches = 0usize;
+            while requests < 4 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let Some((method, path, body)) =
+                            read_test_request_method_path_body(&mut stream)
+                        else {
+                            continue;
+                        };
+                        requests += 1;
+                        if method.eq_ignore_ascii_case("PUT") && path.starts_with("/configs") {
+                            let _ = write_test_response(&mut stream, "204 No Content", None, "");
+                        } else if method.eq_ignore_ascii_case("PATCH")
+                            && path.starts_with("/configs")
+                        {
+                            if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                                recorded_server.lock().unwrap().push(value);
+                            }
+                            patches += 1;
+                            if patches == 1 {
+                                let body = json!({
+                                    "message": format!(
+                                        "mode patch failed for {server_marker} https://sub.example.test/p?key=leak123 C:\\Users\\alice\\Desktop\\weir\\ai.log"
+                                    )
+                                })
+                                .to_string();
+                                let _ = write_test_response(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    Some("application/json"),
+                                    &body,
+                                );
+                            } else {
+                                let _ =
+                                    write_test_response(&mut stream, "204 No Content", None, "");
+                            }
+                        } else {
+                            let _ = write_test_response(&mut stream, "404 Not Found", None, "");
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(LISTENER_POLL_INTERVAL);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let first = commit_composed_named(
+            &paths,
+            r#"{"mixed-port":53670,"mode":"rule"}"#,
+            &cfg,
+            "override.json",
+        );
+        assert!(first.issue.is_none(), "{:?}", first.issue);
+        assert!(first.hot_reloaded);
+        let warning = first
+            .config_warning
+            .expect("mode patch failure must surface a config warning");
+        let log = fs::read_to_string(&paths.supervisor_log).expect("supervisor log written");
+        for (idx, forbidden) in [
+            sensitive_marker.as_str(),
+            "sub.example.test",
+            "leak123",
+            "alice",
+            "C:\\Users",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !warning.contains(forbidden),
+                "warning fixture #{idx} was not redacted"
+            );
+            assert!(
+                !log.contains(forbidden),
+                "log fixture #{idx} was not redacted"
+            );
+        }
+        assert!(
+            warning.contains("mode sync failed") || warning.contains("PATCH /configs"),
+            "warning must identify the mode sync failure"
+        );
+        assert!(
+            log.contains("mode sync failed") || log.contains("PATCH /configs"),
+            "supervisor log must record the mode sync failure"
+        );
+
+        let second = commit_composed_named(
+            &paths,
+            r#"{"mixed-port":53670,"mode":"rule"}"#,
+            &cfg,
+            "override.json",
+        );
+        assert!(second.issue.is_none(), "{:?}", second.issue);
+        assert!(second.hot_reloaded);
+        assert!(
+            second.config_warning.is_none(),
+            "the next config sync must retry and clear the mode warning"
+        );
+        server.join().expect("mode patch API thread");
+        let bodies = recorded.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0], json!({"mode": "rule"}));
+        assert_eq!(bodies[1], json!({"mode": "rule"}));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

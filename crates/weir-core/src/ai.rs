@@ -927,10 +927,9 @@ pub fn route(
     } else {
         let target = if let Some(group_name) = group {
             let clean = clean_target(&group_name)?;
-            let known = snapshot.data.groups.iter().any(|g| g.name == clean)
-                || snapshot.data.groups.iter().any(|g| g.name == clean)
+            let existing = snapshot.data.groups.iter().any(|g| g.name == clean)
                 || snapshot.data.proxies.iter().any(|p| p.name == clean);
-            if !known {
+            if !existing {
                 return Err(AgentError::new(
                     "NODE_NOT_FOUND",
                     format!(
@@ -1023,6 +1022,9 @@ pub fn route(
             "Calling L1 config_patch (protected-field lock + mihomo -t preflight)…"
         ),
     );
+    let rollback_partial = json!({
+        "rules": override_value.get("rules").cloned().unwrap_or(Value::Null)
+    });
     let patch = patch_rules(home, source, partial, dry_run, if_revision)?;
     let changed = patch
         .get("changed")
@@ -1038,50 +1040,94 @@ pub fn route(
     let revision = patch.get("revision").cloned().unwrap_or(json!(0));
 
     if !dry_run {
-        if reset {
-            let _ = fs::remove_file(&state_path);
-        } else {
-            if let Some(dir) = state_path.parent() {
-                let _ = fs::create_dir_all(dir);
+        let state_result: Result<(), String> = if reset {
+            match fs::remove_file(&state_path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(format!("cannot remove route-state: {err}")),
             }
-            let final_rules: Vec<String> = candidate_rules_for_output
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let state = RouteState {
-                schema: 1,
-                target: target.clone(),
-                managed_rules: managed_rules.clone(),
-                previous_rules: previous_rules.clone(),
-                applied_rules: final_rules,
-                applied_at: probe::now_string(),
-            };
-            match serde_json::to_string_pretty(&state) {
-                Ok(text) => {
-                    if let Err(err) =
-                        weir_contract::write_bytes_atomic(&state_path, text.as_bytes())
-                    {
-                        probe::append_log_line(
-                            home,
-                            "ai.log",
-                            &format!("ai.state_write_failed err={err}"),
-                        );
-                    }
+        } else {
+            (|| -> Result<(), String> {
+                if let Some(dir) = state_path.parent() {
+                    fs::create_dir_all(dir)
+                        .map_err(|err| format!("cannot create route-state directory: {err}"))?;
                 }
-                Err(err) => {
+                let final_rules: Vec<String> = candidate_rules_for_output
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let state = RouteState {
+                    schema: 1,
+                    target: target.clone(),
+                    managed_rules: managed_rules.clone(),
+                    previous_rules: previous_rules.clone(),
+                    applied_rules: final_rules,
+                    applied_at: probe::now_string(),
+                };
+                let text = serde_json::to_string_pretty(&state)
+                    .map_err(|err| format!("cannot encode route-state: {err}"))?;
+                weir_contract::write_bytes_atomic(&state_path, text.as_bytes())
+                    .map_err(|err| format!("cannot write route-state: {err}"))
+            })()
+        };
+        if let Err(state_err) = state_result {
+            probe::append_log_line(
+                home,
+                "ai.log",
+                &format!(
+                    "ai.state_write_failed err={}",
+                    sanitize_external(&state_err, 120)
+                ),
+            );
+            let should_rollback = changed && applied;
+            let rollback = if should_rollback {
+                patch_rules(home, source, rollback_partial, false, revision.as_u64())
+            } else {
+                Ok(Value::Null)
+            };
+            return match rollback {
+                Ok(_) => Err(AgentError::with_details(
+                    "AI_ROUTE_STATE_SYNC_FAILED",
+                    weir_text!(
+                        "AI 路由规则已回滚：route-state 写入失败",
+                        "AI routing rules were rolled back after route-state persistence failed"
+                    )
+                    .to_string(),
+                    json!({
+                        "rolled_back": should_rollback,
+                        "reason": sanitize_external(&state_err, 180),
+                    }),
+                )),
+                Err(rollback_err) => {
                     probe::append_log_line(
                         home,
                         "ai.log",
-                        &format!("ai.state_encode_failed err={err}"),
+                        &format!(
+                            "ai.state_rollback_failed err={}",
+                            sanitize_external(&rollback_err.message, 120)
+                        ),
                     );
+                    Err(AgentError::with_details(
+                        "AI_ROUTE_ROLLBACK_FAILED",
+                        weir_text!(
+                            "AI 路由状态与规则回滚均失败",
+                            "AI route state persistence and rule rollback both failed"
+                        )
+                        .to_string(),
+                        json!({
+                            "rolled_back": false,
+                            "state_error": sanitize_external(&state_err, 180),
+                            "rollback_error": sanitize_external(&rollback_err.message, 180),
+                        }),
+                    ))
                 }
-            }
+            };
         }
     }
     let status = if valid { "PASS" } else { "FAIL" };
@@ -1223,6 +1269,187 @@ mod tests {
         assert!(clean_target("a,DIRECT").is_err());
         assert!(clean_target("").is_err());
         assert!(clean_target("bad\nname").is_err());
+    }
+
+    #[test]
+    fn route_rolls_back_rule_patch_when_state_persist_fails() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use weir_contract::{
+            CONTRACT_VERSION, ControlInfo, DataPlaneSnapshot, ProxyGroupSnapshot,
+            ProxyNodeSnapshot, RpcRequest, RpcResponse, SupervisorSnapshot,
+        };
+
+        let home = std::env::temp_dir().join(format!(
+            "weir-ai-route-state-fail-{}-{}",
+            std::process::id(),
+            probe::random_hex(4)
+        ));
+        let _ = fs::remove_dir_all(&home);
+        let paths = RuntimePaths::new(&home);
+        paths.ensure_dirs().expect("runtime dirs");
+        fs::write(home.join("settings.json"), r#"{"agent_control":"full"}"#).expect("settings");
+        let original_override = json!({"rules": ["MATCH,DIRECT"]});
+        fs::write(
+            &paths.override_json,
+            serde_json::to_vec_pretty(&original_override).unwrap(),
+        )
+        .expect("override");
+        let state_path = route_state_path(&home);
+        fs::create_dir_all(&state_path).expect("directory placeholder at state path");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake control");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let port = listener.local_addr().expect("fake control addr").port();
+        let control_auth = format!("sample-control-{}", std::process::id());
+        let control = ControlInfo {
+            contract: CONTRACT_VERSION,
+            port,
+            token: control_auth,
+            pid: 0,
+            exe_path: String::new(),
+        };
+        fs::write(
+            &paths.control_file,
+            serde_json::to_vec(&control).expect("serialize control"),
+        )
+        .expect("write control");
+
+        let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded_server = Arc::clone(&recorded);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let override_path = paths.override_json.clone();
+        let server = std::thread::spawn(move || {
+            let snapshot = SupervisorSnapshot {
+                contract: CONTRACT_VERSION,
+                core_running: true,
+                healthy: true,
+                mode: "rule".to_string(),
+                data: DataPlaneSnapshot {
+                    groups: vec![ProxyGroupSnapshot {
+                        name: "PROXY".to_string(),
+                        kind: "select".to_string(),
+                        now: "node-a".to_string(),
+                        nodes: Vec::new(),
+                    }],
+                    proxies: vec![ProxyNodeSnapshot {
+                        name: "node-a".to_string(),
+                        active: true,
+                        ..ProxyNodeSnapshot::default()
+                    }],
+                    ..DataPlaneSnapshot::default()
+                },
+                ..SupervisorSnapshot::default()
+            };
+            let snapshot_value = serde_json::to_value(&snapshot).expect("snapshot json");
+            while !stop_server.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut request_line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                        if reader.read_line(&mut request_line).is_err()
+                            || request_line.trim().is_empty()
+                        {
+                            continue;
+                        }
+                        let Ok(request) = serde_json::from_str::<RpcRequest>(&request_line) else {
+                            continue;
+                        };
+                        let response = match request.op.as_str() {
+                            "snapshot" => RpcResponse::ok(request.id, snapshot_value.clone()),
+                            "config_patch" => {
+                                let partial = request
+                                    .params
+                                    .get("partial")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                recorded_server.lock().unwrap().push(partial.clone());
+                                let mut doc: Value = fs::read_to_string(&override_path)
+                                    .ok()
+                                    .and_then(|text| serde_json::from_str(&text).ok())
+                                    .unwrap_or_else(|| json!({}));
+                                if let (Some(object), Some(patch)) =
+                                    (doc.as_object_mut(), partial.as_object())
+                                    && let Some(rules) = patch.get("rules")
+                                {
+                                    if rules.is_null() {
+                                        object.remove("rules");
+                                    } else {
+                                        object.insert("rules".to_string(), rules.clone());
+                                    }
+                                }
+                                let text = format!(
+                                    "{}\n",
+                                    serde_json::to_string_pretty(&doc)
+                                        .expect("serialize patched override")
+                                );
+                                fs::write(&override_path, text).expect("write patched override");
+                                RpcResponse::ok(
+                                    request.id,
+                                    json!({
+                                        "dry_run": false,
+                                        "valid": true,
+                                        "changed": true,
+                                        "applied": true,
+                                        "preflight": {"valid": true, "duration_ms": 1, "issue": null},
+                                        "diff": {"added": [], "removed": [], "changed": ["rules"]},
+                                        "revision": 2
+                                    }),
+                                )
+                            }
+                            _ => RpcResponse::err(request.id, "UNSUPPORTED", "unsupported test op"),
+                        };
+                        let line = serde_json::to_string(&response).expect("response json");
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.write_all(b"\n");
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let err = route(
+            &home,
+            Source::Cli,
+            &json!({"node": "node-a", "apply": true}),
+            false,
+        )
+        .expect_err("route-state write failure must fail the route command");
+        stop.store(true, Ordering::Relaxed);
+        server.join().expect("fake control thread");
+
+        assert_eq!(err.code, "AI_ROUTE_STATE_SYNC_FAILED");
+        assert!(
+            err.message.contains("route-state"),
+            "error must identify the route-state persistence failure"
+        );
+        let bodies = recorded.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            2,
+            "failed state persistence must trigger an immediate rollback patch"
+        );
+        assert_eq!(bodies[1], json!({"rules": ["MATCH,DIRECT"]}));
+        let final_override: Value = serde_json::from_str(
+            &fs::read_to_string(&paths.override_json).expect("read override after rollback"),
+        )
+        .expect("override json after rollback");
+        assert_eq!(final_override, original_override);
+        assert!(state_path.is_dir(), "directory placeholder must remain");
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

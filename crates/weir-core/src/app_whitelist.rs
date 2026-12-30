@@ -78,7 +78,7 @@ pub fn normalize_entry(kind: &str, raw_value: &str) -> Result<AppWhitelistEntry,
     if raw.is_empty() {
         return Err("empty application entry".to_string());
     }
-    if invalid_chars(raw) || raw.len() > 260 {
+    if invalid_chars(raw) || raw.encode_utf16().count() > 260 {
         return Err("application entry contains invalid characters".to_string());
     }
     match kind.trim().to_ascii_lowercase().as_str() {
@@ -323,6 +323,30 @@ mod tests {
         assert!(normalize_entry("path", r"..\relative\dir").is_err());
         assert!(normalize_entry("path", r"C:\Apps\..\Windows").is_err());
         assert!(normalize_entry("other", "x.exe").is_err());
+    }
+
+    #[test]
+    fn path_length_limit_counts_utf16_code_units() {
+        let multibyte_ok = format!("C:\\{}", "汉".repeat(100));
+        assert!(
+            multibyte_ok.len() > 260,
+            "fixture must exceed 260 UTF-8 bytes"
+        );
+        let normalized =
+            normalize_entry("path", &multibyte_ok).expect("multibyte path fits MAX_PATH units");
+        assert!(normalized.value.starts_with("C:\\"));
+        assert!(normalized.value.contains('汉'));
+
+        let exact_limit = format!("C:\\{}", "a".repeat(257));
+        assert_eq!(exact_limit.encode_utf16().count(), 260);
+        assert!(normalize_entry("path", &exact_limit).is_ok());
+
+        let over_limit = format!("C:\\{}", "a".repeat(258));
+        assert_eq!(over_limit.encode_utf16().count(), 261);
+        assert!(
+            normalize_entry("path", &over_limit).is_err(),
+            "paths above 260 UTF-16 code units must still be rejected"
+        );
     }
 
     #[test]

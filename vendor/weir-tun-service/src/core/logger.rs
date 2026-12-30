@@ -300,10 +300,404 @@ impl CoreLogWorker {
     }
 }
 
+const CORE_URI_SCHEMES: &[&str] = &[
+    "https://",
+    "http://",
+    "hysteria2://",
+    "anytls://",
+    "socks5://",
+    "vmess://",
+    "vless://",
+    "trojan://",
+    "ssr://",
+    "tuic://",
+    "hy2://",
+    "ss://",
+];
+
+const CORE_SENSITIVE_KEYS: &[&str] = &[
+    "subscription-url",
+    "subscription_url",
+    "subscription",
+    "authorization",
+    "proxy-auth",
+    "proxy_auth",
+    "publickey",
+    "public-key",
+    "public_key",
+    "privatekey",
+    "private-key",
+    "private_key",
+    "password",
+    "passwd",
+    "psk",
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_token",
+    "access-token",
+    "refresh_token",
+    "refresh-token",
+    "auth_token",
+    "secret",
+    "token",
+    "uuid",
+];
+
+fn core_is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn core_is_url_end(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'<' | b'>' | b'`'
+        )
+}
+
+fn core_is_hard_path_end(byte: u8) -> bool {
+    byte.is_ascii_control()
+        || matches!(
+            byte,
+            b'"' | b'\''
+                | b'<'
+                | b'>'
+                | b'|'
+                | b'*'
+                | b'?'
+                | b'('
+                | b')'
+                | b';'
+                | b','
+                | b'}'
+                | b']'
+                | b'{'
+                | b'['
+        )
+}
+
+fn redact_core_urls(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        let boundary_ok = i == 0 || !core_is_word_byte(bytes[i - 1]);
+        let matched = CORE_URI_SCHEMES.iter().find_map(|scheme| {
+            let scheme_len = scheme.len();
+            (boundary_ok
+                && i + scheme_len <= len
+                && lower_bytes
+                    .get(i..i + scheme_len)
+                    .is_some_and(|tail| tail == scheme.as_bytes()))
+            .then_some(scheme_len)
+        });
+        if let Some(scheme_len) = matched {
+            out.push_str("[redacted-url]");
+            let mut j = i + scheme_len;
+            while j < len && !core_is_url_end(bytes[j]) {
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_core_windows_users(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        let boundary_ok = i == 0 || !core_is_word_byte(bytes[i - 1]);
+        if boundary_ok
+            && i + 3 <= len
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+        {
+            let mut j = i + 2;
+            while j < len && matches!(bytes[j], b'\\' | b'/') {
+                j += 1;
+            }
+            if j + 5 <= len && bytes[j..j + 5].eq_ignore_ascii_case(b"users") {
+                let after_users = j + 5;
+                let mut sep = after_users;
+                while sep < len && matches!(bytes[sep], b'\\' | b'/') {
+                    sep += 1;
+                }
+                if sep > after_users && sep < len {
+                    let username_start = sep;
+                    let mut username_end = username_start;
+                    while username_end < len
+                        && !matches!(bytes[username_end], b'\\' | b'/')
+                        && !core_is_hard_path_end(bytes[username_end])
+                    {
+                        username_end += 1;
+                    }
+                    if username_end > username_start {
+                        out.push_str(&input[i..username_start]);
+                        out.push_str("[user]");
+                        i = username_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn core_sid_end(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if start + 4 > len
+        || !bytes[start].eq_ignore_ascii_case(&b'S')
+        || bytes[start + 1] != b'-'
+        || bytes[start + 2] != b'1'
+        || bytes[start + 3] != b'-'
+    {
+        return None;
+    }
+    let mut j = start + 4;
+    let digit_start = j;
+    while j < len && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == digit_start {
+        return None;
+    }
+    let mut groups = 0usize;
+    while j < len && bytes[j] == b'-' {
+        let next = j + 1;
+        let mut k = next;
+        while k < len && bytes[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k == next {
+            break;
+        }
+        groups += 1;
+        j = k;
+    }
+    if groups == 0 || (j < len && core_is_word_byte(bytes[j])) {
+        return None;
+    }
+    Some(j)
+}
+
+fn core_is_uuid(text: &str) -> bool {
+    if text.len() != 36 {
+        return false;
+    }
+    for (index, byte) in text.bytes().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn core_sensitive_value_span(input: &str) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return None;
+    }
+    let (key_quote, key_start) = match bytes[0] {
+        b'"' | b'\'' => (Some(bytes[0]), 1usize),
+        _ => (None, 0usize),
+    };
+    let mut key_end = key_start;
+    while key_end < len
+        && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
+    {
+        key_end += 1;
+    }
+    if key_end == key_start {
+        return None;
+    }
+    let key = &input[key_start..key_end];
+    if !CORE_SENSITIVE_KEYS
+        .iter()
+        .any(|wanted| key.eq_ignore_ascii_case(wanted))
+    {
+        return None;
+    }
+    let mut j = key_end;
+    if let Some(quote) = key_quote {
+        if j >= len || bytes[j] != quote {
+            return None;
+        }
+        j += 1;
+    }
+    while j < len && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= len || !matches!(bytes[j], b':' | b'=') {
+        return None;
+    }
+    j += 1;
+    while j < len && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let quote = if j < len && matches!(bytes[j], b'"' | b'\'') {
+        let quote = bytes[j];
+        j += 1;
+        Some(quote)
+    } else {
+        None
+    };
+    let value_start = j;
+    while j < len {
+        if let Some(quote) = quote {
+            if bytes[j] == quote {
+                break;
+            }
+        } else if bytes[j].is_ascii_whitespace()
+            || matches!(bytes[j], b',' | b';' | b'"' | b'\'' | b'}' | b']' | b')')
+        {
+            break;
+        }
+        j += 1;
+    }
+    if j > value_start {
+        if quote.is_none() && input[value_start..j].eq_ignore_ascii_case("bearer") {
+            let mut k = j;
+            while k < len && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            while k < len {
+                let byte = bytes[k];
+                if byte.is_ascii_whitespace() || matches!(byte, b',' | b';' | b'"' | b'\'') {
+                    break;
+                }
+                k += 1;
+            }
+            if k > j {
+                return Some((value_start, k));
+            }
+        }
+        return Some((value_start, j));
+    }
+    None
+}
+
+fn redact_core_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    while i < len {
+        let boundary_ok = i == 0 || !core_is_word_byte(bytes[i - 1]);
+        if i + 36 <= len
+            && let Some(candidate) = input.get(i..i + 36)
+        {
+            let end_ok = i + 36 == len || !core_is_word_byte(bytes[i + 36]);
+            if boundary_ok && end_ok && core_is_uuid(candidate) {
+                out.push_str("[uuid-redacted]");
+                i += 36;
+                continue;
+            }
+        }
+        if boundary_ok && let Some(end) = core_sid_end(input, i) {
+            out.push_str("[sid-redacted]");
+            i = end;
+            continue;
+        }
+        if boundary_ok
+            && i + 7 <= len
+            && input
+                .get(i..i + 7)
+                .is_some_and(|chunk| chunk.eq_ignore_ascii_case("bearer "))
+        {
+            out.push_str("Bearer [secret-redacted]");
+            let mut j = i + 7;
+            while j < len {
+                let byte = bytes[j];
+                if byte.is_ascii_whitespace()
+                    || matches!(byte, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+                {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if boundary_ok
+            && let Some((value_start, value_end)) = core_sensitive_value_span(&input[i..])
+        {
+            let candidate = &input[i + value_start..i + value_end];
+            let already_redacted = candidate.starts_with("[secret-redacted")
+                || candidate.starts_with("[redacted-url")
+                || candidate.starts_with("[uuid-redacted");
+            if !already_redacted {
+                out.push_str(&input[i..i + value_start]);
+                out.push_str("[secret-redacted]");
+                i += value_end;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_hexdigit() {
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            let end_ok = j == len || !core_is_word_byte(bytes[j]);
+            if boundary_ok && end_ok && j - i >= 32 {
+                out.push_str("[secret-redacted]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        if ch == '\0' {
+            break;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_core_line(input: &str) -> String {
+    let urls = redact_core_urls(input);
+    let paths = redact_core_windows_users(&urls);
+    redact_core_tokens(&paths)
+}
+
 pub fn write_core_line(epoch: &Arc<()>, level: Level, line: String) {
-    LOG_RING.append_log(epoch, line.clone());
+    let mut redacted = redact_core_line(&line);
+    let mut end = redacted.len().min(MAX_CORE_LINE_BYTES);
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    redacted.truncate(end);
+    LOG_RING.append_log(epoch, redacted.clone());
     if let Some(worker) = CORE_LOG_WORKER.get() {
-        worker.enqueue(epoch, level, line);
+        worker.enqueue(epoch, level, redacted);
     }
 }
 
@@ -370,6 +764,71 @@ mod tests {
         drop(receiver);
         worker.enqueue(&epoch, Level::Info, "failed writer".into());
         assert_eq!(worker.dropped.load(Ordering::Relaxed), 101);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn write_core_line_redacts_sensitive_samples_before_ring_and_disk() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!("service-log-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        LOG_RING.clear_logs();
+        configure_writer(&WriterConfig {
+            directory: root.join("out").to_string_lossy().into_owned(),
+            max_log_size: 1024 * 1024,
+            max_log_files: 1,
+        })?;
+        let epoch = LOG_RING.reader_epoch();
+        let sample = concat!(
+            "fetch https://sub.example.test/api?key=sample-one ",
+            r#"{"access_token":"sample-two","private_key":"sample-three","psk":"sample-four"} "#,
+            "sid S-1-5-21-111-222-333-500 ",
+            "path C:\\Users\\alice\\AppData\\Weir ",
+            "vmess://sample-five@example.test:443"
+        );
+        write_core_line(&epoch, Level::Info, sample.to_string());
+        flush_writer();
+        let logs = LOG_RING.get_logs();
+        let disk = std::fs::read_to_string(root.join("out/service_latest.log"))?;
+        for (idx, forbidden) in [
+            "sample-one",
+            "sample-two",
+            "sample-three",
+            "sample-four",
+            "sample-five",
+            "sub.example.test",
+            "S-1-5-21-111",
+            "alice",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !disk.contains(forbidden),
+                "disk fixture #{idx} was not redacted"
+            );
+            assert!(
+                !logs.iter().any(|line| line.contains(forbidden)),
+                "ring fixture #{idx} was not redacted"
+            );
+        }
+        for marker in [
+            "[redacted-url]",
+            "[secret-redacted]",
+            "[sid-redacted]",
+            "[user]",
+        ] {
+            assert!(disk.contains(marker), "core log redaction marker missing");
+        }
+        configure_writer(&WriterConfig {
+            directory: crate::core::paths::service_paths()?
+                .logs_dir()
+                .to_string_lossy()
+                .into_owned(),
+            max_log_size: 1024 * 1024,
+            max_log_files: 1,
+        })?;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]
