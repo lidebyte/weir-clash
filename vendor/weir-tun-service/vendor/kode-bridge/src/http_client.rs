@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, trace};
 
+const MAX_RESPONSE_BODY_BYTES: usize = 10 * 1024 * 1024;
+
 /// Enhanced HTTP response with rich functionality
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -259,24 +261,30 @@ where
 
     // Build HeaderMap
     let mut header_map = HeaderMap::new();
+    let mut content_length: Option<usize> = None;
     for (name, value) in parsed_headers {
+        if name.eq_ignore_ascii_case(header::CONTENT_LENGTH.as_str()) {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(KodeBridgeError::protocol("Invalid Content-Length in response"));
+            }
+            let length = trimmed
+                .parse::<usize>()
+                .map_err(|_| KodeBridgeError::protocol("Invalid Content-Length in response"))?;
+            if let Some(previous) = content_length {
+                if previous != length {
+                    return Err(KodeBridgeError::protocol(
+                        "Conflicting duplicate Content-Length in response",
+                    ));
+                }
+            } else {
+                content_length = Some(length);
+            }
+        }
         let header_name = HeaderName::from_str(&name).map_err(|e| KodeBridgeError::Http(e.into()))?;
         let header_value = HeaderValue::from_str(&value).map_err(|e| KodeBridgeError::Http(e.into()))?;
         header_map.insert(header_name, header_value);
     }
-
-    // Invalid lengths must not fall back to idle-based reads.
-    let content_length = header_map
-        .get(header::CONTENT_LENGTH)
-        .map(|value| {
-            value
-                .to_str()
-                .ok()
-                .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
-                .and_then(|value| value.parse::<usize>().ok())
-                .ok_or_else(|| KodeBridgeError::protocol("Invalid Content-Length in response"))
-        })
-        .transpose()?;
 
     let is_chunked = header_map
         .get(header::TRANSFER_ENCODING)
@@ -291,7 +299,7 @@ where
         if len == 0 {
             // Empty response, return directly - optimize for PUT responses
             Bytes::new()
-        } else if len > 10 * 1024 * 1024 {
+        } else if len > MAX_RESPONSE_BODY_BYTES {
             // Use streaming for very large responses (>10MB)
             return Err(KodeBridgeError::protocol("Response body too large for memory"));
         } else {
@@ -356,9 +364,15 @@ where
         }
 
         // Read chunk data
+        let total_len = body_buffer
+            .len()
+            .checked_add(chunk_size)
+            .filter(|len| *len <= MAX_RESPONSE_BODY_BYTES)
+            .ok_or_else(|| KodeBridgeError::protocol("Response body too large for memory"))?;
         let mut chunk = vec![0u8; chunk_size];
         reader.read_exact(&mut chunk).await?;
         body_buffer.extend_from_slice(&chunk);
+        debug_assert_eq!(body_buffer.len(), total_len);
 
         // Chunk data ends with CRLF; tolerate a bare LF.
         let mut terminator = [0u8; 1];
@@ -416,8 +430,8 @@ where
             }
         }
 
-        if body_buffer.len() > 20 * 1024 * 1024 {
-            return Err(KodeBridgeError::protocol("Response body too large"));
+        if body_buffer.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(KodeBridgeError::protocol("Response body too large for memory"));
         }
     }
 
@@ -451,6 +465,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chunked_body_rejects_chunks_above_the_aggregate_limit_before_allocating() {
+        let (mut writer, reader) = tokio::io::duplex(128);
+        writer
+            .write_all(b"B00000\r\n")
+            .await
+            .unwrap();
+        drop(writer);
+        let mut reader = BufReader::new(reader);
+        let error = read_chunked_body(&mut reader)
+            .await
+            .expect_err("oversized chunk must be rejected");
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("large")
+                || error.to_string().to_ascii_lowercase().contains("limit"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_eof_body_enforces_the_same_aggregate_limit() {
+        let oversized_len = 10 * 1024 * 1024 + 1;
+        let mut reader = BufReader::new(tokio::io::repeat(b'a').take(oversized_len as u64));
+        let error = read_until_end_adaptive(&mut reader)
+            .await
+            .expect_err("oversized EOF body must be rejected");
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("large")
+                || error.to_string().to_ascii_lowercase().contains("limit"),
+            "unexpected error: {error}"
+        );
+    }
 
     #[tokio::test]
     async fn closed_response_stream_is_distinct_from_a_malformed_status() {

@@ -459,6 +459,7 @@ fn stage_service_binary(
 
 /// Allowlist for auto-staging; excludes other executables shipped beside the installer.
 const BUNDLED_CORE_NAMES: [&str; 2] = ["weir-mihomo", "weir-mihomo-alpha"];
+const MAX_CORE_NAME_BYTES: usize = 64;
 
 fn core_file_name(stem: &str) -> String {
     if cfg!(windows) {
@@ -468,19 +469,36 @@ fn core_file_name(stem: &str) -> String {
     }
 }
 
-fn canonical_core_name(source_name: &std::ffi::OsStr) -> std::ffi::OsString {
-    let name = source_name.to_string_lossy();
-    for (alias, canonical) in [
-        ("mihomo.exe", "weir-mihomo"),
-        ("mihomo", "weir-mihomo"),
-        ("mihomo-alpha.exe", "weir-mihomo-alpha"),
-        ("mihomo-alpha", "weir-mihomo-alpha"),
-    ] {
-        if name.eq_ignore_ascii_case(alias) {
-            return std::ffi::OsString::from(core_file_name(canonical));
+fn canonical_core_stem(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "mihomo" | "mihomo.exe" | "weir-mihomo" | "weir-mihomo.exe" => Some("weir-mihomo"),
+        "mihomo-alpha" | "mihomo-alpha.exe" | "weir-mihomo-alpha" | "weir-mihomo-alpha.exe" => {
+            Some("weir-mihomo-alpha")
         }
+        _ => None,
     }
-    source_name.to_os_string()
+}
+
+fn validate_core_name(name: &std::ffi::OsStr) -> Result<(), Error> {
+    let text = name.to_str().context("core name is not valid UTF-8")?;
+    if text.is_empty() || text.len() > MAX_CORE_NAME_BYTES {
+        bail!("core name is empty or longer than {MAX_CORE_NAME_BYTES} bytes: {name:?}");
+    }
+    if canonical_core_stem(text).is_none() {
+        bail!(
+            "unsupported core name {name:?}; expected mihomo/weir-mihomo or mihomo-alpha/weir-mihomo-alpha"
+        );
+    }
+    Ok(())
+}
+
+fn canonical_core_name(source_name: &std::ffi::OsStr) -> Result<std::ffi::OsString, Error> {
+    validate_core_name(source_name)?;
+    let text = source_name
+        .to_str()
+        .context("core name is not valid UTF-8")?;
+    let canonical = canonical_core_stem(text).context("unsupported core name")?;
+    Ok(std::ffi::OsString::from(core_file_name(canonical)))
 }
 
 fn validate_core_candidate(
@@ -509,6 +527,7 @@ fn validate_core_candidate(
             "core name {name:?} collides with an installer bookkeeping suffix and could never be run"
         );
     }
+    validate_core_name(name)?;
     let source_hash = sha256(source)?;
     if let Some(expected) = expected_sha256
         && &source_hash != expected
@@ -629,7 +648,7 @@ fn parse_install_arguments(
             let name = source
                 .file_name()
                 .context("--install-core path has no file name")?;
-            let name = canonical_core_name(name);
+            let name = canonical_core_name(name)?;
             requested.push(CoreInstallRequest {
                 source,
                 name,
@@ -1964,7 +1983,7 @@ mod core_install_argument_tests {
         assert!(debug.install_service && debug.debug);
         assert!(
             !parse_install_arguments(
-                ["--install-core", "/dl/core"]
+                ["--install-core", "/dl/weir-mihomo"]
                     .into_iter()
                     .map(OsString::from)
             )?
@@ -1981,6 +2000,25 @@ mod core_install_argument_tests {
     }
 
     #[test]
+    fn unknown_and_overlong_core_names_are_rejected() -> anyhow::Result<()> {
+        assert!(
+            parse(&["--install-core", "/dl/unexpected-core"]).is_err(),
+            "unknown core file names must not pass through"
+        );
+        let overlong = format!("/dl/{}.exe", "a".repeat(128));
+        assert!(
+            parse(&["--install-core", &overlong]).is_err(),
+            "overlong core file names must be rejected"
+        );
+        let alpha = parse(&["--install-core", "/dl/mihomo-alpha.exe"])?;
+        assert_eq!(
+            alpha[0].name,
+            std::ffi::OsString::from(super::core_file_name("weir-mihomo-alpha"))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn each_digest_attests_the_core_it_follows() -> anyhow::Result<()> {
         let digest = "ab".repeat(32);
         let requests = parse(&[
@@ -1989,7 +2027,7 @@ mod core_install_argument_tests {
             "--sha256",
             &digest,
             "--install-core",
-            "/dl/other",
+            "/dl/weir-mihomo-alpha",
         ])?;
 
         assert_eq!(requests.len(), 2);

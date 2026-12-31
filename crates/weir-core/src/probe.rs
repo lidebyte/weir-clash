@@ -6,6 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::Path;
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -2025,17 +2026,53 @@ pub fn dns_udp_probe(server: &str, qname: &str, timeout_ms: u64) -> DnsUdpProbe 
 // Default browser helper (never a WebView)
 // ---------------------------------------------------------------------------
 
-pub fn open_default_browser(url: &str) -> Result<(), String> {
+fn validate_browser_url(url: &str) -> Result<(), String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("only http(s) URLs can be opened".to_string());
     }
+    if url.chars().any(char::is_control) {
+        return Err("URL must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+pub fn open_default_browser(url: &str) -> Result<(), String> {
+    validate_browser_url(url)?;
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", url]);
-        cmd.creation_flags(0x0800_0000);
-        cmd.spawn().map(|_| ()).map_err(|err| err.to_string())
+        use std::ffi::c_void;
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> *mut c_void;
+        }
+        let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+        let operation = wide("open");
+        let file = wide(url);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if result as usize > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "ShellExecuteW failed to launch the browser (code {})",
+                result as usize
+            ))
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -2897,6 +2934,16 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn browser_url_validation_rejects_non_http_and_control_characters() {
+        assert!(validate_browser_url("https://example.test/path").is_ok());
+        assert!(validate_browser_url("http://example.test/").is_ok());
+        assert!(validate_browser_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_browser_url("https://example.test/\r\ncalc.exe").is_err());
+        assert!(validate_browser_url("https://example.test/\u{0000}").is_err());
     }
 
     #[test]

@@ -592,10 +592,9 @@ fn create_ipc_server() -> Result<IpcHttpServer> {
 
     #[cfg(unix)]
     {
-        use platform_lib::{S_IRGRP, S_IROTH, S_IRUSR, S_IWGRP, S_IWOTH, S_IWUSR, mode_t};
+        use platform_lib::mode_t;
 
-        let mode: mode_t =
-            platform_lib::mode_t::from(S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH);
+        let mode: mode_t = platform_lib::mode_t::from(IPC_SOCKET_MODE);
         let server = server.with_listener_mode(mode);
         Ok(server)
     }
@@ -1161,8 +1160,16 @@ fn json_response<T: Serialize>(
 
 static OWNER_LIFECYCLE_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+// The control socket is owner-only; same-group or world clients have no business here.
+#[cfg(any(unix, test))]
+const IPC_SOCKET_MODE: u32 = 0o700;
+
 #[cfg(test)]
 mod owner_lifecycle_tests {
+    #[test]
+    fn unix_ipc_socket_mode_is_owner_only() {
+        assert_eq!(super::IPC_SOCKET_MODE, 0o700);
+    }
 
     #[test]
     fn service_digest_is_explicit_opt_in() {

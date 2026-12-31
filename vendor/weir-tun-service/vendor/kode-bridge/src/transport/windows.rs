@@ -287,22 +287,43 @@ pub(super) async fn connect(path: &Path) -> io::Result<ClientStream> {
     connect_with_server_verification(path, WindowsServerVerification::default()).await
 }
 
-pub(super) async fn connect_with_server_verification(
-    path: &Path,
-    verification: WindowsServerVerification,
-) -> io::Result<ClientStream> {
+const PIPE_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+const PIPE_BUSY_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn open_pipe_with_retry<F>(mut open: F, timeout: Duration) -> io::Result<NamedPipeClient>
+where
+    F: FnMut() -> io::Result<NamedPipeClient>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match ClientOptions::new().open(path) {
-            Ok(client) => {
-                verify_server(&client, verification)?;
-                return Ok(PipeStream::new(client));
-            }
+        match open() {
+            Ok(client) => return Ok(client),
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out connecting to a busy Windows named pipe",
+                    ));
+                }
+                tokio::time::sleep(PIPE_BUSY_RETRY_INTERVAL.min(remaining)).await;
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+pub(super) async fn connect_with_server_verification(
+    path: &Path,
+    verification: WindowsServerVerification,
+) -> io::Result<ClientStream> {
+    let client = open_pipe_with_retry(
+        || ClientOptions::new().open(path),
+        PIPE_BUSY_CONNECT_TIMEOUT,
+    )
+    .await?;
+    verify_server(&client, verification)?;
+    Ok(PipeStream::new(client))
 }
 
 fn verify_server(client: &NamedPipeClient, verification: WindowsServerVerification) -> io::Result<()> {
@@ -590,6 +611,21 @@ mod tests {
         }
         assert_eq!(received, payload);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_pipe_retry_honors_the_connect_deadline() {
+        let result = tokio::time::timeout(
+            Duration::from_millis(250),
+            open_pipe_with_retry(
+                || Err(io::Error::from_raw_os_error(ERROR_PIPE_BUSY as i32)),
+                Duration::from_millis(25),
+            ),
+        )
+        .await
+        .expect("busy retry must exit before the outer timeout")
+        .expect_err("busy pipe must return a timeout error");
+        assert_eq!(result.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

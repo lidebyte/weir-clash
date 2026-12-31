@@ -54,7 +54,7 @@
 ### 透明交付与安全边界
 
 - **公开可复现构建**：发布二进制由 GitHub Actions 公开构建，记录在 `SHA256SUMS.txt` 中，并使用下方及官网公布的长效 Minisign Ed25519 密钥签名。代码签名策略、签名角色与隐私承诺见 [CODE_SIGNING.md](./CODE_SIGNING.md)。
-- **强化 TUN 权限边界**：日常使用以当前用户权限运行，不触发 UAC。提权安装 TUN 服务时，要求相关二进制与固定版本的 `mihomo` 核心匹配编译期 SHA-256 锚点，由服务端强制执行 YAML 策略校验，并校验命名管道调用方的 SID 归属。
+- **强化 TUN 权限边界**：日常使用以当前用户权限运行，不触发 UAC。提权安装 TUN 服务时，要求相关二进制与固定版本的 `mihomo` 核心匹配编译期 SHA-256 锚点，由服务端强制执行 YAML 策略校验，并校验命名管道调用方的 SID 归属。服务侧核心规范文件名为 `weir-mihomo`，安装器接受 `mihomo` 与 `mihomo-alpha` 别名并映射到规范名称。
 - **统一更新回滚保护**：应用内更新与 NSIS 覆盖安装共用同一套 15 秒启动健康门禁。启动失败时会恢复经校验的 `.prev` 备份、拉黑问题版本并清理失效 ETag 状态、清除更新残留，同时明确提示回滚失败。
 - **如实披露签名状态**：官方构建未使用商业 Windows EV 证书签名，因此新版本首次发布时 Microsoft Defender SmartScreen 可能给出警告。SignPath Foundation 签名策略与接入状态见 [CODE_SIGNING.md](./CODE_SIGNING.md)。运行前请先按下方步骤核验文件。
 

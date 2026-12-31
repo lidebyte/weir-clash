@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use weir_contract::autostart::{
     self, AutostartBackend, AutostartMode, AutostartStatus, SystemBackend,
 };
+use weir_contract::weir_text;
 
 use crate::agent::{AgentError, require_full_gate, sanitize_text};
 
@@ -136,6 +137,42 @@ pub fn status(home: &Path) -> Result<Value, AgentError> {
     Ok(payload)
 }
 
+fn restore_system_autostart_snapshot(
+    backend: &dyn AutostartBackend,
+    exe: &Path,
+    run_before: Option<&str>,
+    task_before: Option<&str>,
+) -> Result<(), String> {
+    let current_run = backend.read_run_value()?;
+    let current_task = backend.read_task_command()?;
+    if let Some(expected_task) = task_before
+        && current_task.as_deref() != Some(expected_task)
+    {
+        if current_task.is_some() {
+            backend.delete_task().map_err(|failure| failure.message)?;
+        }
+        let sid = backend
+            .current_user_sid()
+            .ok_or_else(|| "current user SID unavailable during autostart rollback".to_string())?;
+        let xml = autostart::task_xml(exe, &sid)?;
+        backend
+            .register_task(&xml)
+            .map_err(|failure| failure.message)?;
+    }
+    if let Some(expected_run) = run_before
+        && current_run.as_deref() != Some(expected_run)
+    {
+        backend.write_run_value(expected_run)?;
+    }
+    if task_before.is_none() && current_task.is_some() {
+        backend.delete_task().map_err(|failure| failure.message)?;
+    }
+    if run_before.is_none() && current_run.is_some() {
+        backend.delete_run_value()?;
+    }
+    Ok(())
+}
+
 /// Applies one autostart mode through the given backend and mirrors the
 /// result into `settings.json`. Shared by the CLI and unit tests.
 pub fn set_with_backend(
@@ -144,18 +181,38 @@ pub fn set_with_backend(
     mode: AutostartMode,
     exe: &Path,
 ) -> Result<Value, AgentError> {
+    let run_before = backend.read_run_value().ok().flatten();
+    let task_before = backend.read_task_command().ok().flatten();
     if let Err(failure) = autostart::apply(backend, mode, exe) {
         return Err(AgentError::new(
             failure.code,
             sanitize_text(&failure.message),
         ));
     }
-    write_configured_mode(home, mode).map_err(|err| {
-        AgentError::new(
+    if let Err(err) = write_configured_mode(home, mode) {
+        let rollback = restore_system_autostart_snapshot(
+            backend,
+            exe,
+            run_before.as_deref(),
+            task_before.as_deref(),
+        );
+        let rollback_note = match rollback {
+            Ok(()) => {
+                weir_text!("已回滚系统自启状态", "system autostart state rolled back").to_string()
+            }
+            Err(rollback_err) => format!(
+                weir_text!(
+                    "回滚系统自启失败：{err}",
+                    "system autostart rollback failed: {err}"
+                ),
+                err = sanitize_text(&rollback_err)
+            ),
+        };
+        return Err(AgentError::new(
             "AUTOSTART_FAILED",
-            format!("autostart applied but settings.json update failed: {err}"),
-        )
-    })?;
+            format!("autostart applied but settings.json update failed: {err}; {rollback_note}"),
+        ));
+    }
     let mut payload = status_json(home, Some(exe), backend);
     if let Some(map) = payload.as_object_mut() {
         map.insert("applied_mode".into(), json!(mode.as_str()));
@@ -277,6 +334,33 @@ mod tests {
         assert_eq!(err.code, "AUTOSTART_ELEVATION_REQUIRED");
         assert_eq!(err.exit_code(), 5);
         assert!(!home.join("settings.json").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn settings_write_failure_rolls_back_system_autostart_state() {
+        let home = temp_home("rollback");
+        std::fs::create_dir(home.join("settings.json")).unwrap();
+        let exe = fake_exe();
+        let existing_run = weir_contract::autostart::run_command_line(&exe);
+        let backend = MemoryBackend::with_state(Some(&existing_run), None);
+        let err = set_with_backend(&home, &backend, AutostartMode::Elevated, &exe)
+            .expect_err("settings update must fail when settings.json is a directory");
+        assert_eq!(err.code, "AUTOSTART_FAILED");
+        assert_eq!(
+            backend.run_value().as_deref(),
+            Some(existing_run.as_str()),
+            "previous Run registration must be restored after settings write failure"
+        );
+        assert!(
+            backend.task_xml_value().is_none(),
+            "newly registered scheduled task must be removed during rollback"
+        );
+        assert!(
+            err.message.contains(weir_text!("已回滚", "rolled back")),
+            "error must report rollback outcome: {}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

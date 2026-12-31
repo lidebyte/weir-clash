@@ -65,16 +65,33 @@ impl Decoder for HttpIpcCodec {
 
         match status {
             Status::Complete(body_start) => {
-                let mut content_length = 0;
+                let mut content_length: Option<usize> = None;
                 for header in req.headers.iter() {
                     if header.name.eq_ignore_ascii_case("Content-Length") {
-                        if let Ok(s) = std::str::from_utf8(header.value) {
-                            if let Ok(len) = s.parse::<usize>() {
-                                content_length = len;
+                        let raw = std::str::from_utf8(header.value).map_err(|_| {
+                            KodeBridgeError::protocol("Invalid Content-Length header value")
+                        })?;
+                        let raw = raw.trim();
+                        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                            return Err(KodeBridgeError::protocol(
+                                "Invalid Content-Length header value",
+                            ));
+                        }
+                        let len = raw.parse::<usize>().map_err(|_| {
+                            KodeBridgeError::protocol("Invalid Content-Length header value")
+                        })?;
+                        if let Some(previous) = content_length {
+                            if previous != len {
+                                return Err(KodeBridgeError::protocol(
+                                    "Conflicting duplicate Content-Length headers",
+                                ));
                             }
+                        } else {
+                            content_length = Some(len);
                         }
                     }
                 }
+                let content_length = content_length.unwrap_or(0);
 
                 let total_len = headers_len + content_length;
 
@@ -178,6 +195,25 @@ impl Encoder<HttpResponse> for HttpIpcCodec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_or_conflicting_content_length_is_rejected() {
+        let mut codec = HttpIpcCodec::new(256, 1024);
+
+        let mut invalid = BytesMut::from(&b"POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n"[..]);
+        assert!(
+            codec.decode(&mut invalid).is_err(),
+            "non-numeric Content-Length must be rejected instead of falling back to zero"
+        );
+
+        let mut conflicting = BytesMut::from(
+            &b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nabcdef"[..],
+        );
+        assert!(
+            codec.decode(&mut conflicting).is_err(),
+            "conflicting duplicate Content-Length headers must be rejected"
+        );
+    }
 
     #[test]
     fn pipelined_requests_decode_at_every_split() -> Result<()> {

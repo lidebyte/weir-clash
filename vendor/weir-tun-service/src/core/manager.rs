@@ -24,25 +24,53 @@ use tokio::{
 };
 use tracing::{error, info, warn};
 
-const CORE_ENV_ALLOWLIST: &[&str] = &["SystemRoot", "WINDIR"];
+const WINDOWS_CORE_ENV_ALLOWLIST: &[&str] = &["SystemRoot", "WINDIR"];
+const UNIX_CORE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+];
 
-pub(super) fn core_runtime_env_pairs(
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CoreEnvPlatform {
+    Windows,
+    Unix,
+}
+
+pub(super) fn core_env_pairs(
+    platform: CoreEnvPlatform,
     lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
     pipe_sddl: Option<String>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let mut env = Vec::with_capacity(4);
-    for key in CORE_ENV_ALLOWLIST {
+    let allowlist = match platform {
+        CoreEnvPlatform::Windows => WINDOWS_CORE_ENV_ALLOWLIST,
+        CoreEnvPlatform::Unix => UNIX_CORE_ENV_ALLOWLIST,
+    };
+    let mut env = Vec::with_capacity(allowlist.len() + usize::from(pipe_sddl.is_some()));
+    for key in allowlist {
         if let Some(value) = lookup(key).filter(|value| !value.is_empty()) {
             env.push((std::ffi::OsString::from(key), value));
         }
     }
-    if let Some(sddl) = pipe_sddl.filter(|value| !value.is_empty()) {
+    if platform == CoreEnvPlatform::Windows
+        && let Some(sddl) = pipe_sddl.filter(|value| !value.is_empty())
+    {
         env.push((
             std::ffi::OsString::from("LISTEN_NAMEDPIPE_SDDL"),
             std::ffi::OsString::from(sddl),
         ));
     }
     env
+}
+
+pub(super) fn core_runtime_env_pairs(
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    pipe_sddl: Option<String>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    #[cfg(windows)]
+    let platform = CoreEnvPlatform::Windows;
+    #[cfg(unix)]
+    let platform = CoreEnvPlatform::Unix;
+    core_env_pairs(platform, lookup, pipe_sddl)
 }
 
 pub(super) const CORE_IPC_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -842,9 +870,12 @@ pub async fn run_with_logging(
     #[cfg(unix)]
     let child = unsafe {
         let _ = owner;
+        let env = core_env_pairs(CoreEnvPlatform::Unix, |key| std::env::var_os(key), None);
         Command::new(bin_path)
             .kill_on_drop(true)
             .args(args)
+            .env_clear()
+            .envs(env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .pre_exec(|| {
@@ -1238,7 +1269,7 @@ pub static CORE_MANAGER: Lazy<Arc<Mutex<CoreManager>>> =
 
 #[cfg(test)]
 mod core_env_tests {
-    use super::core_runtime_env_pairs;
+    use super::{CoreEnvPlatform, core_env_pairs, core_runtime_env_pairs};
     use std::collections::HashMap;
     use std::ffi::OsString;
 
@@ -1297,6 +1328,58 @@ mod core_env_tests {
 
         let empty = core_runtime_env_pairs(|_| None, None);
         assert!(empty.is_empty(), "no Go runtime defaults may be injected");
+    }
+
+    #[test]
+    fn unix_core_env_allowlist_strips_ld_preload_and_proxy_variables() {
+        let host = HashMap::from([
+            (
+                "PATH".to_string(),
+                OsString::from("/usr/local/bin:/usr/bin"),
+            ),
+            ("HOME".to_string(), OsString::from("/var/lib/weir")),
+            ("USER".to_string(), OsString::from("weir")),
+            ("LANG".to_string(), OsString::from("C.UTF-8")),
+            ("LC_ALL".to_string(), OsString::from("C.UTF-8")),
+            ("TZ".to_string(), OsString::from("UTC")),
+            ("LD_PRELOAD".to_string(), OsString::from("/tmp/evict.so")),
+            ("LD_LIBRARY_PATH".to_string(), OsString::from("/tmp/lib")),
+            (
+                "HTTP_PROXY".to_string(),
+                OsString::from("http://proxy.invalid"),
+            ),
+            (
+                "HTTPS_PROXY".to_string(),
+                OsString::from("http://proxy.invalid"),
+            ),
+            (
+                "WEIR_TEST_SECRET".to_string(),
+                OsString::from("sample-value"),
+            ),
+        ]);
+        let env = core_env_pairs(CoreEnvPlatform::Unix, |key| host.get(key).cloned(), None);
+        let pairs: HashMap<String, String> = env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        for allowed in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ"] {
+            assert!(pairs.contains_key(allowed), "missing allowed env {allowed}");
+        }
+        for blocked in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "WEIR_TEST_SECRET",
+        ] {
+            assert!(!pairs.contains_key(blocked), "leaked host env: {blocked}");
+        }
+        assert_eq!(pairs.len(), 6, "only the Unix allowlist may pass");
     }
 }
 

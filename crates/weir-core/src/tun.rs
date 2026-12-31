@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -2462,6 +2462,7 @@ fn missing_bundled_tun_components_for(exe: &Path) -> Vec<&'static str> {
 }
 
 pub fn ensure_bundled_tun_components() -> Result<(), TunError> {
+    cleanup_stale_installer_staging_dirs();
     let exe = std::env::current_exe().map_err(|err| {
         TunError::new(
             "TUN_COMPONENT_MISSING",
@@ -2478,6 +2479,56 @@ pub fn ensure_bundled_tun_components() -> Result<(), TunError> {
         return Err(missing_tun_component_error("TUN_COMPONENT_MISSING", name));
     }
     Ok(())
+}
+
+const INSTALLER_STAGING_PREFIX: &str = "weir-tun-install-";
+const INSTALLER_STAGING_MAX_AGE: Duration = Duration::from_secs(3600);
+
+fn cleanup_stale_installer_staging_dirs_in(
+    temp_root: &Path,
+    now: SystemTime,
+    max_age: Duration,
+) -> usize {
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(INSTALLER_STAGING_PREFIX) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age <= max_age {
+            continue;
+        }
+        if fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn cleanup_stale_installer_staging_dirs() -> usize {
+    cleanup_stale_installer_staging_dirs_in(
+        &std::env::temp_dir(),
+        SystemTime::now(),
+        INSTALLER_STAGING_MAX_AGE,
+    )
 }
 
 #[derive(Debug)]
@@ -2611,17 +2662,21 @@ fn install_or_update(paths: &RuntimePaths, core_bin: &Path) -> Result<String, Tu
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(PINNED_CORE_SHA256);
+    cleanup_stale_installer_staging_dirs();
     let result = {
         let staged = stage_installer_core(core_bin, anchor)?;
+        let staged_dir = staged.dir.clone();
         let args = install_service_args(&staged.path, anchor);
-        run_elevated(
+        let result = run_elevated(
             &installer,
             &args,
             Duration::from_secs(180),
             BUILT_INSTALLER_SHA256,
             None,
             "TUN installer",
-        )
+        );
+        let _ = fs::remove_dir_all(&staged_dir);
+        result
     };
     result?;
     // Wait for the service to come up and answer /version.
@@ -2696,6 +2751,7 @@ pub fn uninstall_service(paths: &RuntimePaths) -> Result<String, TunError> {
 /// mihomo Meta v1.19.35 embeds wintun.dll 0.14.1 via sing-tun's memmod loader;
 /// only unknown cores without the embedded marker require an adjacent DLL.
 pub fn wintun_self_check(core_bin: &Path) -> (bool, String) {
+    cleanup_stale_installer_staging_dirs();
     if !core_bin.is_file() {
         return (
             false,
@@ -3341,6 +3397,42 @@ mod tests {
                 .contains(weir_text!("无法准备", "Cannot prepare")),
             "{}",
             mismatch.message
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_installer_staging_directories_are_removed_but_fresh_are_kept() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tun-staging-cleanup-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let stale = base.join("weir-tun-install-stale");
+        let unrelated = base.join("other-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join(INSTALLED_CORE_FILE_NAME), b"stale").unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let fresh = base.join("weir-tun-install-fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join(INSTALLED_CORE_FILE_NAME), b"fresh").unwrap();
+        let stale_modified = fs::metadata(&stale).unwrap().modified().unwrap();
+        let max_age = INSTALLER_STAGING_MAX_AGE;
+        let now = stale_modified + max_age + Duration::from_millis(60);
+        assert_eq!(
+            cleanup_stale_installer_staging_dirs_in(&base, now, max_age),
+            1
+        );
+        assert!(!stale.exists(), "stale staging directory must be removed");
+        assert!(fresh.exists(), "fresh staging directory must be preserved");
+        assert!(
+            unrelated.exists(),
+            "directories without the staging prefix must be untouched"
         );
         let _ = fs::remove_dir_all(&base);
     }

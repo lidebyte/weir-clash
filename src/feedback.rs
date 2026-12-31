@@ -379,14 +379,55 @@ pub(crate) fn build_prefill_url(repo_url: &str, draft: &IssueDraft) -> String {
     }
 }
 
-fn clip_url_fallback(mut url: String, max_len: usize) -> String {
+fn clip_url_fallback(url: String, max_len: usize) -> String {
     if url.len() <= max_len {
         return url;
     }
-    while url.len() > max_len && !url.is_empty() {
-        url.pop();
+    let Some(query_start) = url.find('?') else {
+        return clip_url_prefix(&url, max_len);
+    };
+    let base = &url[..query_start];
+    let query = &url[query_start + 1..];
+    let base_with_query_len = base.len().saturating_add(1);
+    if base_with_query_len > max_len {
+        return clip_url_prefix(base, max_len);
     }
-    url
+    let params: Vec<&str> = query.split('&').filter(|part| !part.is_empty()).collect();
+    let mut keep = params.len();
+    while keep > 0 {
+        let params_len: usize = params[..keep]
+            .iter()
+            .map(|part| part.len())
+            .sum::<usize>()
+            .saturating_add(keep - 1);
+        if base_with_query_len.saturating_add(params_len) <= max_len {
+            let mut clipped = String::with_capacity(base_with_query_len + params_len);
+            clipped.push_str(base);
+            clipped.push('?');
+            clipped.push_str(&params[..keep].join("&"));
+            return clipped;
+        }
+        keep -= 1;
+    }
+    if base.len() <= max_len {
+        base.to_string()
+    } else {
+        clip_url_prefix(base, max_len)
+    }
+}
+
+fn clip_url_prefix(text: &str, max_len: usize) -> String {
+    let mut end = max_len.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(percent) = text[..end].rfind('%') {
+        let tail = &text[percent..end];
+        if tail.len() < 3 && tail[1..].bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            end = percent;
+        }
+    }
+    text[..end].to_string()
 }
 
 pub(crate) fn markdown_template(draft: &IssueDraft) -> String {
@@ -981,8 +1022,8 @@ impl WeirApp {
 mod tests {
     use super::{
         IssueDraft, TextKind, build_prefill_url, canonical_version_matches, check_category,
-        check_text, encode_query_value, feedback_button_visible, field_label, is_placeholder,
-        markdown_template, rules,
+        check_text, clip_url_fallback, encode_query_value, feedback_button_visible, field_label,
+        is_placeholder, markdown_template, rules,
     };
     use weir_contract::{build_info, weir_text};
 
@@ -1070,6 +1111,57 @@ mod tests {
         assert_eq!(
             encode_query_value("a b&c=中文"),
             "a%20b%26c%3D%E4%B8%AD%E6%96%87"
+        );
+    }
+
+    #[test]
+    fn url_fallback_drops_whole_query_parameters_without_splitting_percent_escapes() {
+        let url = "https://example.invalid/weir/issues/new?template=bug_report.yml&summary=%E4%B8%AD%E6%96%87";
+        let max_len = url.len().saturating_sub(1);
+        let clipped = clip_url_fallback(url.to_string(), max_len);
+        assert!(
+            clipped.starts_with("https://example.invalid/weir/issues/new"),
+            "scheme and host must stay intact: {clipped}"
+        );
+        assert!(clipped.len() <= max_len);
+        let bytes = clipped.as_bytes();
+        for index in 0..bytes.len() {
+            if bytes[index] == b'%' {
+                assert!(
+                    index + 2 < bytes.len()
+                        && bytes[index + 1].is_ascii_hexdigit()
+                        && bytes[index + 2].is_ascii_hexdigit(),
+                    "clipped URL must not end inside a percent escape: {clipped}"
+                );
+            }
+        }
+        assert!(
+            !clipped.ends_with('%')
+                && !clipped.ends_with("%E")
+                && !clipped.ends_with("%E4")
+                && !clipped.ends_with("%E6"),
+            "clipped URL must not contain a partial escape: {clipped}"
+        );
+
+        let long_url = format!(
+            "https://example.invalid/weir/issues/new?template=bug_report.yml&summary={}&steps={}&environment={}",
+            "%E4%B8%AD".repeat(80),
+            "%E6%96%87".repeat(80),
+            "%E7%AB%A0".repeat(80)
+        );
+        let clipped = clip_url_fallback(long_url.clone(), 420);
+        assert!(clipped.len() <= 420);
+        assert!(clipped.starts_with("https://example.invalid/weir/issues/new?"));
+        assert!(
+            clipped.split('&').all(|part| {
+                part.bytes().enumerate().all(|(index, byte)| {
+                    byte != b'%'
+                        || (index + 2 < part.len()
+                            && part.as_bytes()[index + 1].is_ascii_hexdigit()
+                            && part.as_bytes()[index + 2].is_ascii_hexdigit())
+                })
+            }),
+            "all retained query parameters must be intact: {clipped}"
         );
     }
 

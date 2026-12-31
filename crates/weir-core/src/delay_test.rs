@@ -88,6 +88,8 @@ struct Shared {
     idle: Condvar,
     #[cfg(test)]
     discarded: AtomicUsize,
+    #[cfg(test)]
+    spawn_fail_after: AtomicUsize,
 }
 
 /// Cheap, cloneable handle shared between the supervisor and its RPC handlers.
@@ -111,6 +113,8 @@ impl DelayTestRunner {
                 idle: Condvar::new(),
                 #[cfg(test)]
                 discarded: AtomicUsize::new(0),
+                #[cfg(test)]
+                spawn_fail_after: AtomicUsize::new(usize::MAX),
             }),
         }
     }
@@ -124,6 +128,13 @@ impl DelayTestRunner {
 
     /// Same as [`Self::submit`] with an explicit worker bound (from
     /// `settings.json` `speed_test_concurrency`, already range-clamped).
+    #[cfg(test)]
+    pub(crate) fn fail_spawn_after(&self, workers: usize) {
+        self.shared
+            .spawn_fail_after
+            .store(workers, Ordering::Release);
+    }
+
     pub fn submit_with_concurrency(
         &self,
         names: Vec<String>,
@@ -133,7 +144,13 @@ impl DelayTestRunner {
         let concurrency = concurrency.clamp(1, 64);
         let generation;
         let cancel = Arc::new(AtomicBool::new(false));
-        let total = names.len().min(u32::MAX as usize) as u32;
+        let mut seen = std::collections::BTreeSet::new();
+        let names: Vec<String> = names
+            .into_iter()
+            .filter(|name| seen.insert(name.clone()))
+            .take(u32::MAX as usize)
+            .collect();
+        let total = names.len() as u32;
         {
             let mut inner = lock(&self.shared.inner);
             inner.cancel.store(true, Ordering::Release);
@@ -160,6 +177,10 @@ impl DelayTestRunner {
         let workers = concurrency.min(names.len());
         let mut started = 0usize;
         for worker in 0..workers {
+            #[cfg(test)]
+            if worker >= self.shared.spawn_fail_after.load(Ordering::Acquire) {
+                continue;
+            }
             let shared = self.shared.clone();
             let names = names.clone();
             let next = next.clone();
@@ -184,16 +205,25 @@ impl DelayTestRunner {
                 started += 1;
             }
         }
-        if started == 0 {
+        if started < workers {
+            cancel.store(true, Ordering::Release);
             let mut inner = lock(&self.shared.inner);
             if inner.generation == generation {
+                for name in names.iter() {
+                    if !inner.collected.contains_key(name) {
+                        inner.collected.insert(name.clone(), None);
+                        inner.pending.insert(name.clone(), None);
+                    }
+                }
+                inner.done = total;
                 inner.cancelled = true;
                 inner.running = false;
+                inner.flush();
                 publish_completion(
                     &self.shared,
                     DelayTestCompletion {
                         generation,
-                        done: 0,
+                        done: total,
                         total,
                         cancelled: true,
                     },
@@ -382,6 +412,51 @@ mod tests {
                 .unwrap_or_else(|error| error.into_inner());
             inner = next;
         }
+    }
+
+    #[test]
+    fn duplicate_names_are_deduplicated_before_counting_total() {
+        let runner = DelayTestRunner::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let probe: DelayProbe = {
+            let calls = calls.clone();
+            Arc::new(move |_name: &str| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Some(11)
+            })
+        };
+        let names = ["b", "a", "b", "c", "a"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let generation = runner.submit(names, probe);
+        let status = wait_done(&runner, Duration::from_secs(3));
+        assert_eq!(status.generation, generation);
+        assert_eq!(status.total, 3);
+        assert_eq!(status.done, 3);
+        assert_eq!(status.results.len(), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn worker_spawn_failure_marks_unstarted_nodes_and_finishes_immediately() {
+        let runner = DelayTestRunner::new();
+        runner.fail_spawn_after(2);
+        let probe: DelayProbe = Arc::new(|_name: &str| Some(9));
+        let names: Vec<String> = (0..6).map(|index| format!("node-{index}")).collect();
+        let generation = runner.submit(names, probe);
+        let status = wait_done(&runner, Duration::from_millis(800));
+        assert_eq!(status.generation, generation);
+        assert!(!status.running);
+        assert!(status.cancelled);
+        assert_eq!(status.total, 6);
+        assert_eq!(status.done, 6);
+        assert_eq!(status.results.len(), 6);
+        let completion = runner.take_completion().expect("completion event");
+        assert_eq!(completion.generation, generation);
+        assert_eq!(completion.done, 6);
+        assert_eq!(completion.total, 6);
+        assert!(completion.cancelled);
     }
 
     #[test]

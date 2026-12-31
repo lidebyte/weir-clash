@@ -223,6 +223,8 @@ pub struct SubscriptionManager {
     last_notice_error: bool,
     notice_seq: u64,
     last_auto_sweep: Option<Instant>,
+    #[cfg(test)]
+    fail_next_spawn: bool,
 }
 
 impl SubscriptionManager {
@@ -241,6 +243,8 @@ impl SubscriptionManager {
             last_notice_error: false,
             notice_seq: 0,
             last_auto_sweep: None,
+            #[cfg(test)]
+            fail_next_spawn: false,
         }
     }
 
@@ -335,8 +339,7 @@ impl SubscriptionManager {
             },
             token: 0,
         };
-        self.spawn(job, proxy, "add");
-        Ok(())
+        self.spawn(job, proxy, "add")
     }
 
     pub fn start_refresh(&mut self, id: &str, proxy: Option<String>) -> Result<(), String> {
@@ -359,26 +362,28 @@ impl SubscriptionManager {
             kind: JobKind::Refresh,
             token: 0,
         };
-        self.spawn(job, proxy, "refresh");
-        Ok(())
+        self.spawn(job, proxy, "refresh")
     }
 
-    pub fn start_auto_refresh(&mut self, proxy: Option<String>) -> Option<String> {
+    pub fn start_auto_refresh(&mut self, proxy: Option<String>) -> Result<Option<String>, String> {
         if self.is_busy()
             || self
                 .last_auto_sweep
                 .is_some_and(|last| last.elapsed() < Duration::from_secs(60))
         {
-            return None;
+            return Ok(None);
         }
         self.last_auto_sweep = Some(Instant::now());
         let now = now_unix();
-        let due = self
+        let Some(due) = self
             .store
             .entries
             .iter()
             .find(|entry| auto_refresh_due(entry, now))
-            .cloned()?;
+            .cloned()
+        else {
+            return Ok(None);
+        };
         register_redacted_url(&due.url);
         let id = due.id.clone();
         if let Some(entry) = self.store.entries.iter_mut().find(|e| e.id == id) {
@@ -393,16 +398,35 @@ impl SubscriptionManager {
             kind: JobKind::AutoRefresh,
             token: 0,
         };
-        self.spawn(job, proxy, "auto refresh");
-        Some(id)
+        if let Err(error) = self.spawn(job, proxy, "auto refresh") {
+            self.last_auto_sweep = None;
+            return Err(error);
+        }
+        Ok(Some(id))
     }
 
-    fn spawn(&mut self, mut job: PendingJob, proxy: Option<String>, action: &str) {
+    fn spawn(
+        &mut self,
+        mut job: PendingJob,
+        proxy: Option<String>,
+        action: &str,
+    ) -> Result<(), String> {
         self.next_job_token = self.next_job_token.wrapping_add(1).max(1);
         job.token = self.next_job_token;
+        #[cfg(test)]
+        if self.fail_next_spawn {
+            self.fail_next_spawn = false;
+            let message = weir_text!(
+                "无法启动订阅后台任务",
+                "Failed to start subscription background task"
+            )
+            .to_string();
+            self.publish_notice(message.clone(), true);
+            return Err(message);
+        }
         let worker_job = job.clone();
         let tx = self.tx.clone();
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("weir-subscription".into())
             .spawn(move || {
                 #[cfg(test)]
@@ -414,8 +438,24 @@ impl SubscriptionManager {
                     result,
                 });
             });
-        self.pending = Some(job);
-        self.busy_action = action.to_string();
+        match spawned {
+            Ok(_) => {
+                self.pending = Some(job);
+                self.busy_action = action.to_string();
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!(
+                    weir_text!(
+                        "无法启动订阅后台任务：{err}",
+                        "Failed to start subscription background task: {err}"
+                    ),
+                    err = err
+                );
+                self.publish_notice(message.clone(), true);
+                Err(message)
+            }
+        }
     }
 
     pub fn poll(&mut self) -> Option<JobOutcome> {
@@ -5199,6 +5239,25 @@ rules:
         let paths = RuntimePaths::new(&root);
         paths.ensure_dirs().unwrap();
         root
+    }
+
+    #[test]
+    fn background_spawn_failure_does_not_leave_subscription_manager_busy() {
+        let root = temp_home("spawn-fail");
+        let paths = RuntimePaths::new(&root);
+        let mut manager = SubscriptionManager::new(&paths);
+        manager.fail_next_spawn = true;
+        let error = manager
+            .start_add("https://provider.example.test/sub.yaml", None, None)
+            .expect_err("spawn failure must surface an error");
+        assert!(!error.is_empty());
+        assert!(!manager.is_busy());
+        let snapshot = manager.snapshot();
+        assert!(!snapshot.busy);
+        assert!(snapshot.busy_action.is_empty());
+        assert!(snapshot.last_notice_error);
+        assert!(manager.poll().is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

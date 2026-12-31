@@ -1904,6 +1904,30 @@ fn cache_entry(
     Some((geo, age <= ttl))
 }
 
+fn resolve_ip_geo_cache(
+    entries: &mut Map<String, Value>,
+    key: &str,
+    ttl: u64,
+    now: u64,
+    fetch: impl FnOnce() -> Result<EgressGeo, ()>,
+) -> Option<(EgressGeo, bool, bool, bool)> {
+    let existing = cache_entry(entries, key, ttl, now);
+    match existing {
+        Some((geo, true)) => Some((geo, true, false, false)),
+        existing => match fetch() {
+            Ok(fresh) => {
+                entries.insert(key.to_string(), json!({ "cached_at": now, "data": fresh }));
+                entries.retain(|_, entry| {
+                    let at = entry.get("cached_at").and_then(Value::as_u64).unwrap_or(0);
+                    now.saturating_sub(at) < 7 * 86_400
+                });
+                Some((fresh, false, false, true))
+            }
+            Err(()) => existing.map(|(old, _)| (old, true, true, false)),
+        },
+    }
+}
+
 fn write_cache(path: &Path, entries: &Map<String, Value>) {
     let mut payload = json!({ "schema": 1, "entries": entries });
     mask_json_ips(&mut payload);
@@ -1926,38 +1950,28 @@ fn check_ip(
     let mut entries = read_cache(&path);
     let mut cached = false;
     let mut stale = false;
-    let geo: Option<EgressGeo> = match cache_entry(&entries, &key, cfg.cache_ttl_secs, now) {
-        Some((geo, true)) => {
-            cached = true;
-            Some(geo)
-        }
-        existing => match SystemAuditProbe.fetch_ip_geo(
-            &cfg.geo_urls,
-            proxy.as_deref(),
-            cfg.timeout_ms,
-            probe::ProbePolicy::for_audit_takeover(ctx.takeover),
-        ) {
-            Ok(fresh) => {
-                entries.insert(key.clone(), json!({ "cached_at": now, "data": fresh }));
-                // Keep the cache bounded: prune entries older than 7 days.
-                entries.retain(|_, entry| {
-                    let at = entry.get("cached_at").and_then(Value::as_u64).unwrap_or(0);
-                    now.saturating_sub(at) < 7 * 86_400
-                });
-                write_cache(&path, &entries);
-                Some(fresh)
-            }
-            Err(err) => match existing {
-                Some((old, _)) => {
-                    cached = true;
-                    stale = true;
-                    entries.insert(key.clone(), json!({ "cached_at": now, "data": old }));
-                    let _ = err;
-                    Some(old)
+    let geo: Option<EgressGeo> = {
+        let resolved = resolve_ip_geo_cache(&mut entries, &key, cfg.cache_ttl_secs, now, || {
+            SystemAuditProbe
+                .fetch_ip_geo(
+                    &cfg.geo_urls,
+                    proxy.as_deref(),
+                    cfg.timeout_ms,
+                    probe::ProbePolicy::for_audit_takeover(ctx.takeover),
+                )
+                .map_err(|_| ())
+        });
+        match resolved {
+            Some((geo, hit, is_stale, refreshed)) => {
+                cached = hit;
+                stale = is_stale;
+                if refreshed {
+                    write_cache(&path, &entries);
                 }
-                None => None,
-            },
-        },
+                Some(geo)
+            }
+            None => None,
+        }
     };
 
     let mut items: Vec<Value> = Vec::new();
@@ -2103,6 +2117,30 @@ fn check_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_cache_fallback_preserves_the_original_cached_at_timestamp() {
+        let old = EgressGeo {
+            ip: "203.0.113.10".into(),
+            country: "Example".into(),
+            ..Default::default()
+        };
+        let mut entries = Map::new();
+        entries.insert(
+            "proxy".to_string(),
+            json!({ "cached_at": 1234_u64, "data": old }),
+        );
+        let (geo, cached, stale, refreshed) =
+            resolve_ip_geo_cache(&mut entries, "proxy", 60, 9_999, || Err(()))
+                .expect("stale cache entry must be used as a fallback");
+        assert_eq!(geo.ip, "203.0.113.10");
+        assert!(cached && stale && !refreshed);
+        assert_eq!(
+            entries["proxy"]["cached_at"],
+            json!(1234_u64),
+            "fallback must not refresh the original cached_at timestamp"
+        );
+    }
 
     #[test]
     fn parse_checks_defaults_and_canonicalizes() {

@@ -8,11 +8,11 @@ offered.
 
 | Version | Supported |
 | --- | --- |
-| 0.2.x (latest minor series) | Yes: security fixes are provided for the latest release in this series |
-| Earlier versions | No: upgrade to the latest 0.2.x release |
+| 0.3.x (latest minor series) | Yes: security fixes are provided for the latest release in this series |
+| Earlier versions | No: upgrade to the latest 0.3.x release |
 | Unofficial or repackaged builds | No: only official GitHub Releases artifacts are covered |
 
-Only the latest patch release in the 0.2.x series receives security fixes. Historical
+Only the latest patch release in the 0.3.x series receives security fixes. Historical
 releases and unofficial third-party repackages are outside the supported scope; reproduce
 the issue on an official release before reporting it.
 

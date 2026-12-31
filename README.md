@@ -54,7 +54,7 @@ Images show the native shell with mock data only; no real subscriptions or node 
 ### Transparent Delivery and Security
 
 - **Public reproducible builds**: release binaries are built in GitHub Actions, listed in `SHA256SUMS.txt`, and signed with the long-lived Minisign Ed25519 key published below and on the website. See [CODE_SIGNING.md](./CODE_SIGNING.md) for the code signing policy, signing roles, and privacy commitments.
-- **Hardened TUN boundary**: daily use runs per-user without UAC. Elevated TUN service installation requires binaries and the pinned `mihomo` core to match compile-time SHA-256 anchors, validates the YAML policy in the service, and checks named-pipe caller SID ownership.
+- **Hardened TUN boundary**: daily use runs per-user without UAC. Elevated TUN service installation requires binaries and the pinned `mihomo` core to match compile-time SHA-256 anchors, validates the YAML policy in the service, and checks named-pipe caller SID ownership. On the service side the canonical core file name is `weir-mihomo`, with `mihomo` and `mihomo-alpha` accepted as installer aliases mapped to the canonical names.
 - **Unified update rollback guard**: in-app updates and NSIS overwrite installations arm the same 15-second startup health window. A failed startup restores the verified `.prev` binary, blacklists the bad version and stale ETag state, cleans update remnants, and reports rollback failure explicitly.
 - **Honest signing disclosure**: official builds are not signed with a commercial Windows EV certificate, so Microsoft Defender SmartScreen may warn on a newly published version. See [CODE_SIGNING.md](./CODE_SIGNING.md) for the SignPath Foundation policy and enrollment status. Verify the files below before running them.
 

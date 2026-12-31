@@ -19,6 +19,7 @@ pub mod instance;
 pub mod local_nodes;
 pub mod node_detail;
 pub mod node_filter;
+pub mod process_env;
 pub mod redaction;
 pub mod region;
 pub mod trajectory;

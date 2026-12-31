@@ -47,6 +47,16 @@ fn single_provider_config(section: &str, provider: serde_json::Value) -> String 
 }
 
 #[test]
+fn non_managed_sections_reject_nested_control_plane_keys_in_json_and_yaml() {
+    let json = r#"{"mode":"rule","proxies":[{"name":"sample","secret":"value"}]}"#;
+    assert_rejected(json);
+    let yaml = "mode: rule\nproxies:\n  - name: sample\n    secret: value\n";
+    assert_rejected(yaml);
+    let inline = "mode: rule\nproxies: [{name: sample, bind-address: \"0.0.0.0\"}]\n";
+    assert_rejected(inline);
+}
+
+#[test]
 fn mode_only_yaml_is_preserved_exactly() {
     assert_eq!(
         assert_accepted("mode: rule\n"),

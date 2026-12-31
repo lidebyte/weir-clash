@@ -475,7 +475,11 @@ fn sanitize_json(value: serde_json::Value, owner_is_admin: bool) -> Result<Strin
                     validate_geox_json(section)?;
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(section) = root.get(&key) {
+                    validate_nested_json(section, is_control_plane_nested_key)?;
+                }
+            }
         }
     }
     validate_network_pair_json(&controlled, owner_is_admin)?;
@@ -974,6 +978,11 @@ fn sanitize_yaml(yaml: &str, owner_is_admin: bool) -> Result<String, ServiceErro
         } else {
             let inline = clean_inline_scalar(rest_raw);
             validate_top_level_value(inline)?;
+            if inline.starts_with('{') || inline.starts_with('[') {
+                let flow = parse_flow_value(inline)?;
+                validate_nested_flow(&flow, is_control_plane_nested_key)?;
+            }
+            validate_nested_yaml_block(block, is_control_plane_nested_key)?;
             output.extend(
                 lines[index..block_end]
                     .iter()

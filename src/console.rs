@@ -1253,11 +1253,41 @@ pub(crate) fn display_args(args: &[String]) -> String {
         .join(" ")
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    reader: R,
+fn start_console_readers(
+    stdout: Option<Box<dyn Read + Send>>,
+    stderr: Option<Box<dyn Read + Send>>,
+    tx: SyncSender<ConsoleMsg>,
+    mut spawn: impl FnMut(
+        Box<dyn Read + Send>,
+        ConsoleStream,
+        SyncSender<ConsoleMsg>,
+    ) -> Result<(), String>,
+) -> (usize, Option<String>) {
+    let mut pending = 0usize;
+    let mut errors = Vec::new();
+    match stdout {
+        Some(reader) => match spawn(reader, ConsoleStream::Stdout, tx.clone()) {
+            Ok(()) => pending += 1,
+            Err(err) => errors.push(format!("stdout reader failed to start: {err}")),
+        },
+        None => errors.push("stdout pipe is missing".to_string()),
+    }
+    match stderr {
+        Some(reader) => match spawn(reader, ConsoleStream::Stderr, tx) {
+            Ok(()) => pending += 1,
+            Err(err) => errors.push(format!("stderr reader failed to start: {err}")),
+        },
+        None => errors.push("stderr pipe is missing".to_string()),
+    }
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    (pending, error)
+}
+
+fn spawn_reader(
+    reader: Box<dyn Read + Send>,
     stream: ConsoleStream,
     tx: SyncSender<ConsoleMsg>,
-) {
+) -> Result<(), String> {
     std::thread::Builder::new()
         .name("weir-console-reader".into())
         .spawn(move || {
@@ -1273,16 +1303,26 @@ fn spawn_reader<R: Read + Send + 'static>(
             }
             let _ = tx.send(ConsoleMsg::ReaderDone);
         })
-        .ok();
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
-fn spawn_weir(args: &[String]) -> Result<(Arc<Mutex<Child>>, Receiver<ConsoleMsg>), String> {
+type SpawnedConsole = (
+    Arc<Mutex<Child>>,
+    Receiver<ConsoleMsg>,
+    usize,
+    Option<String>,
+);
+
+fn spawn_weir(args: &[String]) -> Result<SpawnedConsole, String> {
     let exe = weir_exe_path();
     let mut cmd = Command::new(&exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let env = weir_contract::process_env::child_process_env_pairs(|key| std::env::var_os(key));
+    cmd.env_clear().envs(env);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1291,19 +1331,21 @@ fn spawn_weir(args: &[String]) -> Result<(Arc<Mutex<Child>>, Receiver<ConsoleMsg
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("{}: {err}", exe.display()))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child
+        .stdout
+        .take()
+        .map(|reader| Box::new(reader) as Box<dyn Read + Send>);
+    let stderr = child
+        .stderr
+        .take()
+        .map(|reader| Box::new(reader) as Box<dyn Read + Send>);
     let (tx, rx) = sync_channel::<ConsoleMsg>(CONSOLE_OUTPUT_QUEUE);
-    if let Some(out) = stdout {
-        spawn_reader(out, ConsoleStream::Stdout, tx.clone());
-    }
-    if let Some(err) = stderr {
-        spawn_reader(err, ConsoleStream::Stderr, tx.clone());
-    }
+    let (readers_pending, setup_error) =
+        start_console_readers(stdout, stderr, tx.clone(), spawn_reader);
     let shared = Arc::new(Mutex::new(child));
     let waiter = shared.clone();
     let exit_tx = tx;
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("weir-console-waiter".into())
         .spawn(move || {
             let code = loop {
@@ -1319,8 +1361,14 @@ fn spawn_weir(args: &[String]) -> Result<(Arc<Mutex<Child>>, Receiver<ConsoleMsg
             };
             let _ = exit_tx.send(ConsoleMsg::Exit(code));
         })
-        .ok();
-    Ok((shared, rx))
+    {
+        if let Ok(mut child) = shared.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(format!("console waiter failed to start: {err}"));
+    }
+    Ok((shared, rx, readers_pending, setup_error))
 }
 
 /// Returns the pages freed by dropping the console view to the OS so the
@@ -1718,16 +1766,30 @@ impl WeirApp {
         }
         console.clear_output();
         console.exit_code = None;
-        console.readers_pending = 2;
+        console.readers_pending = 0;
         console.running = true;
         console.started_at = Some(Instant::now());
         let display = sanitize_console_text(&format!("weir.exe {}", display_args(&args)));
         console.push_line(LineKind::Command, display.clone());
         console.push_mini(format!("RUNNING · {}", display));
         match spawn_weir(&args) {
-            Ok((child, rx)) => {
+            Ok((child, rx, readers_pending, setup_error)) => {
                 console.child = Some(child);
                 console.rx = Some(rx);
+                console.readers_pending = readers_pending;
+                if let Some(setup_error) = setup_error {
+                    console.last_error = Some(setup_error.clone());
+                    console.push_line(
+                        LineKind::Warn,
+                        format!(
+                            weir_text!(
+                                "■ 控制台输出管道异常：{}",
+                                "■ Console output pipe issue: {}"
+                            ),
+                            setup_error
+                        ),
+                    );
+                }
             }
             Err(err) => {
                 console.running = false;
@@ -2097,6 +2159,62 @@ mod tests {
             "mini log must replace the user profile root"
         );
         assert!(!mini.contains("alice"), "mini log must omit user names");
+    }
+
+    #[test]
+    fn console_reader_setup_counts_started_readers_and_finishes_after_failure() {
+        use super::start_console_readers;
+        use std::sync::mpsc::sync_channel;
+
+        let (tx, _rx) = sync_channel(8);
+        let (pending, error) = start_console_readers(
+            Some(Box::new(std::io::empty())),
+            Some(Box::new(std::io::empty())),
+            tx.clone(),
+            |_reader, stream, _tx| match stream {
+                super::ConsoleStream::Stdout => Ok(()),
+                super::ConsoleStream::Stderr => Err("simulated reader failure".to_string()),
+            },
+        );
+        assert_eq!(
+            pending, 1,
+            "only the successfully started reader is counted"
+        );
+        assert!(
+            error.is_some(),
+            "reader startup failure must be recorded for the console"
+        );
+        let mut state = ConsoleState::new(None);
+        state.running = true;
+        state.exit_code = Some(Some(0));
+        state.readers_pending = pending;
+        state.maybe_finish();
+        assert!(
+            state.running,
+            "console must still wait for the successfully started reader"
+        );
+        state.readers_pending = state.readers_pending.saturating_sub(1);
+        state.maybe_finish();
+        assert!(
+            !state.running,
+            "reader startup failure must not leave the console stuck in RUNNING"
+        );
+
+        let (pending, error) = start_console_readers(None, None, tx, |_, _, _| Ok(()));
+        assert_eq!(
+            pending, 0,
+            "missing pipes must not count as pending readers"
+        );
+        assert!(
+            error.is_some(),
+            "missing stdout/stderr pipes must record an error"
+        );
+        let mut state = ConsoleState::new(None);
+        state.running = true;
+        state.exit_code = Some(Some(0));
+        state.readers_pending = pending;
+        state.maybe_finish();
+        assert!(!state.running);
     }
 
     #[test]
