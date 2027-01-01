@@ -1753,10 +1753,32 @@ fn md5_hex(input: &[u8]) -> String {
     digest
 }
 
-fn provider_cache_destination(
-    provider: &Value,
-    default_prefix: &str,
-) -> Option<(String, Option<String>)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderCacheSpec {
+    destination: String,
+    url: Option<String>,
+}
+
+impl ProviderCacheSpec {
+    fn cache_key(&self) -> &str {
+        &self.destination
+    }
+
+    fn remote_provider(&self) -> Option<RemoteProvider> {
+        self.url.as_ref().map(|url| RemoteProvider {
+            destination: self.destination.clone(),
+            url: url.clone(),
+        })
+    }
+}
+
+fn parse_provider_document(source: &str) -> Option<Value> {
+    serde_json::from_str(source)
+        .ok()
+        .or_else(|| serde_yaml::from_str(source).ok())
+}
+
+fn provider_cache_destination(provider: &Value, default_prefix: &str) -> Option<ProviderCacheSpec> {
     let map = provider.as_object()?;
     let is_http = map
         .get("type")
@@ -1778,14 +1800,20 @@ fn provider_cache_destination(
             .filter(|url| !url.trim().is_empty())?;
         let destination = explicit_destination
             .unwrap_or_else(|| format!("{default_prefix}/{}", md5_hex(url.as_bytes())));
-        Some((destination, Some(url.to_string())))
+        Some(ProviderCacheSpec {
+            destination,
+            url: Some(url.to_string()),
+        })
     } else {
-        explicit_destination.map(|destination| (destination, None))
+        explicit_destination.map(|destination| ProviderCacheSpec {
+            destination,
+            url: None,
+        })
     }
 }
 
-fn provider_caches(yaml: &str) -> Vec<(String, Option<String>)> {
-    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(yaml) else {
+fn provider_caches(source: &str) -> Vec<ProviderCacheSpec> {
+    let Some(Value::Object(root)) = parse_provider_document(source) else {
         return Vec::new();
     };
     let mut caches = Vec::new();
@@ -1794,7 +1822,11 @@ fn provider_caches(yaml: &str) -> Vec<(String, Option<String>)> {
             continue;
         };
         for provider in providers.values() {
-            if let Some(cache) = provider_cache_destination(provider, prefix) {
+            if let Some(cache) = provider_cache_destination(provider, prefix)
+                && !caches.iter().any(|existing: &ProviderCacheSpec| {
+                    existing.cache_key() == cache.cache_key() && existing.url == cache.url
+                })
+            {
                 caches.push(cache);
             }
         }
@@ -1802,25 +1834,23 @@ fn provider_caches(yaml: &str) -> Vec<(String, Option<String>)> {
     caches
 }
 
-fn runtime_remote_providers(yaml: &str) -> Vec<RemoteProvider> {
-    let mut remote = Vec::new();
-    for (destination, url) in provider_caches(yaml) {
-        let Some(url) = url else {
+fn runtime_remote_providers(source: &str) -> Vec<RemoteProvider> {
+    let mut remote: Vec<RemoteProvider> = Vec::new();
+    for cache in provider_caches(source) {
+        let Some(provider) = cache.remote_provider() else {
             continue;
         };
-        if !remote.iter().any(|provider: &RemoteProvider| {
-            provider.destination == destination && provider.url == url
+        if !remote.iter().any(|existing| {
+            existing.destination == provider.destination && existing.url == provider.url
         }) {
-            remote.push(RemoteProvider { destination, url });
+            remote.push(provider);
         }
     }
     remote
 }
 
 pub(crate) fn rule_provider_warning(yaml: &str, providers: &Value) -> Option<String> {
-    let config: Value = serde_json::from_str(yaml)
-        .ok()
-        .or_else(|| serde_yaml::from_str(yaml).ok())?;
+    let config = parse_provider_document(yaml)?;
     let declared = config.get("rule-providers")?.as_object()?;
     if declared.is_empty() {
         return None;
@@ -1888,16 +1918,17 @@ fn runtime_assets(paths: &RuntimePaths, yaml: &str, core_path: &str) -> Vec<Runt
             });
         }
     }
-    for (destination, _) in provider_caches(yaml) {
-        if destinations.contains(&destination) {
+    for cache in provider_caches(yaml) {
+        let destination = cache.cache_key();
+        if destinations.contains(destination) {
             continue;
         }
-        if let Some(source) = canonical_asset_source(&paths.run.join(&destination))
-            && destinations.insert(destination.clone())
+        if let Some(source) = canonical_asset_source(&paths.run.join(destination))
+            && destinations.insert(destination.to_string())
         {
             assets.push(RuntimeAsset {
                 source,
-                destination,
+                destination: destination.to_string(),
             });
         }
     }
@@ -2531,6 +2562,27 @@ fn cleanup_stale_installer_staging_dirs() -> usize {
     )
 }
 
+fn cleanup_stale_installer_staging_dirs_async(
+    temp_root: PathBuf,
+    now: SystemTime,
+    max_age: Duration,
+) -> std::io::Result<std::thread::JoinHandle<usize>> {
+    std::thread::Builder::new()
+        .name("weir-tun-staging-cleanup".to_string())
+        .spawn(move || cleanup_stale_installer_staging_dirs_in(&temp_root, now, max_age))
+}
+
+/// Starts best-effort cleanup of stale installer staging directories without
+/// blocking the supervisor's cold-start critical path.
+pub(crate) fn spawn_stale_installer_staging_cleanup()
+-> std::io::Result<std::thread::JoinHandle<usize>> {
+    cleanup_stale_installer_staging_dirs_async(
+        std::env::temp_dir(),
+        SystemTime::now(),
+        INSTALLER_STAGING_MAX_AGE,
+    )
+}
+
 #[derive(Debug)]
 struct StagedInstallerCore {
     dir: PathBuf,
@@ -2752,6 +2804,14 @@ pub fn uninstall_service(paths: &RuntimePaths) -> Result<String, TunError> {
 /// only unknown cores without the embedded marker require an adjacent DLL.
 pub fn wintun_self_check(core_bin: &Path) -> (bool, String) {
     cleanup_stale_installer_staging_dirs();
+    wintun_self_check_contents(core_bin)
+}
+
+pub(crate) fn wintun_self_check_for_startup(core_bin: &Path) -> (bool, String) {
+    wintun_self_check_contents(core_bin)
+}
+
+fn wintun_self_check_contents(core_bin: &Path) -> (bool, String) {
     if !core_bin.is_file() {
         return (
             false,
@@ -3438,6 +3498,39 @@ mod tests {
     }
 
     #[test]
+    fn stale_installer_staging_cleanup_async_runs_in_background() {
+        let base = std::env::temp_dir().join(format!(
+            "weir-tun-staging-async-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let stale = base.join("weir-tun-install-stale-async");
+        let fresh = base.join("weir-tun-install-fresh-async");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join(INSTALLED_CORE_FILE_NAME), b"stale").unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join(INSTALLED_CORE_FILE_NAME), b"fresh").unwrap();
+        let stale_modified = fs::metadata(&stale).unwrap().modified().unwrap();
+        let max_age = INSTALLER_STAGING_MAX_AGE;
+        let now = stale_modified + max_age + Duration::from_millis(60);
+        let handle = cleanup_stale_installer_staging_dirs_async(base.clone(), now, max_age)
+            .expect("spawn async staging cleanup");
+        let removed = handle.join().expect("join async staging cleanup");
+        assert_eq!(removed, 1);
+        assert!(
+            !stale.exists(),
+            "stale staging directory must be removed asynchronously"
+        );
+        assert!(fresh.exists(), "fresh staging directory must be preserved");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn missing_bundled_tun_components_report_actionable_relative_names() {
         let base = std::env::temp_dir().join(format!(
             "weir-tun-components-test-{}-{}",
@@ -3608,6 +3701,171 @@ mod tests {
             "{:?}",
             bundle.remote_providers
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yaml_rule_provider_cache_is_staged_and_remote_url_is_declared() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-tun-yaml-provider-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        let rule_url = "https://rules.example.test/ipcidr.yaml";
+        let proxy_url = "https://providers.example.test/nodes.yaml";
+        let explicit_destination = "ruleset/reject.yaml";
+        let rule_destination = format!("rules/{}", md5_hex(rule_url.as_bytes()));
+        let proxy_destination = format!("proxies/{}", md5_hex(proxy_url.as_bytes()));
+        fs::create_dir_all(paths.run.join("ruleset")).unwrap();
+        fs::create_dir_all(paths.run.join("rules")).unwrap();
+        fs::create_dir_all(paths.run.join("proxies")).unwrap();
+        fs::write(paths.run.join(explicit_destination), b"payload: []\n").unwrap();
+        fs::write(
+            paths.run.join(&rule_destination),
+            b"payload:\n  - 1.1.1.1/32\n",
+        )
+        .unwrap();
+        fs::write(paths.run.join(&proxy_destination), b"proxies: []\n").unwrap();
+        let yaml = format!(
+            "rule-providers:\n  reject:\n    type: http\n    behavior: domain\n    url: https://rules.example.test/reject.yaml\n    path: ./ruleset/reject.yaml\n  ipcidr:\n    type: http\n    behavior: ipcidr\n    url: {rule_url}\nproxy-providers:\n  nodes:\n    type: http\n    url: {proxy_url}\n"
+        );
+        let bundle = runtime_bundle(
+            &paths,
+            &yaml,
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        let destinations: Vec<&str> = bundle
+            .assets
+            .iter()
+            .map(|asset| asset.destination.as_str())
+            .collect();
+        assert!(
+            destinations.contains(&explicit_destination),
+            "{destinations:?}"
+        );
+        assert!(
+            destinations.contains(&rule_destination.as_str()),
+            "{destinations:?}"
+        );
+        assert!(
+            destinations.contains(&proxy_destination.as_str()),
+            "{destinations:?}"
+        );
+        assert!(
+            bundle.remote_providers.iter().any(|provider| {
+                provider.destination == explicit_destination
+                    && provider.url == "https://rules.example.test/reject.yaml"
+            }),
+            "{:?}",
+            bundle.remote_providers
+        );
+        assert!(
+            bundle.remote_providers.iter().any(
+                |provider| provider.destination == rule_destination && provider.url == rule_url
+            ),
+            "{:?}",
+            bundle.remote_providers
+        );
+        assert!(
+            bundle.remote_providers.iter().any(|provider| {
+                provider.destination == proxy_destination && provider.url == proxy_url
+            }),
+            "{:?}",
+            bundle.remote_providers
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yaml_provider_url_change_invalidates_old_cache_and_hits_new_key() {
+        let root = std::env::temp_dir().join(format!(
+            "weir-tun-yaml-provider-invalidate-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let paths = RuntimePaths::new(&root);
+        let old_url = "https://rules.example.test/old.yaml";
+        let new_url = "https://rules.example.test/new.yaml";
+        let old_destination = format!("rules/{}", md5_hex(old_url.as_bytes()));
+        let new_destination = format!("rules/{}", md5_hex(new_url.as_bytes()));
+        fs::create_dir_all(paths.run.join("rules")).unwrap();
+        fs::write(paths.run.join(&old_destination), b"payload: [old]\n").unwrap();
+        fs::write(paths.run.join(&new_destination), b"payload: [new]\n").unwrap();
+        let old_yaml = format!(
+            "rule-providers:\n  ipcidr:\n    type: http\n    behavior: ipcidr\n    url: {old_url}\n"
+        );
+        let new_yaml = format!(
+            "rule-providers:\n  ipcidr:\n    type: http\n    behavior: ipcidr\n    url: {new_url}\n"
+        );
+        let old_bundle = runtime_bundle(
+            &paths,
+            &old_yaml,
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        assert!(
+            old_bundle.remote_providers.iter().any(|provider| {
+                provider.destination == old_destination && provider.url == old_url
+            }),
+            "{:?}",
+            old_bundle.remote_providers
+        );
+        let new_bundle = runtime_bundle(
+            &paths,
+            &new_yaml,
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        let destinations: Vec<&str> = new_bundle
+            .assets
+            .iter()
+            .map(|asset| asset.destination.as_str())
+            .collect();
+        assert!(
+            !destinations.contains(&old_destination.as_str()),
+            "old pathless cache must not be staged after URL change: {destinations:?}"
+        );
+        assert!(
+            destinations.contains(&new_destination.as_str()),
+            "{destinations:?}"
+        );
+        assert!(
+            new_bundle.remote_providers.iter().any(|provider| {
+                provider.destination == new_destination && provider.url == new_url
+            }),
+            "{:?}",
+            new_bundle.remote_providers
+        );
+        let explicit_old = "rule-providers:\n  reject:\n    type: http\n    url: https://rules.example.test/a.yaml\n    path: ./ruleset/reject.yaml\n";
+        let explicit_new = "rule-providers:\n  reject:\n    type: http\n    url: https://rules.example.test/b.yaml\n    path: ./ruleset/reject.yaml\n";
+        let explicit_old_bundle = runtime_bundle(
+            &paths,
+            explicit_old,
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        let explicit_new_bundle = runtime_bundle(
+            &paths,
+            explicit_new,
+            r"C:\ProgramData\weir-tun-service\cores\weir-mihomo.exe",
+        );
+        let old_remote = explicit_old_bundle
+            .remote_providers
+            .iter()
+            .find(|provider| provider.destination == "ruleset/reject.yaml")
+            .expect("explicit YAML provider must be declared");
+        let new_remote = explicit_new_bundle
+            .remote_providers
+            .iter()
+            .find(|provider| provider.destination == "ruleset/reject.yaml")
+            .expect("updated explicit YAML provider must be declared");
+        assert_ne!(old_remote.url, new_remote.url);
+        assert_eq!(old_remote.url, "https://rules.example.test/a.yaml");
+        assert_eq!(new_remote.url, "https://rules.example.test/b.yaml");
         let _ = fs::remove_dir_all(&root);
     }
 

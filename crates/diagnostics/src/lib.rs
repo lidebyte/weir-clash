@@ -118,14 +118,6 @@ fn read_tail(path: &Path, max_bytes: usize) -> String {
     redact_text(&text)
 }
 
-fn safe_json(path: &Path) -> Value {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .map(|value| Value::String(redact_text(&value.to_string())))
-        .unwrap_or(Value::Null)
-}
-
 fn sanitize_external(input: &str, max_chars: usize) -> String {
     let mut cleaned = String::with_capacity(input.len());
     let mut last_space = false;
@@ -338,7 +330,6 @@ pub fn export_bundle(
         },
         "telemetry": "none",
     });
-    let _ = safe_json(&paths.manifest);
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     let clean = redact_text(&text);
     let _ = fs::create_dir_all(out_dir);
