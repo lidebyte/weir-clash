@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::{
@@ -158,11 +159,15 @@ pub(crate) fn filtered_node_ids_sorted(
     filtered_node_ids_impl(nodes, None, region, query, sort, 0, 0)
 }
 
+pub(crate) fn proxies_list_bottom_padding(capsule_visible: bool) -> f32 {
+    10. + crate::update_ui::bottom_capsule_safe_padding(capsule_visible)
+}
+
 pub struct ProxiesDelegate {
     pub(crate) nodes: Vec<NodeInfo>,
     search_keys: Vec<String>,
-    subtexts: Vec<String>,
-    pub(crate) filtered: Vec<usize>,
+    subtexts: Vec<SharedString>,
+    pub(crate) filtered: Arc<[usize]>,
     pub(crate) active_node_id: usize,
     pub(crate) region: Option<&'static str>,
     pub(crate) query: String,
@@ -170,7 +175,17 @@ pub struct ProxiesDelegate {
     pub(crate) jitter: i32,
     pub(crate) test_shift: i32,
     selected_ix: Option<IndexPath>,
-    weak_app: WeakEntity<WeirApp>,
+    weak_app: Option<WeakEntity<WeirApp>>,
+    source_revision: u64,
+    view_loaded: bool,
+    filter_cache_valid: bool,
+    filter_cache_revision: u64,
+    filter_cache_region: Option<&'static str>,
+    filter_cache_query: String,
+    filter_cache_sort: NodeSort,
+    filter_cache_jitter: i32,
+    filter_cache_test_shift: i32,
+    filter_recomputes: u64,
 }
 
 impl ProxiesDelegate {
@@ -179,11 +194,11 @@ impl ProxiesDelegate {
         active_node_id: usize,
         weak_app: WeakEntity<WeirApp>,
     ) -> Self {
-        let mut this = Self {
+        Self {
             nodes,
             search_keys: Vec::new(),
             subtexts: Vec::new(),
-            filtered: Vec::new(),
+            filtered: Arc::from([]),
             active_node_id,
             region: None,
             query: String::new(),
@@ -191,30 +206,101 @@ impl ProxiesDelegate {
             jitter: 0,
             test_shift: 0,
             selected_ix: None,
-            weak_app,
-        };
-        this.refresh_caches();
-        this.apply_filter();
-        this
+            weak_app: Some(weak_app),
+            source_revision: 1,
+            view_loaded: false,
+            filter_cache_valid: false,
+            filter_cache_revision: 0,
+            filter_cache_region: None,
+            filter_cache_query: String::new(),
+            filter_cache_sort: NodeSort::Default,
+            filter_cache_jitter: 0,
+            filter_cache_test_shift: 0,
+            filter_recomputes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(nodes: Vec<NodeInfo>, active_node_id: usize) -> Self {
+        Self {
+            nodes,
+            search_keys: Vec::new(),
+            subtexts: Vec::new(),
+            filtered: Arc::from([]),
+            active_node_id,
+            region: None,
+            query: String::new(),
+            sort: NodeSort::Default,
+            jitter: 0,
+            test_shift: 0,
+            selected_ix: None,
+            weak_app: None,
+            source_revision: 1,
+            view_loaded: false,
+            filter_cache_valid: false,
+            filter_cache_revision: 0,
+            filter_cache_region: None,
+            filter_cache_query: String::new(),
+            filter_cache_sort: NodeSort::Default,
+            filter_cache_jitter: 0,
+            filter_cache_test_shift: 0,
+            filter_recomputes: 0,
+        }
     }
 
     pub(crate) fn set_nodes(&mut self, nodes: Vec<NodeInfo>, active_node_id: usize) {
         self.nodes = nodes;
         self.active_node_id = active_node_id;
+        self.source_revision = self.source_revision.wrapping_add(1);
         self.refresh_caches();
         self.apply_filter();
     }
 
+    pub(crate) fn ensure_view(&mut self) {
+        if !self.view_loaded {
+            self.apply_filter();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_loaded(&self) -> bool {
+        self.view_loaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filter_recompute_count(&self) -> u64 {
+        self.filter_recomputes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filtered_shared(&self) -> Arc<[usize]> {
+        Arc::clone(&self.filtered)
+    }
+
     fn refresh_caches(&mut self) {
         self.search_keys = self.nodes.iter().map(node_search_key).collect();
-        self.subtexts = self.nodes.iter().map(node_subtext).collect();
+        self.subtexts = self
+            .nodes
+            .iter()
+            .map(|node| SharedString::from(node_subtext(node)))
+            .collect();
     }
 
     pub(crate) fn apply_filter(&mut self) {
+        let cache_hit = self.filter_cache_valid
+            && self.filter_cache_revision == self.source_revision
+            && self.filter_cache_region == self.region
+            && self.filter_cache_query == self.query
+            && self.filter_cache_sort == self.sort
+            && self.filter_cache_jitter == self.jitter
+            && self.filter_cache_test_shift == self.test_shift;
+        if cache_hit {
+            return;
+        }
         if self.search_keys.len() != self.nodes.len() || self.subtexts.len() != self.nodes.len() {
             self.refresh_caches();
         }
-        self.filtered = filtered_node_ids_impl(
+        let filtered = filtered_node_ids_impl(
             &self.nodes,
             Some(&self.search_keys),
             self.region,
@@ -223,6 +309,16 @@ impl ProxiesDelegate {
             self.jitter,
             self.test_shift,
         );
+        self.filtered = Arc::from(filtered);
+        self.filter_cache_valid = true;
+        self.filter_cache_revision = self.source_revision;
+        self.filter_cache_region = self.region;
+        self.filter_cache_query.clone_from(&self.query);
+        self.filter_cache_sort = self.sort;
+        self.filter_cache_jitter = self.jitter;
+        self.filter_cache_test_shift = self.test_shift;
+        self.filter_recomputes = self.filter_recomputes.wrapping_add(1);
+        self.view_loaded = true;
     }
 
     pub(crate) fn node_id_at(&self, ix: IndexPath) -> Option<usize> {
@@ -300,7 +396,7 @@ impl ListDelegate for ProxiesDelegate {
             .subtexts
             .get(node_id)
             .cloned()
-            .unwrap_or_else(|| node_subtext(node));
+            .unwrap_or_else(|| SharedString::from(node_subtext(node)));
 
         let details = {
             let weak = self.weak_app.clone();
@@ -320,7 +416,11 @@ impl ListDelegate for ProxiesDelegate {
                 .hover(move |style| style.bg(p.hover).text_color(p.fg))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let _ = weak.update(cx, |app, cx| app.open_node_sheet(node_id, window, cx));
+                    if let Some(weak) = weak.as_ref() {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.open_node_sheet(node_id, window, cx);
+                        });
+                    }
                 })
                 .child(Icon::new(IconName::Info))
         };
@@ -900,10 +1000,9 @@ impl WeirApp {
                         List::new(&self.proxies_list)
                             .scrollbar_visible(true)
                             .pt(px(5.))
-                            .pb(px(10.
-                                + crate::update_ui::bottom_capsule_safe_padding(
-                                    self.bottom_capsule_visible(),
-                                ))),
+                            .pb(px(proxies_list_bottom_padding(
+                                self.bottom_capsule_visible(),
+                            ))),
                     )
                     .child(
                         div()
@@ -1082,5 +1181,48 @@ mod tests {
             filtered_node_ids_sorted(&nodes, Some("HK"), "超时", NodeSort::Latency),
             vec![3]
         );
+    }
+    #[test]
+    fn lazy_proxy_filter_cache_reuses_shared_arc_and_invalidates() {
+        use super::ProxiesDelegate;
+        use std::sync::Arc;
+
+        let nodes = vec![
+            node(0, "香港 01", "HK"),
+            node(1, "日本 02", "JP"),
+            node(2, "官网：任意.快车.com", OTHER_REGION),
+        ];
+        let mut delegate = ProxiesDelegate::new_for_test(nodes.clone(), 0);
+        assert!(!delegate.view_loaded());
+        assert_eq!(delegate.filter_recompute_count(), 0);
+
+        delegate.ensure_view();
+        assert!(delegate.view_loaded());
+        assert_eq!(delegate.filter_recompute_count(), 1);
+        let first = delegate.filtered_shared();
+        assert_eq!(first.as_ref(), filtered_node_ids(&nodes, None, ""));
+        delegate.ensure_view();
+        let second = delegate.filtered_shared();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(delegate.filter_recompute_count(), 1);
+
+        delegate.query = "香港".into();
+        delegate.apply_filter();
+        let filtered = delegate.filtered_shared();
+        assert_eq!(filtered.as_ref(), &[0]);
+        assert_eq!(delegate.filter_recompute_count(), 2);
+
+        delegate.query.clear();
+        delegate.sort = NodeSort::Latency;
+        delegate.apply_filter();
+        let sorted = delegate.filtered_shared();
+        assert_eq!(sorted.as_ref(), filtered_node_ids(&nodes, None, ""));
+        assert!(Arc::ptr_eq(&sorted, &delegate.filtered_shared()));
+        assert_eq!(delegate.filter_recompute_count(), 3);
+
+        delegate.set_nodes(nodes, 0);
+        assert!(delegate.view_loaded());
+        assert_eq!(delegate.filter_recompute_count(), 4);
+        assert!(!Arc::ptr_eq(&sorted, &delegate.filtered_shared()));
     }
 }

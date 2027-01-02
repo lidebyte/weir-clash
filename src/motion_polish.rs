@@ -25,6 +25,10 @@ pub(crate) fn effective_reduce_motion(preference: bool, system: bool) -> bool {
     preference || system
 }
 
+pub(crate) fn segment_should_animate(reduce_motion: bool) -> bool {
+    effective_motion_ms(SEGMENT_MS, reduce_motion) > 0
+}
+
 pub(crate) fn fade_progress(delta: f32, reduce_motion: bool) -> f32 {
     if reduce_motion {
         1.0
@@ -68,8 +72,7 @@ pub(crate) fn polished_segmented_control<T>(
 where
     T: Copy + PartialEq + 'static,
 {
-    let animate = effective_motion_ms(SEGMENT_MS, reduce_motion) > 0;
-    if !animate {
+    if !segment_should_animate(reduce_motion) {
         return crate::widgets::segmented_control(id_prefix, options, selected, p, on_select)
             .into_any_element();
     }

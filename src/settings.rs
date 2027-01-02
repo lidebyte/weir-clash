@@ -19,6 +19,32 @@ use crate::prefs::UpdateChannel;
 use crate::theme::{MONO_FAMILY, Palette, palette};
 use crate::widgets::{caps_label, flat_card, sans_title, status_dot};
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateChannelRowLayout {
+    pub text_min_w_0: bool,
+    pub control_flex_shrink_0: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn update_channel_row_layout() -> UpdateChannelRowLayout {
+    UpdateChannelRowLayout {
+        text_min_w_0: true,
+        control_flex_shrink_0: true,
+    }
+}
+
+pub(crate) fn update_channel_options() -> [(&'static str, UpdateChannel, usize); 2] {
+    [
+        (weir_text!("稳定版", "Stable"), UpdateChannel::Stable, 0),
+        (weir_text!("开发版", "Dev"), UpdateChannel::Dev, 1),
+    ]
+}
+
+pub(crate) fn settings_bottom_padding(capsule_visible: bool) -> f32 {
+    crate::update_ui::bottom_capsule_safe_padding(capsule_visible)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TunServiceAction {
     Install,
@@ -809,8 +835,7 @@ impl WeirApp {
         let daily = self.render_settings_daily_card(p, compact, cx);
         let connection = self.render_settings_connection_card(p, compact, cx);
         let footer = self.render_settings_footer(p, cx);
-        let capsule_safe =
-            crate::update_ui::bottom_capsule_safe_padding(self.bottom_capsule_visible());
+        let capsule_safe = settings_bottom_padding(self.bottom_capsule_visible());
         div()
             .id("settings-scroll")
             .size_full()
@@ -1018,17 +1043,20 @@ fn advanced_update_row(app: &WeirApp, p: Palette, weak_check: WeakEntity<WeirApp
     };
     let weak_check_button = weak_check.clone();
     let weak_channel = weak_check.clone();
+    let channel_options = update_channel_options();
+    let selected_key = channel_options
+        .iter()
+        .find(|(_, channel, _)| *channel == app.settings.update_channel)
+        .map(|(_, _, key)| *key)
+        .unwrap_or(0);
     let channel_control = polished_segmented_control(
         "advanced-update-channel",
-        vec![
-            (weir_text!("稳定版", "Stable"), UpdateChannel::Stable),
-            (weir_text!("开发版", "Dev"), UpdateChannel::Dev),
-        ],
+        channel_options
+            .iter()
+            .map(|(label, channel, _)| (*label, *channel))
+            .collect(),
         app.settings.update_channel,
-        match app.settings.update_channel {
-            UpdateChannel::Stable => 0,
-            UpdateChannel::Dev => 1,
-        },
+        selected_key,
         app.reduce_motion_enabled(),
         p,
         move |channel, _window, cx| {

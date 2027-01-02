@@ -1241,9 +1241,14 @@ mod tests {
             0,
             "RegisterWindowMessageW(TaskbarCreated) must return a valid message id"
         );
-        let source = include_str!("tray.rs");
-        assert!(source.contains("RegisterWindowMessageW"));
-        assert!(source.contains("TaskbarCreated"));
+        assert_eq!(
+            taskbar_created_message_id(),
+            taskbar_created_message_id(),
+            "TaskbarCreated registration must stay stable for the process lifetime"
+        );
+        let before = taskbar_created_generation();
+        let after = note_taskbar_created();
+        assert_eq!(after, before.wrapping_add(1));
 
         let mut last_generation = 7u64;
         let mut ready = true;

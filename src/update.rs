@@ -354,7 +354,7 @@ fn update_wake_state() -> &'static (Mutex<u64>, Condvar) {
     UPDATE_WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
-fn update_wake_generation() -> u64 {
+pub(crate) fn update_wake_generation() -> u64 {
     let (lock, _) = update_wake_state();
     *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -667,6 +667,17 @@ where
     (rx, tx)
 }
 
+fn prepare_download_engine(
+    engine: UpdateEngine,
+    build_channel: &str,
+    requested_track: UpdateTrack,
+) -> (UpdateEngine, UpdateTrack) {
+    (
+        engine.with_current_track(current_track_for_build_channel(build_channel)),
+        requested_track,
+    )
+}
+
 /// Spawns an explicit user-approved package download for one release. Progress
 /// and verification events flow through the same updater channel as checks.
 pub fn spawn_update_download(
@@ -705,9 +716,11 @@ pub fn spawn_update_download(
                 });
                 return;
             };
-            let engine = engine.with_current_track(current_track_for_build_channel(
+            let (engine, download_track) = prepare_download_engine(
+                engine,
                 weir_contract::build_info::BUILD_CHANNEL,
-            ));
+                track,
+            );
             log_update_lifecycle(
                 &log_home,
                 &format!(
@@ -738,7 +751,7 @@ pub fn spawn_update_download(
                 }
             };
             let outcome = engine.download_update_for_version_controlled(
-                track,
+                download_track,
                 proxy_port,
                 &version,
                 &progress,
@@ -968,6 +981,12 @@ pub fn boot_guard_summary() -> String {
     )
 }
 
+pub(crate) fn diagnostics_failure_toast_payload(err: &str) -> (String, String) {
+    let title = weir_text!("诊断导出失败", "Diagnostics export failed").to_string();
+    let copy = crate::error_copy::format_error_copy(&title, err, None, "DIAGNOSTICS_EXPORT_FAILED");
+    (title, copy)
+}
+
 impl WeirApp {
     pub(crate) fn export_diagnostics_now(&self, window: &Window) -> Result<PathBuf, String> {
         let home = crate::config::runtime_home();
@@ -1009,13 +1028,7 @@ impl WeirApp {
             }
             Err(err) => {
                 tracing::warn!(target: "weir::diagnostics", %err, "diagnostics export failed");
-                let title = weir_text!("诊断导出失败", "Diagnostics export failed");
-                let copy = crate::error_copy::format_error_copy(
-                    title,
-                    &err,
-                    None,
-                    "DIAGNOSTICS_EXPORT_FAILED",
-                );
+                let (title, copy) = diagnostics_failure_toast_payload(&err);
                 window.push_notification(
                     Notification::error(err)
                         .title(title)
@@ -1314,8 +1327,8 @@ impl WeirApp {
 mod tests {
     use super::{
         UpdateLoopConfig, UpdaterEvent, apply_outcome_view_to_slots,
-        current_track_for_build_channel, mock_update_outcome_view, read_prefs,
-        resolve_effective_mode, resolve_effective_track, secs_from_override,
+        current_track_for_build_channel, mock_update_outcome_view, prepare_download_engine,
+        read_prefs, resolve_effective_mode, resolve_effective_track, secs_from_override,
         spawn_update_loop_with, update_available_status, update_downloading_status,
         update_notes_caption, update_outcome_view, update_ready_status, updater_event_channel,
     };
@@ -2011,27 +2024,45 @@ mod tests {
 
     #[test]
     fn spawn_update_download_uses_the_selected_track() {
-        let source = include_str!("update.rs").replace("\r\n", "\n");
-        let start = source
-            .find("pub fn spawn_update_download(")
-            .expect("spawn_update_download definition");
-        let end = source[start..]
-            .find("fn read_prefs(")
-            .map(|offset| start + offset)
-            .expect("download function boundary");
-        let section = &source[start..end];
-        assert!(
-            section.contains("download_update_for_version_controlled(\n                track,"),
-            "download path must pass the selected track argument"
+        let dir = temp_update_dir("download-track");
+        std::fs::write(
+            dir.join("settings.json"),
+            br#"{"update_channel":"stable","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_effective_track(None, &read_prefs(&dir)),
+            UpdateTrack::Stable
         );
-        assert!(
-            !section.contains("UpdateTrack::Dev"),
-            "download path must not hardcode the Dev track"
+        std::fs::write(
+            dir.join("settings.json"),
+            br#"{"update_channel":"dev","update_channel_explicit":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_effective_track(None, &read_prefs(&dir)),
+            UpdateTrack::Dev
         );
-        assert!(
-            source.contains("pub(crate) fn resolved_update_track("),
-            "shared resolver must map prefs/build channel to the updater track"
+        let exe = dir.join("Weir.exe");
+        let (stable_engine, requested_stable) = prepare_download_engine(
+            fake_update_engine(&dir, &exe),
+            "stable",
+            UpdateTrack::Stable,
         );
+        assert_eq!(stable_engine.current_track, Some(UpdateTrack::Stable));
+        assert_eq!(requested_stable, UpdateTrack::Stable);
+        let (dev_engine, requested_dev) =
+            prepare_download_engine(fake_update_engine(&dir, &exe), "dev", UpdateTrack::Dev);
+        assert_eq!(dev_engine.current_track, Some(UpdateTrack::Dev));
+        assert_eq!(requested_dev, UpdateTrack::Dev);
+        let (_, requested_mismatch) =
+            prepare_download_engine(fake_update_engine(&dir, &exe), "dev", UpdateTrack::Stable);
+        assert_eq!(
+            requested_mismatch,
+            UpdateTrack::Stable,
+            "requested download track must not be replaced by the build channel"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

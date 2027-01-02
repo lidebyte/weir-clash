@@ -22,6 +22,8 @@ pub(crate) fn command_list_max_height(viewport_height: f32) -> f32 {
     (viewport_height - 220.0).clamp(180.0, 560.0)
 }
 
+pub(crate) const COMMAND_PALETTE_SHORTCUTS: [&str; 2] = ["ctrl-k", "ctrl-shift-p"];
+
 pub(crate) fn command_palette_open_allowed(console_open: bool, has_active_dialog: bool) -> bool {
     !console_open && !has_active_dialog
 }

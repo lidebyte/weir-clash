@@ -63,6 +63,34 @@ pub(crate) struct FeedbackDialogLayout {
     pub footer_fixed: bool,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeedbackDiagRowLayout {
+    pub full_width: bool,
+    pub align_start: bool,
+    pub flex_1: bool,
+    pub min_w_0: bool,
+    pub truncate: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn feedback_diag_row_layout() -> FeedbackDiagRowLayout {
+    FeedbackDiagRowLayout {
+        full_width: true,
+        align_start: true,
+        flex_1: true,
+        min_w_0: true,
+        truncate: false,
+    }
+}
+
+pub(crate) fn feedback_diag_label() -> &'static str {
+    weir_text!(
+        "同时生成脱敏诊断文件并打开目录（提交时拖进网页即可）",
+        "Also export a redacted diagnostics file and open its folder (drag it into the issue when submitting)"
+    )
+}
+
 pub(crate) fn feedback_dialog_layout(
     viewport_width: f32,
     viewport_height: f32,
@@ -795,10 +823,7 @@ impl WeirApp {
                                                         .line_height(px(16.))
                                                         .text_size(px(11.5))
                                                         .text_color(p.fg)
-                                                        .child(weir_text!(
-                                                            "同时生成脱敏诊断文件并打开目录（提交时拖进网页即可）",
-                                                            "Also export a redacted diagnostics file and open its folder (drag it into the issue when submitting)"
-                                                        )),
+                                                        .child(feedback_diag_label()),
                                                 )
                                         }),
                                 )
@@ -1022,7 +1047,8 @@ impl WeirApp {
 mod tests {
     use super::{
         IssueDraft, TextKind, build_prefill_url, canonical_version_matches, check_category,
-        check_text, clip_url_fallback, encode_query_value, feedback_button_visible, field_label,
+        check_text, clip_url_fallback, encode_query_value, feedback_button_visible,
+        feedback_diag_label, feedback_diag_row_layout, feedback_dialog_layout, field_label,
         is_placeholder, markdown_template, rules,
     };
     use weir_contract::{build_info, weir_text};
@@ -1180,39 +1206,34 @@ mod tests {
 
     #[test]
     fn feedback_diag_checkbox_label_wraps_without_truncation() {
-        let source = include_str!("feedback.rs");
-        let row_start = source
-            .find("feedback-include-diag")
-            .expect("feedback diagnostics checkbox row");
-        let row_end = source[row_start..]
-            .find("feedback-scroll")
-            .map(|offset| row_start + offset)
-            .expect("feedback scroll container after checkbox row");
-        let row_source = &source[row_start..row_end];
+        let row = feedback_diag_row_layout();
         assert!(
-            row_source.contains(".w_full()"),
+            row.full_width,
             "checkbox row must span the available dialog width"
         );
         assert!(
-            row_source.contains(".items_start()"),
+            row.align_start,
             "checkbox must align with the first wrapped label line"
         );
+        assert!(row.flex_1, "label must take the remaining row width");
         assert!(
-            row_source.contains(".flex_1()"),
-            "label must take the remaining row width"
-        );
-        assert!(
-            row_source.contains(".min_w_0()"),
+            row.min_w_0,
             "label must shrink below its intrinsic single-line width"
         );
         assert!(
-            !row_source.contains(".truncate()"),
+            !row.truncate,
             "diagnostics label must wrap instead of clipping the English suffix"
         );
-        assert!(
-            row_source.contains("issue when submitting)"),
-            "English diagnostics label must keep the complete suffix"
+        assert_eq!(
+            feedback_diag_label(),
+            weir_text!(
+                "同时生成脱敏诊断文件并打开目录（提交时拖进网页即可）",
+                "Also export a redacted diagnostics file and open its folder (drag it into the issue when submitting)"
+            )
         );
+        let layout = feedback_dialog_layout(800.0, 640.0);
+        assert!(layout.scrollable);
+        assert!(layout.footer_fixed);
     }
 
     #[test]

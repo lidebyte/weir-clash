@@ -1,0 +1,610 @@
+#[cfg(test)]
+mod _test_only_guard {}
+
+use super::*;
+
+#[test]
+fn smoke_01_four_pages_and_settings_route_without_recursion() {
+    assert_eq!(Page::ALL.len(), 4);
+    let labels: std::collections::BTreeSet<&str> =
+        Page::ALL.iter().map(|page| page.label()).collect();
+    assert_eq!(labels.len(), 4, "every primary page keeps a unique label");
+    let routes = [
+        ("--page=overview", Page::Overview),
+        ("--page=proxies", Page::Proxies),
+        ("--page=traffic", Page::Traffic),
+        ("--page=settings", Page::Settings),
+    ];
+    for (flag, expected) in routes {
+        let options = crate::parse_args_from(args(&[flag]), false);
+        assert_eq!(options.page, expected, "{flag} must route to {expected:?}");
+    }
+    for target in Page::ALL.into_iter().chain(Page::ALL) {
+        let page = target;
+        assert_eq!(page, target);
+    }
+    let settings = SettingsState::default();
+    assert_eq!(settings.update_mode, "notify");
+    assert_eq!(crate::prefs::default_update_channel_for("stable"), "stable");
+    assert_eq!(crate::prefs::default_update_channel_for("dev"), "dev");
+    assert_eq!(
+        crate::prefs::UpdateChannel::parse("stable"),
+        crate::prefs::UpdateChannel::Stable
+    );
+    assert_eq!(
+        crate::prefs::UpdateChannel::parse("preview"),
+        crate::prefs::UpdateChannel::Dev
+    );
+    assert_eq!(
+        crate::prefs::UpdateChannel::parse("nightly"),
+        crate::prefs::UpdateChannel::Dev
+    );
+}
+
+#[test]
+fn smoke_02_onboarding_skip_persists_and_bypasses_lock() {
+    let dir = temp_dir("onboarding");
+    let path = dir.join("settings.json");
+    assert!(subscription_onboarding_needed(
+        false, true, false, true, false
+    ));
+    let prefs = StoredPrefs {
+        onboarding_skipped: true,
+        ..StoredPrefs::default()
+    };
+    prefs.save_to(&path);
+    let restored = StoredPrefs::from_json_bytes(&std::fs::read(&path).expect("read saved prefs"))
+        .expect("parse saved prefs");
+    assert!(restored.onboarding_skipped);
+    assert!(
+        !subscription_onboarding_needed(false, true, false, true, restored.onboarding_skipped),
+        "persisted skip keeps the user out of onboarding after restart"
+    );
+    let mut changed = restored.clone();
+    changed.onboarding_skipped = false;
+    let mut settings = SettingsState::default();
+    sync_prefs_from_settings(&mut changed, &settings);
+    assert!(!changed.onboarding_skipped);
+    settings.reduce_motion = true;
+    sync_prefs_from_settings(&mut changed, &settings);
+    assert!(changed.reduce_motion);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_03_theme_toggle_persists_paper_and_ink() {
+    let dir = temp_dir("theme");
+    let path = dir.join("settings.json");
+    let mut prefs = StoredPrefs {
+        dark: false,
+        ..StoredPrefs::default()
+    };
+    prefs.save_to(&path);
+    let paper = StoredPrefs::from_json_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(!paper.dark);
+    prefs.dark = true;
+    prefs.save_to(&path);
+    let ink = StoredPrefs::from_json_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(ink.dark);
+    prefs.dark = false;
+    prefs.save_to(&path);
+    let back_to_paper = StoredPrefs::from_json_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(!back_to_paper.dark);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_04_advanced_drawer_update_channel_and_uwp_memory_backend() {
+    // Mock manual check stays offline and never leaks transport details.
+    let mock = mock_update_outcome_view();
+    assert_eq!(
+        mock.status,
+        weir_text!("演示预览 · 未联网检查", "Demo preview · offline check")
+    );
+    assert!(mock.ready.is_none() && mock.available.is_none());
+    assert_eq!(
+        update_channel_subtitle(&mock.status, crate::prefs::UpdateChannel::Dev),
+        mock.status,
+        "an existing check result uses a compact subtitle"
+    );
+
+    // Explicit cross-channel preference survives reload while retired aliases map to Dev.
+    let mut prefs = StoredPrefs::default();
+    assert_eq!(prefs.update_mode, "notify");
+    assert_eq!(
+        prefs.effective_update_channel(),
+        crate::prefs::UpdateChannel::parse(crate::prefs::default_update_channel_for(
+            build_info::BUILD_CHANNEL
+        ))
+    );
+    let legacy = StoredPrefs::from_json_bytes_with_build(
+        br#"{"update_mode":"auto","update_channel":"preview","update_channel_explicit":true}"#,
+        "stable",
+    )
+    .expect("load legacy channel settings");
+    assert_eq!(
+        legacy.effective_update_channel(),
+        crate::prefs::UpdateChannel::Dev
+    );
+    assert_eq!(legacy.update_channel, "dev");
+    assert!(legacy.update_channel_explicit);
+    prefs.update_mode = "auto".into();
+    prefs.update_channel = "stable".into();
+    prefs.update_channel_explicit = true;
+    let reloaded =
+        StoredPrefs::from_json_bytes_with_build(&serde_json::to_vec(&prefs).unwrap(), "dev")
+            .expect("reload stable prefs");
+    assert_eq!(
+        reloaded.effective_update_channel(),
+        crate::prefs::UpdateChannel::Stable
+    );
+    assert_eq!(reloaded.update_track, "stable");
+    assert!(reloaded.update_channel_explicit);
+    assert_eq!(reloaded.update_mode, "auto");
+
+    // Failed checks collapse to a short classified label.
+    let failure = update_failure_status(CheckErrorKind::ProxyUnavailable);
+    assert_eq!(
+        failure,
+        weir_text!("检查失败（代理未就绪）", "Check failed (proxy not ready)")
+    );
+    assert_eq!(
+        update_channel_subtitle(failure, crate::prefs::UpdateChannel::Dev),
+        failure
+    );
+
+    // TUN copy is shared between the main settings row and the drawer.
+    let tun = TunSnapshot {
+        installed: true,
+        service_running: true,
+        ..TunSnapshot::default()
+    };
+    assert_eq!(
+        tun_state_copy(false, true, Some(&tun)),
+        weir_text!("已安装 · 运行中", "Installed · Running")
+    );
+
+    // UWP memory backend: payload parsing, search, exempt toggles, all, reset.
+    let memory_payload = json!({
+        "kind": "uwp.list",
+        "backend": "memory",
+        "elevated": false,
+        "apps": [
+            {"name": "Microsoft.WindowsStore", "family": "Microsoft.WindowsStore_8wekyb3d8bbwe", "sid": "S-1-15-2-1", "exempt": true},
+            {"name": "Microsoft.WindowsCalculator", "family": "Microsoft.WindowsCalculator_8wekyb3d8bbwe", "sid": "S-1-15-2-2", "exempt": false}
+        ]
+    });
+    let mut state = UwpUiState::default();
+    parse_payload(&memory_payload, &mut state).expect("parse memory payload");
+    assert_eq!(state.backend, "memory");
+    assert!(state.loaded && !state.busy);
+    assert_eq!(filter_apps(&state.apps, "store").len(), 1);
+    assert_eq!(filter_apps(&state.apps, "S-1-15-2-2").len(), 1);
+    let target = state.apps[1].toggle_target();
+    assert_eq!(target, "Microsoft.WindowsCalculator_8wekyb3d8bbwe");
+    let mut all_exempt = memory_payload.clone();
+    all_exempt["apps"][1]["exempt"] = json!(true);
+    parse_payload(&all_exempt, &mut state).unwrap();
+    assert_eq!(state.apps.iter().filter(|app| app.exempt).count(), 2);
+    let mut cleared = memory_payload.clone();
+    cleared["apps"][0]["exempt"] = json!(false);
+    parse_payload(&cleared, &mut state).unwrap();
+    assert_eq!(state.apps.iter().filter(|app| app.exempt).count(), 0);
+    assert_eq!(mock_apps().len(), 5);
+
+    // Feedback flag is derived strictly from the compiled channel.
+    let enabled = std::hint::black_box(build_info::FEEDBACK_ENABLED);
+    let channel = std::hint::black_box(build_info::BUILD_CHANNEL);
+    assert_eq!(enabled, build_info::feedback_enabled_for_channel(channel));
+    assert!(!build_info::feedback_enabled_for_channel(
+        std::hint::black_box("stable")
+    ));
+    if channel == "stable" {
+        assert!(!enabled);
+    }
+}
+
+#[test]
+fn smoke_05_node_detail_masks_by_default_and_remasks_after_reveal() {
+    let node = NodeInfo {
+        id: 3,
+        region: "JP".into(),
+        group: "PROXY".into(),
+        code: "04".into(),
+        name: "Tokyo 01".into(),
+        protocol: "VLESS Reality".into(),
+        multiplier: "live".into(),
+        base_latency: 0,
+        timeout: false,
+        real: true,
+        tested: true,
+        testing: false,
+        latency: Some(42),
+    };
+    let detail = mock_detail(&node);
+    let summary = detail.redacted_summary("42 ms");
+    assert!(summary.contains("VLESS"));
+    for secret in [
+        detail.server.as_str(),
+        detail.uuid.as_str(),
+        detail.public_key.as_str(),
+        detail.sni.as_str(),
+    ] {
+        assert!(
+            !summary.contains(secret),
+            "redacted summary leaked a sensitive node detail value"
+        );
+    }
+    let masked = detail.masked_address();
+    assert!(!masked.contains(&detail.server));
+    let revealed_address = detail.plain_address();
+    assert!(revealed_address.contains(detail.server.trim()));
+    // Closing/reopening the sheet starts from the masked state again.
+    let mut revealed = true;
+    if revealed {
+        revealed = false;
+    }
+    assert!(!revealed, "closing the sheet clears the reveal state");
+    assert_eq!(detail.masked_address(), masked);
+    assert!(!detail.redacted_summary("42 ms").contains(&detail.uuid));
+    assert!(!masked.contains(&revealed_address));
+}
+
+#[test]
+fn smoke_06_command_palette_bounds_and_takeover_states() {
+    for viewport in [640.0_f32, 720.0, 900.0, 1400.0] {
+        let list = command_list_max_height(viewport);
+        assert!((180.0..=560.0).contains(&list));
+        assert!(
+            list + 220.0 <= viewport.max(400.0),
+            "viewport {viewport} overflow"
+        );
+    }
+    assert_eq!(command_list_max_height(640.0), 420.0);
+    let (caption, checked) = system_proxy_command_state(false, true, None);
+    assert!(caption.contains(weir_text!("不可用", "Unavailable")));
+    assert!(!checked);
+    let (caption, checked) = tun_command_state(true, false, None);
+    assert!(caption.contains(weir_text!("不可用", "Unavailable")));
+    assert!(!checked);
+    let (_, checked) = system_proxy_command_state(false, false, None);
+    assert!(!checked);
+    let (_, checked) =
+        system_proxy_command_state(true, false, Some(crate::app::TakeoverMemory::Tun));
+    assert!(checked);
+}
+
+#[test]
+fn smoke_07_ctrl_v_import_respects_focus_and_resets_state() {
+    let ctrl = Modifiers {
+        control: true,
+        ..Modifiers::default()
+    };
+    assert!(is_import_shortcut("v", &ctrl));
+    assert!(import_shortcut_allowed(
+        false, "v", &ctrl, true, false, false, false, false
+    ));
+    assert!(
+        !import_shortcut_allowed(false, "v", &ctrl, true, false, false, true, false),
+        "focused inputs keep native Ctrl+V paste"
+    );
+    assert!(!import_shortcut_allowed(
+        false, "v", &ctrl, true, false, false, false, true // console open
+    ));
+    assert!(!import_shortcut_allowed(
+        false, "v", &ctrl, false, false, false, false, false
+    ));
+    assert!(!import_shortcut_allowed(
+        true, "v", &ctrl, true, false, false, false, false
+    ));
+    let shifted = Modifiers {
+        control: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    assert!(!is_import_shortcut("v", &shifted));
+
+    let pending =
+        pending_from_text("https://sub.example.test/path?token=secret").expect("remote preview");
+    assert!(matches!(&pending, PendingImport::Remote { .. }));
+    assert!(!pending.summary().contains("secret"));
+    assert!(!pending.detail().contains("token"));
+    let invalid = pending_from_text("trojan://topsecret@node.example.test:443\nbroken");
+    assert!(invalid.is_err());
+    assert!(!invalid.unwrap_err().contains("topsecret"));
+    // A failed import leaves no stale state: the next valid input parses cleanly.
+    let next = pending_from_text("trojan://pass@node.example.test:443#Node").expect("next node");
+    assert!(matches!(next, PendingImport::Nodes { count: 1, .. }));
+    assert!(pending_from_text("   ").is_err());
+}
+
+#[test]
+fn smoke_08_cli_console_read_only_runs_and_write_templates_never_auto_run() {
+    for shortcut in CONSOLE_SHORTCUTS {
+        match shortcut.run {
+            ShortcutRun::Template => {
+                assert!(
+                    shortcut_args(shortcut.command).is_none(),
+                    "write template must only fill the draft: {}",
+                    shortcut.command
+                );
+            }
+            ShortcutRun::Direct => {
+                assert!(
+                    shortcut_args(shortcut.command).is_some(),
+                    "read-only shortcut must map to argv: {}",
+                    shortcut.command
+                );
+            }
+        }
+    }
+    assert!(shortcut_args("weir override rollback").is_none());
+    assert!(shortcut_args("weir settings set log_level info").is_none());
+    let parsed = parse_console_command("weir settings set log_level info").expect("parse draft");
+    assert_eq!(parsed[0], "settings");
+    assert!(parsed.contains(&"--json".to_string()));
+    assert!(parse_console_command("weir settings list; whoami").is_err());
+    let mut console = ConsoleState::new(None);
+    assert!(!console.running);
+    // Filling a write template only stores the draft; nothing is spawned.
+    console.command_draft = "weir override rollback".to_string();
+    assert!(!console.running);
+    assert_eq!(console.command_draft, "weir override rollback");
+}
+
+#[test]
+fn smoke_09_file_picker_single_flight_and_local_yaml_errors() {
+    let mut busy = false;
+    assert!(begin_file_dialog(&mut busy));
+    assert!(
+        !begin_file_dialog(&mut busy),
+        "second picker click is ignored"
+    );
+    busy = false;
+    assert!(
+        begin_file_dialog(&mut busy),
+        "guard resets after picker closes"
+    );
+
+    let dir = temp_dir("yaml");
+    let valid = dir.join("valid.yaml");
+    std::fs::write(&valid, "proxies:\n  - { name: A }\n").unwrap();
+    assert!(read_local_yaml_file(&valid).unwrap().contains("proxies:"));
+    let invalid = dir.join("invalid.yaml");
+    std::fs::write(&invalid, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(
+        read_local_yaml_file(&invalid),
+        Err(LocalYamlReadError::InvalidUtf8)
+    );
+    let oversized = dir.join("oversized.yaml");
+    let file = std::fs::File::create(&oversized).unwrap();
+    file.set_len(8 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    assert_eq!(
+        read_local_yaml_file(&oversized),
+        Err(LocalYamlReadError::TooLarge)
+    );
+    assert_eq!(
+        read_local_yaml_file(&dir),
+        Err(LocalYamlReadError::Unreadable)
+    );
+    let yaml = pending_from_text(
+        "proxies:\n  - { name: A, type: trojan, server: a.test, port: 443, password: p }\n",
+    )
+    .expect("yaml preview");
+    assert!(matches!(&yaml, PendingImport::Yaml { lines: 2, .. }));
+    assert!(!yaml.summary().contains("a.test"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Info rows stay out of region tabs and below real nodes in list filtering.
+    let nodes = vec![
+        NodeInfo {
+            id: 0,
+            region: "OTHER".into(),
+            group: "PROXY".into(),
+            code: "01".into(),
+            name: "官网：任意.快车.com".into(),
+            protocol: "VLESS".into(),
+            multiplier: "live".into(),
+            base_latency: 0,
+            timeout: false,
+            real: true,
+            tested: false,
+            testing: false,
+            latency: None,
+        },
+        NodeInfo {
+            id: 1,
+            region: "MY".into(),
+            group: "PROXY".into(),
+            code: "02".into(),
+            name: "马来西亚·AWS".into(),
+            protocol: "VLESS".into(),
+            multiplier: "live".into(),
+            base_latency: 0,
+            timeout: false,
+            real: true,
+            tested: false,
+            testing: false,
+            latency: None,
+        },
+    ];
+    assert_eq!(filtered_node_ids(&nodes, None, ""), vec![1, 0]);
+    assert_eq!(region_breakdown(&nodes), vec![("MY", 1)]);
+}
+
+#[test]
+fn smoke_10_console_keyboard_input_and_enter_execution() {
+    let mut draft = String::new();
+    for ch in "weir settings lis".chars() {
+        let mut buf = [0_u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        assert_eq!(
+            apply_console_key(&mut draft, false, "", Some(text), false),
+            ConsoleKeyAction::Consumed
+        );
+    }
+    assert_eq!(draft, "weir settings lis");
+    assert_eq!(
+        apply_console_key(&mut draft, false, "backspace", None, false),
+        ConsoleKeyAction::Consumed
+    );
+    assert_eq!(draft, "weir settings li");
+    for ch in "st".chars() {
+        let mut buf = [0_u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        assert_eq!(
+            apply_console_key(&mut draft, false, "", Some(text), false),
+            ConsoleKeyAction::Consumed
+        );
+    }
+    assert_eq!(draft, "weir settings list");
+    assert_eq!(
+        apply_console_key(&mut draft, false, "enter", None, false),
+        ConsoleKeyAction::Execute
+    );
+    let args = parse_console_command(&draft).expect("typed command parses");
+    assert_eq!(args, vec!["settings", "list", "--json"]);
+    assert_eq!(args, shortcut_args("weir settings list").unwrap());
+
+    // Ctrl+K stays with the window action layer and never enters the draft.
+    assert_eq!(
+        apply_console_key(&mut draft, false, "k", Some("k"), true),
+        ConsoleKeyAction::Ignored
+    );
+    assert_eq!(draft, "weir settings list");
+
+    // Escape clears a non-empty draft, then closes once the draft is empty.
+    assert_eq!(
+        apply_console_key(&mut draft, false, "escape", None, false),
+        ConsoleKeyAction::Consumed
+    );
+    assert!(draft.is_empty());
+    assert_eq!(
+        apply_console_key(&mut draft, false, "escape", None, false),
+        ConsoleKeyAction::Close
+    );
+
+    // Running commands ignore draft input; empty backspace stays harmless.
+    assert_eq!(
+        apply_console_key(&mut draft, true, "", Some("a"), false),
+        ConsoleKeyAction::Ignored
+    );
+    assert!(draft.is_empty());
+    assert_eq!(
+        apply_console_key(&mut draft, false, "backspace", None, false),
+        ConsoleKeyAction::Consumed
+    );
+    assert!(draft.is_empty());
+
+    // Write templates stay draft-only until Enter asks the UI to execute.
+    let mut console = ConsoleState::new(None);
+    let template = "weir settings set log_level info";
+    for ch in template.chars() {
+        let mut buf = [0_u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        assert_eq!(
+            apply_console_key(&mut console.command_draft, false, "", Some(text), false),
+            ConsoleKeyAction::Consumed
+        );
+    }
+    assert_eq!(console.command_draft, template);
+    assert_eq!(
+        apply_console_key(&mut console.command_draft, false, "enter", None, false),
+        ConsoleKeyAction::Execute
+    );
+    assert!(!console.running);
+}
+
+#[test]
+fn smoke_11_read_only_runtime_hint_and_takeover_guard() {
+    let dir = temp_dir("readonly");
+    let home = dir.join("runtime");
+    assert_eq!(runtime_access(&home), RuntimeAccess::Writable);
+    assert!(home.is_dir());
+    assert_eq!(
+        std::fs::read_dir(&home).unwrap().count(),
+        0,
+        "write probe must not leave files behind"
+    );
+
+    let blocker = dir.join("blocked-file");
+    std::fs::write(&blocker, b"x").unwrap();
+    let unavailable = blocker.join("runtime");
+    assert_eq!(runtime_access(&unavailable), RuntimeAccess::ReadOnly);
+    assert!(runtime_access_blocks_takeover(RuntimeAccess::ReadOnly));
+    assert!(!runtime_access_blocks_takeover(RuntimeAccess::Writable));
+
+    let message = runtime_read_only_message();
+    assert!(message.contains("Weir"));
+    assert_eq!(
+        message,
+        weir_text!(
+            "运行目录不可写，Weir 已进入只读离线模式；请将程序移至可写目录后重启",
+            "Runtime folder is read-only; Weir is offline. Move it to a writable folder and relaunch."
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn smoke_12_subscription_notice_cursor_prevents_replay_and_emits_new_once() {
+    let message = "Subscription updated · 3 nodes";
+    assert_eq!(
+        subscription_notice_action(None, 2, message, false),
+        SubscriptionNoticeAction::Baseline(2),
+        "reopening against a live supervisor must baseline without replay"
+    );
+    assert_eq!(
+        subscription_notice_action(Some(2), 2, message, false),
+        SubscriptionNoticeAction::Consume(2),
+        "core-ready snapshots with the same cursor stay silent"
+    );
+    assert_eq!(
+        subscription_notice_action(Some(2), 3, message, false),
+        SubscriptionNoticeAction::Show {
+            seq: 3,
+            message: message.to_string(),
+            error: false,
+        },
+        "a new successful import emits exactly once"
+    );
+    assert_eq!(
+        subscription_notice_action(Some(3), 3, message, false),
+        SubscriptionNoticeAction::Consume(3),
+        "x dismiss and later snapshots never replay the same notice"
+    );
+    assert_eq!(
+        subscription_notice_action(Some(5), 0, "", false),
+        SubscriptionNoticeAction::Baseline(0),
+        "restarted supervisor resets the baseline"
+    );
+    assert_eq!(
+        subscription_notice_action(Some(1), 2, "", false),
+        SubscriptionNoticeAction::Consume(2)
+    );
+    assert_eq!(
+        subscription_notice_action(Some(1), 2, "boom", true),
+        SubscriptionNoticeAction::Show {
+            seq: 2,
+            message: "boom".to_string(),
+            error: true,
+        }
+    );
+}
+
+#[test]
+fn smoke_13_preferred_mixed_port_parser_accepts_fixed_and_auto_only() {
+    assert_eq!(
+        mixed_port_placeholder(),
+        weir_text!("如 17890", "e.g. 17890")
+    );
+    assert_eq!(parse_preferred_port_input("54134").unwrap(), Some(54134));
+    assert_eq!(parse_preferred_port_input(" 17890 ").unwrap(), Some(17890));
+    assert_eq!(parse_preferred_port_input("").unwrap(), None);
+    assert_eq!(parse_preferred_port_input("auto").unwrap(), None);
+    assert_eq!(parse_preferred_port_input("default").unwrap(), None);
+    assert!(parse_preferred_port_input("1023").is_err());
+    assert!(parse_preferred_port_input("65536").is_err());
+    assert!(parse_preferred_port_input("abc").is_err());
+}

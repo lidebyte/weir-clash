@@ -2,6 +2,7 @@
 //! Every action spawns the real `weir.exe` binary and streams its stdout /
 //! stderr; the UI never duplicates audit/ai business logic.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
@@ -144,6 +145,20 @@ pub(crate) fn filtered_console_lines(
             ConsoleFilter::Issues => console_line_is_issue(line.kind),
         })
         .collect()
+}
+
+pub(crate) fn console_copy_scope(
+    target: ConsoleCopyTarget,
+    current: ConsoleFilter,
+) -> (ConsoleFilter, &'static str) {
+    match target {
+        ConsoleCopyTarget::All => (ConsoleFilter::All, "all"),
+        ConsoleCopyTarget::Issues => (ConsoleFilter::Issues, "issues"),
+        ConsoleCopyTarget::Current => match current {
+            ConsoleFilter::All => (ConsoleFilter::All, "all"),
+            ConsoleFilter::Issues => (ConsoleFilter::Issues, "issues"),
+        },
+    }
 }
 
 pub(crate) fn console_export_text(lines: &[ConsoleLine], filter: ConsoleFilter) -> String {
@@ -460,6 +475,23 @@ pub(crate) fn apply_console_key(
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ConsoleViewSnapshot {
+    pub indices: Arc<[usize]>,
+    pub stats: ConsoleStats,
+    pub has_issues: bool,
+}
+
+struct ConsoleViewCache {
+    valid: bool,
+    lines_revision: u64,
+    filter: ConsoleFilter,
+    indices: Arc<[usize]>,
+    stats: ConsoleStats,
+    has_issues: bool,
+    recomputes: u64,
+}
+
 pub struct ConsoleState {
     pub(crate) module: ConsoleModule,
     pub(crate) filter: ConsoleFilter,
@@ -472,6 +504,8 @@ pub struct ConsoleState {
     pub(crate) history: ConsoleHistory,
     pub(crate) running: bool,
     pub(crate) lines: Vec<ConsoleLine>,
+    lines_revision: u64,
+    view_cache: RefCell<ConsoleViewCache>,
     pub(crate) scroll: ScrollHandle,
     pub(crate) stage_status: BTreeMap<String, String>,
     pub(crate) mini_log: Vec<String>,
@@ -502,6 +536,16 @@ impl ConsoleState {
             history: ConsoleHistory::default(),
             running: false,
             lines: Vec::new(),
+            lines_revision: 0,
+            view_cache: RefCell::new(ConsoleViewCache {
+                valid: false,
+                lines_revision: 0,
+                filter: ConsoleFilter::All,
+                indices: Arc::from([]),
+                stats: ConsoleStats::default(),
+                has_issues: false,
+                recomputes: 0,
+            }),
             scroll: ScrollHandle::new(),
             stage_status: BTreeMap::new(),
             mini_log: vec![
@@ -527,6 +571,7 @@ impl ConsoleState {
 
     pub(crate) fn clear_output(&mut self) {
         self.lines.clear();
+        self.lines_revision = self.lines_revision.wrapping_add(1);
         self.stage_status.clear();
         self.last_result = None;
         self.last_error = None;
@@ -571,7 +616,44 @@ impl ConsoleState {
             let overflow = self.lines.len() - 400;
             self.lines.drain(0..overflow);
         }
+        self.lines_revision = self.lines_revision.wrapping_add(1);
         self.scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn cached_view(&self) -> ConsoleViewSnapshot {
+        let mut cache = self.view_cache.borrow_mut();
+        if !cache.valid
+            || cache.lines_revision != self.lines_revision
+            || cache.filter != self.filter
+        {
+            let stats = console_stats(&self.lines);
+            let mut has_issues = false;
+            let mut indices = Vec::with_capacity(self.lines.len());
+            for (ix, line) in self.lines.iter().enumerate() {
+                let issue = console_line_is_issue(line.kind);
+                has_issues |= issue;
+                if self.filter == ConsoleFilter::All || issue {
+                    indices.push(ix);
+                }
+            }
+            cache.valid = true;
+            cache.lines_revision = self.lines_revision;
+            cache.filter = self.filter;
+            cache.indices = Arc::from(indices);
+            cache.stats = stats;
+            cache.has_issues = has_issues;
+            cache.recomputes = cache.recomputes.wrapping_add(1);
+        }
+        ConsoleViewSnapshot {
+            indices: Arc::clone(&cache.indices),
+            stats: cache.stats,
+            has_issues: cache.has_issues,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_cache_recomputes(&self) -> u64 {
+        self.view_cache.borrow().recomputes
     }
 
     pub(crate) fn push_mini(&mut self, text: impl Into<String>) {
@@ -1511,14 +1593,7 @@ impl WeirApp {
         let Some(console) = self.console.as_ref() else {
             return false;
         };
-        let (filter, key) = match target {
-            ConsoleCopyTarget::All => (ConsoleFilter::All, "all"),
-            ConsoleCopyTarget::Issues => (ConsoleFilter::Issues, "issues"),
-            ConsoleCopyTarget::Current => match console.filter {
-                ConsoleFilter::All => (ConsoleFilter::All, "all"),
-                ConsoleFilter::Issues => (ConsoleFilter::Issues, "issues"),
-            },
-        };
+        let (filter, key) = console_copy_scope(target, console.filter);
         let text = console_export_text(&console.lines, filter);
         if text.is_empty() {
             return false;
@@ -2388,5 +2463,40 @@ mod tests {
         assert_eq!(draft, "partial");
         assert!(!history.navigate("down", &mut draft));
         assert!(!history.navigate("left", &mut draft));
+    }
+    #[test]
+    fn cached_console_view_reuses_shared_indices_and_invalidates() {
+        use super::{ConsoleFilter, ConsoleState, LineKind};
+        use std::sync::Arc;
+
+        let mut state = ConsoleState::new(None);
+        state.push_line(LineKind::Pass, "PASS connectivity");
+        state.push_line(LineKind::Fail, "FAIL timeout");
+        let first = state.cached_view();
+        assert_eq!(first.indices.as_ref(), &[0, 1]);
+        assert_eq!(first.stats.pass, 1);
+        assert_eq!(first.stats.fail, 1);
+        let count = state.view_cache_recomputes();
+        let second = state.cached_view();
+        assert!(Arc::ptr_eq(&first.indices, &second.indices));
+        assert_eq!(state.view_cache_recomputes(), count);
+
+        state.filter = ConsoleFilter::Issues;
+        let issues = state.cached_view();
+        assert_eq!(issues.indices.as_ref(), &[1]);
+        assert!(issues.has_issues);
+        assert!(!Arc::ptr_eq(&first.indices, &issues.indices));
+        assert_eq!(state.view_cache_recomputes(), count + 1);
+
+        state.push_line(LineKind::Warn, "WARN");
+        let after_push = state.cached_view();
+        assert_eq!(after_push.indices.as_ref(), &[1, 2]);
+        assert_eq!(state.view_cache_recomputes(), count + 2);
+
+        state.clear_output();
+        let empty = state.cached_view();
+        assert!(empty.indices.is_empty());
+        assert!(!empty.has_issues);
+        assert_eq!(state.view_cache_recomputes(), count + 3);
     }
 }

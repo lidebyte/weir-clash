@@ -16,8 +16,7 @@ use weir_contract::weir_text;
 use crate::app::{WeirApp, is_compact};
 use crate::console::{
     AI_TARGET_DEFS, AUDIT_CHECK_DEFS, CONSOLE_SHORTCUTS, ConsoleCopyTarget, ConsoleFilter,
-    ConsoleModule, LineKind, ShortcutRun, console_line_is_issue, console_stats,
-    filtered_console_lines, preview_lines,
+    ConsoleModule, LineKind, ShortcutRun, preview_lines,
 };
 use crate::theme::{MONO_FAMILY, Palette, SANS_FAMILY, palette, tnum};
 
@@ -31,7 +30,7 @@ const AUDIT_OPTIONS: [&str; 4] = [
     weir_text!("出口纯净度", "Egress quality"),
 ];
 
-fn line_color(kind: LineKind, p: Palette) -> Hsla {
+pub(crate) fn line_color(kind: LineKind, p: Palette) -> Hsla {
     match kind {
         LineKind::Command | LineKind::Summary => p.fg,
         LineKind::Info => p.muted,
@@ -43,7 +42,7 @@ fn line_color(kind: LineKind, p: Palette) -> Hsla {
     }
 }
 
-fn status_color(status: &str, p: Palette) -> Hsla {
+pub(crate) fn status_color(status: &str, p: Palette) -> Hsla {
     match status {
         "PASS" | "REACHABLE" | "DONE" => p.green,
         "WARN" | "RISK" | "DEGRADED" | "SKIP" | "LEAK" => p.amber,
@@ -804,13 +803,11 @@ impl WeirApp {
         let Some(console) = self.console.as_ref() else {
             return card_surface(p).flex_1().min_w_0().h_full();
         };
-        let stats = console_stats(&console.lines);
+        let view = console.cached_view();
+        let stats = view.stats;
         let filter = console.filter;
         let has_lines = !console.lines.is_empty();
-        let has_issues = console
-            .lines
-            .iter()
-            .any(|line| console_line_is_issue(line.kind));
+        let has_issues = view.has_issues;
         let has_report = console.report_path.is_some();
         let copied_all = console.copy_feedback_matches("all");
         let copied_issues = console.copy_feedback_matches("issues");
@@ -1073,8 +1070,7 @@ impl WeirApp {
                 );
         }
 
-        let visible = filtered_console_lines(&console.lines, filter);
-        if visible.is_empty() {
+        if view.indices.is_empty() {
             let message = if has_lines && filter == ConsoleFilter::Issues {
                 weir_text!("当前视图没有异常项", "No issues in the current view")
             } else {
@@ -1106,10 +1102,10 @@ impl WeirApp {
                     ),
             );
         } else {
-            for (ix, line) in console.lines.iter().enumerate() {
-                if filter == ConsoleFilter::Issues && !console_line_is_issue(line.kind) {
+            for &ix in view.indices.iter() {
+                let Some(line) = console.lines.get(ix) else {
                     continue;
-                }
+                };
                 let key = format!("line:{ix}");
                 let copied = console.copy_feedback_matches(&key);
                 let weak_line = cx.weak_entity();

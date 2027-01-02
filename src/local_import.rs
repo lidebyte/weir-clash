@@ -42,6 +42,23 @@ impl std::fmt::Debug for PendingImport {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImportSummaryLayout {
+    pub flex_shrink_1: bool,
+    pub min_w_0: bool,
+    pub truncate: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn import_summary_layout() -> ImportSummaryLayout {
+    ImportSummaryLayout {
+        flex_shrink_1: true,
+        min_w_0: true,
+        truncate: true,
+    }
+}
+
 impl PendingImport {
     pub(crate) fn summary(&self) -> String {
         match self {

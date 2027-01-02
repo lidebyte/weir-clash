@@ -18,6 +18,7 @@ mod console_ui;
 mod dot_matrix_loader;
 mod error_copy;
 mod feedback;
+mod lazy_slot;
 mod live_rates;
 mod local_import;
 mod mock;
@@ -298,14 +299,25 @@ fn main() {
         })
         .detach();
         tracing::info!(target: "weir::shell", "Weir shell starting (contract v1)");
-        cx.bind_keys([
-            KeyBinding::new("ctrl-k", OpenCommandPalette, None),
-            KeyBinding::new("ctrl-shift-p", OpenCommandPalette, None),
+        let mut bindings = vec![
+            KeyBinding::new(
+                crate::command::COMMAND_PALETTE_SHORTCUTS[0],
+                OpenCommandPalette,
+                None,
+            ),
+            KeyBinding::new(
+                crate::command::COMMAND_PALETTE_SHORTCUTS[1],
+                OpenCommandPalette,
+                None,
+            ),
+        ];
+        bindings.extend([
             KeyBinding::new("ctrl-1", GoOverview, None),
             KeyBinding::new("ctrl-2", GoProxies, None),
             KeyBinding::new("ctrl-3", GoTraffic, None),
             KeyBinding::new("ctrl-4", GoSettings, None),
         ]);
+        cx.bind_keys(bindings);
 
         let (width, height) = if launch.compact {
             (

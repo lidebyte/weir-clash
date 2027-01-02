@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
@@ -439,11 +441,13 @@ fn render_traffic_empty(p: Palette, filtered: bool) -> AnyElement {
         .into_any_element()
 }
 
+type RowsCacheSlot = RefCell<Option<(u64, u64, Arc<[ConnectionRow]>)>>;
+
 pub struct ConnectionsDelegate {
     /// Display order rows. Frozen (hover/scroll) keeps surviving row order while
     /// numeric fields update in place; unfrozen follows the controller order.
     all: Vec<ConnectionRow>,
-    visible: Vec<usize>,
+    visible: Arc<[usize]>,
     filter: String,
     filter_query: String,
     filter_keys: Vec<String>,
@@ -455,6 +459,15 @@ pub struct ConnectionsDelegate {
     hovered: bool,
     scroll_lock_until: Option<Instant>,
     frozen: bool,
+    content_revision: u64,
+    layout_revision: u64,
+    view_revision: u64,
+    view_loaded: bool,
+    filter_cache_valid: bool,
+    filter_cache_layout_revision: u64,
+    filter_cache_input: String,
+    filter_recomputes: u64,
+    rows_cache: RowsCacheSlot,
 }
 
 fn live_row(snapshot: &ConnectionSnapshot, id: u64) -> ConnectionRow {
@@ -584,6 +597,10 @@ fn columns_for(compact: bool) -> Vec<Column> {
     }
 }
 
+pub(crate) fn traffic_bottom_padding(capsule_visible: bool) -> f32 {
+    crate::update_ui::bottom_capsule_safe_padding(capsule_visible)
+}
+
 impl ConnectionsDelegate {
     pub(crate) fn new(snapshot: &Snapshot, weak_app: WeakEntity<WeirApp>, compact: bool) -> Self {
         let next_row_id = snapshot
@@ -593,9 +610,9 @@ impl ConnectionsDelegate {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let mut this = Self {
+        Self {
             all: snapshot.connections.clone(),
-            visible: Vec::new(),
+            visible: Arc::from([]),
             filter: String::new(),
             filter_query: String::new(),
             filter_keys: Vec::new(),
@@ -607,9 +624,37 @@ impl ConnectionsDelegate {
             hovered: false,
             scroll_lock_until: None,
             frozen: false,
-        };
-        this.apply_filter();
-        this
+            content_revision: 1,
+            layout_revision: 1,
+            view_revision: 0,
+            view_loaded: false,
+            filter_cache_valid: false,
+            filter_cache_layout_revision: 0,
+            filter_cache_input: String::new(),
+            filter_recomputes: 0,
+            rows_cache: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn ensure_view(&mut self) {
+        if !self.view_loaded {
+            self.apply_filter();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_loaded(&self) -> bool {
+        self.view_loaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filter_recompute_count(&self) -> u64 {
+        self.filter_recomputes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_shared(&self) -> Arc<[usize]> {
+        Arc::clone(&self.visible)
     }
 
     pub(crate) fn set_compact(&mut self, compact: bool) -> bool {
@@ -632,21 +677,27 @@ impl ConnectionsDelegate {
             .unwrap_or(0)
             .saturating_add(1);
         self.filter_keys_dirty = true;
+        self.content_revision = self.content_revision.wrapping_add(1);
+        self.layout_revision = self.layout_revision.wrapping_add(1);
         self.apply_filter();
     }
 
     /// Incremental live update from the controller snapshot. Existing rows are
     /// moved by stable `conn_id`; metadata allocations are reused.
     pub(crate) fn apply_live(&mut self, connections: &[ConnectionSnapshot]) {
-        if self.frozen {
-            self.apply_live_frozen(connections);
+        let layout_changed = if self.frozen {
+            self.apply_live_frozen(connections)
         } else {
-            self.apply_live_ordered(connections);
+            self.apply_live_ordered(connections)
+        };
+        self.content_revision = self.content_revision.wrapping_add(1);
+        if layout_changed {
+            self.layout_revision = self.layout_revision.wrapping_add(1);
         }
         self.apply_filter();
     }
 
-    fn apply_live_ordered(&mut self, connections: &[ConnectionSnapshot]) {
+    fn apply_live_ordered(&mut self, connections: &[ConnectionSnapshot]) -> bool {
         let same_order = self.all.len() == connections.len()
             && self
                 .all
@@ -661,7 +712,7 @@ impl ConnectionsDelegate {
             if metadata_changed {
                 self.filter_keys_dirty = true;
             }
-            return;
+            return metadata_changed;
         }
         let mut pool: HashMap<String, ConnectionRow> = self
             .all
@@ -683,9 +734,10 @@ impl ConnectionsDelegate {
         // Row order changed, so positional search keys must be rebuilt for the
         // next filtered query.
         self.filter_keys_dirty = true;
+        true
     }
 
-    fn apply_live_frozen(&mut self, connections: &[ConnectionSnapshot]) {
+    fn apply_live_frozen(&mut self, connections: &[ConnectionSnapshot]) -> bool {
         let incoming: HashMap<&str, &ConnectionSnapshot> = connections
             .iter()
             .map(|snapshot| (snapshot.id.as_str(), snapshot))
@@ -712,30 +764,40 @@ impl ConnectionsDelegate {
             }
         }
         self.filter_keys_dirty |= metadata_changed;
+        metadata_changed
     }
 
     fn apply_filter(&mut self) {
-        let query = self.filter.trim().to_lowercase();
-        if query.is_empty() {
-            self.visible = (0..self.all.len()).collect();
-            self.filter_query.clear();
+        if self.view_loaded
+            && self.filter_cache_valid
+            && self.filter_cache_layout_revision == self.layout_revision
+            && self.filter_cache_input == self.filter
+        {
             return;
         }
-        if self.filter_keys_dirty
-            || self.filter_query != query
-            || self.filter_keys.len() != self.all.len()
-        {
+        if self.filter_keys_dirty || self.filter_keys.len() != self.all.len() {
             self.filter_keys = self.all.iter().map(connection_search_key).collect();
-            self.filter_query = query.clone();
             self.filter_keys_dirty = false;
         }
-        self.visible = self
-            .filter_keys
-            .iter()
-            .enumerate()
-            .filter(|(_, key)| key.contains(&query))
-            .map(|(ix, _)| ix)
-            .collect();
+        let query = self.filter.trim().to_lowercase();
+        let visible: Vec<usize> = if query.is_empty() {
+            (0..self.all.len()).collect()
+        } else {
+            self.filter_keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| key.contains(&query))
+                .map(|(ix, _)| ix)
+                .collect()
+        };
+        self.visible = Arc::from(visible);
+        self.filter_query = query;
+        self.view_loaded = true;
+        self.filter_cache_valid = true;
+        self.filter_cache_layout_revision = self.layout_revision;
+        self.filter_cache_input.clone_from(&self.filter);
+        self.filter_recomputes = self.filter_recomputes.wrapping_add(1);
+        self.view_revision = self.view_revision.wrapping_add(1);
     }
 
     pub(crate) fn set_filter(&mut self, filter: String) {
@@ -785,18 +847,44 @@ impl ConnectionsDelegate {
         self.visible.get(row_ix).and_then(|ix| self.all.get(*ix))
     }
 
-    pub(crate) fn visible_rows(&self) -> Vec<ConnectionRow> {
-        self.visible
+    pub(crate) fn visible_rows(&self) -> Arc<[ConnectionRow]> {
+        if !self.view_loaded {
+            return Arc::from([]);
+        }
+        if let Some((content_revision, view_revision, rows)) = self.rows_cache.borrow().as_ref()
+            && *content_revision == self.content_revision
+            && *view_revision == self.view_revision
+        {
+            return Arc::clone(rows);
+        }
+        let rows: Vec<ConnectionRow> = self
+            .visible
             .iter()
             .filter_map(|ix| self.all.get(*ix).cloned())
-            .collect()
+            .collect();
+        let shared: Arc<[ConnectionRow]> = rows.into();
+        *self.rows_cache.borrow_mut() = Some((
+            self.content_revision,
+            self.view_revision,
+            Arc::clone(&shared),
+        ));
+        shared
     }
 
     #[cfg(test)]
     fn new_for_test(connections: Vec<ConnectionSnapshot>) -> Self {
-        let mut this = Self {
-            all: Vec::new(),
-            visible: Vec::new(),
+        let mut next_row_id = 1u64;
+        let all = connections
+            .iter()
+            .map(|snapshot| {
+                let row = live_row(snapshot, next_row_id);
+                next_row_id = next_row_id.saturating_add(1);
+                row
+            })
+            .collect();
+        Self {
+            all,
+            visible: Arc::from([]),
             filter: String::new(),
             filter_query: String::new(),
             filter_keys: Vec::new(),
@@ -804,13 +892,20 @@ impl ConnectionsDelegate {
             compact: false,
             columns: columns_for(false),
             weak_app: None,
-            next_row_id: 1,
+            next_row_id,
             hovered: false,
             scroll_lock_until: None,
             frozen: false,
-        };
-        this.apply_live(&connections);
-        this
+            content_revision: 1,
+            layout_revision: 1,
+            view_revision: 0,
+            view_loaded: false,
+            filter_cache_valid: false,
+            filter_cache_layout_revision: 0,
+            filter_cache_input: String::new(),
+            filter_recomputes: 0,
+            rows_cache: RefCell::new(None),
+        }
     }
 
     #[cfg(test)]
@@ -1089,8 +1184,7 @@ impl WeirApp {
         let table_for_scroll = self.traffic_table.clone();
         let weak_hover = cx.weak_entity();
         let weak_rows = cx.weak_entity();
-        let capsule_safe =
-            crate::update_ui::bottom_capsule_safe_padding(self.bottom_capsule_visible());
+        let capsule_safe = traffic_bottom_padding(self.bottom_capsule_visible());
         let table_body = if rows.is_empty() {
             render_traffic_empty(p, filtered)
         } else {
@@ -1310,5 +1404,48 @@ mod tests {
         delegate.apply_live(&[snapshot("c", 33), snapshot("a", 11)]);
         assert_eq!(delegate.ordered_ids(), vec!["a", "c"]);
         assert_eq!(delegate.total_count(), 2);
+    }
+    #[test]
+    fn lazy_connection_view_cache_reuses_arc_and_invalidates() {
+        use super::ConnectionsDelegate;
+        use std::sync::Arc;
+
+        let snapshots = vec![snapshot("alpha", 1), snapshot("beta", 2)];
+        let mut delegate = ConnectionsDelegate::new_for_test(snapshots);
+        assert!(!delegate.view_loaded());
+        assert_eq!(delegate.filter_recompute_count(), 0);
+
+        delegate.ensure_view();
+        assert!(delegate.view_loaded());
+        assert_eq!(delegate.filter_recompute_count(), 1);
+        assert_eq!(delegate.visible_count(), 2);
+        let all_visible = delegate.visible_shared();
+
+        delegate.set_filter("alpha".into());
+        assert_eq!(delegate.visible_count(), 1);
+        assert_eq!(delegate.filter_recompute_count(), 2);
+        let filtered = delegate.visible_shared();
+        assert!(!Arc::ptr_eq(&all_visible, &filtered));
+        let count = delegate.filter_recompute_count();
+        delegate.apply_filter();
+        assert!(Arc::ptr_eq(&filtered, &delegate.visible_shared()));
+        assert_eq!(delegate.filter_recompute_count(), count);
+
+        let rows_first = delegate.visible_rows();
+        let rows_second = delegate.visible_rows();
+        assert!(Arc::ptr_eq(&rows_first, &rows_second));
+        assert_eq!(rows_first.len(), 1);
+        assert_eq!(rows_first[0].download, 1);
+
+        delegate.apply_live(&[snapshot("alpha", 99), snapshot("beta", 2)]);
+        assert_eq!(delegate.filter_recompute_count(), count);
+        assert_eq!(delegate.visible_shared().as_ref(), &[0]);
+        let rows_updated = delegate.visible_rows();
+        assert_eq!(rows_updated[0].download, 99);
+        assert!(!Arc::ptr_eq(&rows_first, &rows_updated));
+
+        delegate.apply_live(&[snapshot("beta", 2), snapshot("alpha", 100)]);
+        assert!(delegate.filter_recompute_count() > count);
+        assert_eq!(delegate.visible_shared().as_ref(), &[1]);
     }
 }

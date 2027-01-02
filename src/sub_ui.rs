@@ -45,6 +45,18 @@ pub(crate) struct SubscriptionSheetFeedback {
     pub message: String,
 }
 
+pub(crate) fn subscription_feedback_icon(kind: SubscriptionFeedbackKind) -> IconName {
+    match kind {
+        SubscriptionFeedbackKind::Error => IconName::TriangleAlert,
+        SubscriptionFeedbackKind::Busy => IconName::Loader,
+        SubscriptionFeedbackKind::Success => IconName::Check,
+    }
+}
+
+pub(crate) fn subscription_schedule_allowed(busy: bool) -> bool {
+    !busy
+}
+
 pub(crate) fn subscription_sheet_feedback(
     error: Option<&str>,
     notice: Option<&str>,
@@ -388,7 +400,7 @@ impl WeirApp {
         hours: u16,
         cx: &mut Context<Self>,
     ) {
-        if self.subscription_snapshot().busy {
+        if !subscription_schedule_allowed(self.subscription_snapshot().busy) {
             cx.notify();
             return;
         }
@@ -840,11 +852,12 @@ impl WeirApp {
 }
 
 fn subscription_feedback_banner(feedback: SubscriptionSheetFeedback, p: Palette) -> AnyElement {
-    let (accent, icon) = match feedback.kind {
-        SubscriptionFeedbackKind::Error => (p.red, IconName::TriangleAlert),
-        SubscriptionFeedbackKind::Busy => (p.amber, IconName::Loader),
-        SubscriptionFeedbackKind::Success => (p.green, IconName::Check),
+    let accent = match feedback.kind {
+        SubscriptionFeedbackKind::Error => p.red,
+        SubscriptionFeedbackKind::Busy => p.amber,
+        SubscriptionFeedbackKind::Success => p.green,
     };
+    let icon = subscription_feedback_icon(feedback.kind);
     h_flex()
         .id("sub-sheet-feedback")
         .w_full()

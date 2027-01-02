@@ -389,6 +389,20 @@ pub(crate) fn parse_preferred_port_input(raw: &str) -> Result<Option<u16>, Strin
 
 /// Copies user-editable settings into persisted preferences while preserving
 /// the explicit update-channel marker across unrelated saves.
+pub(crate) fn autostart_failure_toast_payload(
+    failure: &AutostartFailure,
+) -> (String, String, String) {
+    let title = weir_text!("自启设置未更改", "Autostart was not changed").to_string();
+    let message = WeirApp::autostart_failure_message(failure);
+    let copy = crate::error_copy::format_error_copy(
+        &title,
+        &message,
+        Some(&failure.message),
+        failure.code,
+    );
+    (title, message, copy)
+}
+
 pub(crate) fn sync_prefs_from_settings(prefs: &mut StoredPrefs, settings: &SettingsState) {
     prefs.reduce_motion = settings.reduce_motion;
     prefs.start_minimized = settings.start_minimized;
@@ -598,6 +612,7 @@ impl WeirApp {
                     self.system_reduce_motion,
                 ));
                 self.sync_radial(cx);
+                self.sync_live_rate_entities(cx);
             }
             "start_minimized" => self.settings.start_minimized = value,
             "show_dev_bug_button" => {
@@ -883,14 +898,7 @@ impl WeirApp {
                             message = %failure.message,
                             "autostart update failed"
                         );
-                        let title = weir_text!("自启设置未更改", "Autostart was not changed");
-                        let message = Self::autostart_failure_message(&failure);
-                        let copy = crate::error_copy::format_error_copy(
-                            title,
-                            &message,
-                            Some(&failure.message),
-                            failure.code,
-                        );
+                        let (title, message, copy) = autostart_failure_toast_payload(&failure);
                         window.push_notification(
                             Notification::error(message)
                                 .title(title)
