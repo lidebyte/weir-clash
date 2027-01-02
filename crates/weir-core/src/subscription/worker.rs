@@ -25,7 +25,7 @@ pub(super) fn subscription_http_get(
 ) -> Result<probe::FetchedHttp, probe::ProbeError> {
     #[cfg(test)]
     if allow_loopback_test {
-        return probe::http_get_custom_for_test(
+        return probe::http_get_subscription_for_test(
             url,
             proxy,
             SUBSCRIPTION_FETCH_TIMEOUT_MS,
@@ -35,7 +35,7 @@ pub(super) fn subscription_http_get(
     }
     #[cfg(not(test))]
     let _ = allow_loopback_test;
-    probe::http_get_custom(
+    probe::http_get_subscription(
         url,
         proxy,
         SUBSCRIPTION_FETCH_TIMEOUT_MS,

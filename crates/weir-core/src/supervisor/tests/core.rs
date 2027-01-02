@@ -478,7 +478,7 @@ fn control_credentials_separate_ui_and_cli_sources() {
 
 #[test]
 fn control_request_delayed_after_accept_is_not_bad_request() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
 
     let (api_port, _stats, stop_api, api_thread) = spawn_fake_mihomo_api(1);
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
@@ -521,8 +521,21 @@ fn control_request_delayed_after_accept_is_not_bad_request() {
     stream.write_all(line.as_bytes()).expect("write request");
     stream.flush().expect("flush request");
     let mut reader = BufReader::new(stream);
-    let mut response_line = String::new();
-    reader.read_line(&mut response_line).expect("read response");
+    let response_line =
+        weir_contract::read_bounded_rpc_line(&mut reader, weir_contract::MAX_RPC_RESPONSE_BYTES)
+            .expect("read bounded response");
+    assert!(
+        response_line.len() <= weir_contract::MAX_RPC_RESPONSE_BYTES,
+        "response line must stay within the RPC bound"
+    );
+    assert!(
+        response_line.ends_with('\n'),
+        "response line must be newline-terminated"
+    );
+    assert!(
+        response_line.trim_start().starts_with('{'),
+        "response payload must be a JSON object"
+    );
     let response: RpcResponse = serde_json::from_str(&response_line).expect("parse response");
     assert!(!response.ok);
     assert_eq!(
@@ -901,6 +914,30 @@ fn resume_check_keeps_healthy_core_untouched_and_schedules_bounded_recovery_when
         sup.core_restart_attempts, 0,
         "duplicate resume signals must not queue unbounded restarts"
     );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn external_tun_conflict_gate_follows_coexist_preference_from_settings() {
+    let adapters = vec!["Meta".to_string()];
+    let home = unique_test_home("coexist-setting");
+    fs::create_dir_all(&home).unwrap();
+    let default_ignore = Supervisor::ignore_external_tun_conflict_setting(&home);
+    assert!(!default_ignore);
+    let blocked = Supervisor::external_tun_conflict_gate(&adapters, default_ignore)
+        .expect_err("external adapter must block when preference is off");
+    assert_eq!(blocked.code, "EXTERNAL_TUN_ACTIVE");
+    fs::write(
+        home.join("settings.json"),
+        br#"{"ignore_external_tun_conflict":true}"#,
+    )
+    .unwrap();
+    let enabled_ignore = Supervisor::ignore_external_tun_conflict_setting(&home);
+    assert!(enabled_ignore);
+    assert!(Supervisor::external_tun_conflict_gate(&adapters, enabled_ignore).is_ok());
+    assert!(Supervisor::external_tun_conflict_gate(&[], false).is_ok());
+    fs::write(home.join("settings.json"), b"{not valid json").unwrap();
+    assert!(!Supervisor::ignore_external_tun_conflict_setting(&home));
     let _ = fs::remove_dir_all(&home);
 }
 
